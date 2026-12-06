@@ -1331,7 +1331,10 @@ fn render_claimable_pill(
     let gold = Color32::from_rgb(245, 200, 65);
     egui::Frame::NONE
         .fill(card_bg)
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 200, 65, 200)))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(245, 200, 65, 200),
+        ))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(4, 2))
         .show(ui, |ui| {
@@ -1341,8 +1344,7 @@ fn render_claimable_pill(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 if let Some(obj) = card.objectives.first() {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
                     paint_obj_icon(ui, sprite_renderer, &obj.icon, rect, Color32::WHITE);
                 }
                 ui.label(RichText::new("CLAIM").size(10.0).strong().color(gold));
