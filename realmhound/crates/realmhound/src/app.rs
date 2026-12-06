@@ -8,6 +8,12 @@ pub const PKG_DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
 const PROJECT_LICENSE: &str = include_str!("../../../../LICENSE");
 const THIRD_PARTY_LICENSES: &str = include_str!("../../../../THIRD-PARTY-LICENSES.md");
 
+/// The embedded font stack. Segoe UI Symbol is layered on top at startup where
+/// it exists (Windows only), so these two are all every platform is guaranteed:
+/// a glyph outside them renders as a tofu box on macOS and Linux.
+pub(crate) const NOTO_SANS: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
+pub(crate) const NOTO_EMOJI: &[u8] = include_bytes!("../assets/NotoEmoji-Regular.ttf");
+
 use crate::audio::{AudioHandle, AudioSender};
 use crate::capture_manager::CaptureManager;
 use crate::modals::{ModalState, SettingsCategory};
@@ -536,6 +542,9 @@ impl OperationGenerations {
 pub struct RealmHoundApp {
     /// Packet capture lifecycle manager
     capture: CaptureManager,
+    /// Last capture startup error, shown so a missing or incompatible helper is
+    /// never silently ignored.
+    capture_start_error: Option<String>,
     /// Whether raw packets are being written to a `.rhcap` file (Debug settings).
     record_raw_packets: bool,
     maintenance_ui_frames: u8,
@@ -599,6 +608,11 @@ pub struct RealmHoundApp {
     /// Handle to the packet-processing worker thread (owns the model: session,
     /// reassembler, router, loot tracker, account/vault data).
     worker: WorkerHandle,
+    /// The floating Live Combat / Live Loot overlay windows drawn over the game client.
+    overlays: crate::overlay::OverlayManager,
+    /// Owned snapshot of every boss fight of the current map instance,
+    /// refreshed from the worker each frame and rendered by the Live Combat overlay.
+    live_fights: Vec<Arc<realmhound_core::combat::LiveFightSnapshot>>,
     /// Audio thread handle (owns the `!Send` `SoundEngine`). Kept alive so the
     /// thread isn't torn down; dropped on app exit.
     audio: AudioHandle,
@@ -672,6 +686,8 @@ pub struct RealmHoundApp {
     pending_relaunch: Option<RelaunchReason>,
     /// Update notification panel
     update_panel: UpdatePanel,
+    /// Whether this run has reached its first rendered frame.
+    startup_confirmed: bool,
     /// Last synced character cache epoch `(account generation, character-view
     /// generation)` (avoids cloning every frame).
     treasury_cache_epoch: (u64, u64),
@@ -691,10 +707,6 @@ pub struct RealmHoundApp {
     mission_view: crate::processing::MissionView,
     /// Last applied mission_view generation (avoids cloning every frame).
     owned_mission_gen: u64,
-    /// Owned snapshot of the live boss DPS metrics for the overlay.
-    live_dps: Option<realmhound_core::combat::LiveBossDpsSnapshot>,
-    /// Last applied live_dps generation (avoids cloning every frame).
-    owned_live_dps_gen: u64,
     /// Cached Taskbar items, rebuilt only when their inputs change so the row
     /// (and its tooltips) is not reprojected every frame.
     taskbar_items_cache: Vec<crate::panels::taskbar::TaskbarItem>,
@@ -806,11 +818,11 @@ fn install_fonts(ctx: &egui::Context) {
 
     fonts.font_data.insert(
         "NotoSans".to_owned(),
-        egui::FontData::from_static(include_bytes!("../assets/NotoSans-Regular.ttf")).into(),
+        egui::FontData::from_static(NOTO_SANS).into(),
     );
     fonts.font_data.insert(
         "NotoEmoji".to_owned(),
-        egui::FontData::from_static(include_bytes!("../assets/NotoEmoji-Regular.ttf")).into(),
+        egui::FontData::from_static(NOTO_EMOJI).into(),
     );
 
     // Noto Sans has no arrows or geometric glyphs; egui's monospace face does.
@@ -899,6 +911,9 @@ impl RealmHoundApp {
         // Try to enumerate interfaces
         let interfaces =
             realmhound_core::capture::NetworkInterface::list_all().map_err(|e| e.to_string());
+
+        // Identifies whether this copy may replace itself from upstream.
+        let install_kind = realmhound_core::install::detect_install_kind();
 
         // Every account-scoped path comes from the immutable account context.
         // Global installation paths (watchlist) stay under the storage root.
@@ -1034,10 +1049,12 @@ impl RealmHoundApp {
         // context (and its lock) but processes and persists nothing until it is
         // activated. Creating the thread must succeed before any launch metadata
         // is recorded, so a spawn failure counts no launch.
+        let overlays = crate::overlay::OverlayManager::new();
         let worker = spawn_worker(
             processor,
             egui_ctx.clone(),
             audio_tx.clone(),
+            overlays.live_combat_signal(),
             account.clone(),
         )
         .map_err(|e| AppStartError::Worker(e.to_string()))?;
@@ -1080,6 +1097,7 @@ impl RealmHoundApp {
 
         let mut app = Self {
             capture: CaptureManager::new(interfaces),
+            capture_start_error: None,
             maintenance_ui_frames: 0,
             live_demand: None,
             // Honour the REALMHOUND_RECORD env var so the Debug toggle reflects
@@ -1128,6 +1146,8 @@ impl RealmHoundApp {
             owned_feed_rev: 0,
             owned_feed_seq: 0,
             worker,
+            overlays,
+            live_fights: Vec::new(),
             health,
             audio,
             audio_tx,
@@ -1157,9 +1177,10 @@ impl RealmHoundApp {
             settings: settings.clone(),
             modals: ModalState::new(),
             update_checker: UpdateChecker::new(),
-            self_updater: SelfUpdater::new(),
+            self_updater: SelfUpdater::new(install_kind),
             pending_relaunch: None,
             update_panel: UpdatePanel::new(),
+            startup_confirmed: false,
             treasury_cache_epoch: (u64::MAX, u64::MAX), // Force initial sync
             last_char_view_gen: u64::MAX,               // Force initial sync
             last_vault_view_gen: u64::MAX,              // Force initial sync
@@ -1168,8 +1189,6 @@ impl RealmHoundApp {
             owned_vault_gen: u64::MAX,
             mission_view: crate::processing::MissionView::default(),
             owned_mission_gen: 0,
-            live_dps: None,
-            owned_live_dps_gen: 0,
             taskbar_items_cache: Vec::new(),
             taskbar_cache_sig: None,
             shadcn,
@@ -1321,8 +1340,18 @@ impl RealmHoundApp {
 
     /// Start packet capture with auto-detection of active interface.
     fn start_capture(&mut self) {
+        // A missing or incompatible protected helper must be visible, not a
+        // silent loss of capture.
+        #[cfg(target_os = "linux")]
+        if let Err(message) = realmhound_core::capture::linux_helper::startup_compatibility() {
+            tracing::error!("{}", message);
+            self.capture_start_error = Some(message);
+            return;
+        }
+
         match self.capture.start() {
             Ok(()) => {
+                self.capture_start_error = None;
                 // Hand the fresh capture source to the worker, which resets the
                 // session/reassembler and begins draining it on its own thread.
                 if let Some(rx) = self.capture.take_receiver() {
@@ -1332,6 +1361,12 @@ impl RealmHoundApp {
             }
             Err(e) => {
                 tracing::error!("{}", e);
+                // Keep the new visible-error UI Linux-only so Windows/macOS
+                // startup behavior is unchanged.
+                #[cfg(target_os = "linux")]
+                {
+                    self.capture_start_error = Some(e);
+                }
             }
         }
     }
@@ -1394,7 +1429,7 @@ impl RealmHoundApp {
         }
 
         // Swap the new exe into place; roll back if the spawn below fails.
-        let staged = match reason {
+        let staged = match &reason {
             RelaunchReason::Updated => match self.self_updater.stage_swap() {
                 Ok(staged) => Some(staged),
                 Err(e) => {
@@ -1416,7 +1451,25 @@ impl RealmHoundApp {
             },
         };
 
-        if let Err(e) = spawn_replacement(&exe, std::process::id()) {
+        // An applied update goes through the recovery-aware launcher when
+        // this is an official install. The launcher records the new version
+        // before starting it and restores the retained previous binary if the
+        // replacement fails before rendering a frame. Other relaunch reasons
+        // start the executable directly.
+        let launcher = if reason == RelaunchReason::Updated
+            && self.self_updater.install_kind()
+                == realmhound_core::install::InstallKind::OfficialUser
+        {
+            realmhound_core::install::official_launcher_path().filter(|path| path.is_file())
+        } else {
+            None
+        };
+        if reason == RelaunchReason::Updated && launcher.is_none() {
+            realmhound_core::update::record_launch_attempt(&exe);
+        }
+        let launch_target = launcher.unwrap_or_else(|| exe.clone());
+
+        if let Err(e) = spawn_replacement(&launch_target, std::process::id()) {
             if let Some(staged) = &staged {
                 rollback_executable_swap(staged);
             }
@@ -1528,9 +1581,8 @@ impl RealmHoundApp {
     fn apply_update(&mut self, update: UiUpdate) {
         match update.payload {
             UiPayload::DungeonCallout { .. } => {}
-            UiPayload::Broadcast(event) => {
+            UiPayload::Broadcast(_) => {
                 // Every state-bearing panel is driven by the snapshot.
-                crate::overlay::notify_game_event(&event);
             }
             UiPayload::Chat(_) => {
                 // Chat is written worker-side; DMs come from the live-event window.
@@ -1544,9 +1596,10 @@ impl RealmHoundApp {
             UiPayload::CombatHistoryChanged => {
                 self.combat_panel.invalidate_cards();
             }
-            UiPayload::PushLoot(_) => {
+            UiPayload::PushLoot(drop) => {
                 // The worker's live-event window drives the feed entry; the loot
-                // history view still needs a refresh.
+                // overlay tally and history view still consume the drop here.
+                self.overlays.push_live_loot(&drop);
                 self.loot_panel.mark_history_dirty();
             }
             UiPayload::LootBatchAdded => {
@@ -1600,6 +1653,9 @@ impl RealmHoundApp {
         };
         self.view_state = snap.view.clone();
         self.live_char_id = snap.live_char_id;
+        // Cloned unconditionally: the fight timer is time-derived, so the figures move
+        // between publications even when the roster is unchanged.
+        self.live_fights = snap.live_fights.clone();
         // Remember the last-seen live character (persisted) so the
         // Current-Character widget can restore it, dimmed, after a restart.
         if let Some(id) = self.live_char_id {
@@ -1715,11 +1771,6 @@ impl RealmHoundApp {
                 self.owned_feed_rev = snap.view.feed_rev;
             }
         }
-        if snap.live_dps_gen != self.owned_live_dps_gen {
-            self.live_dps = snap.live_dps.clone();
-            self.owned_live_dps_gen = snap.live_dps_gen;
-        }
-        drop(snap);
         self.maybe_confirm_client_launch(conn_changed);
     }
 
@@ -1985,17 +2036,38 @@ impl RealmHoundApp {
                                 use realmhound_core::update::SelfUpdateState;
                                 match self.self_updater.state() {
                                     SelfUpdateState::Idle => {
-                                        if cfg!(target_os = "linux") {
-                                            ui.label(
-                                                "Install Linux updates through your package or source build.",
-                                            );
-                                        } else if shadcn
+                                        #[cfg(target_os = "linux")]
+                                        {
+                                            use realmhound_core::install::InstallKind;
+                                            match self.self_updater.install_kind() {
+                                                InstallKind::OfficialUser => {
+                                                    if shadcn
+                                                        .btn(
+                                                            ui,
+                                                            format!(
+                                                                "⬇ Update to v{}",
+                                                                manifest.latest_version
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.self_updater.start_download(
+                                                            manifest.artifact_for_this_platform(),
+                                                        );
+                                                    }
+                                                }
+                                                other => {
+                                                    if let Some(hint) = other.update_hint() {
+                                                        ui.label(hint);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        #[cfg(not(target_os = "linux"))]
+                                        if shadcn
                                             .btn(
                                                 ui,
-                                                format!(
-                                                    "⬇ Update to v{}",
-                                                    manifest.latest_version
-                                                ),
+                                                format!("⬇ Update to v{}", manifest.latest_version),
                                             )
                                             .clicked()
                                         {
@@ -2019,10 +2091,8 @@ impl RealmHoundApp {
                                         });
                                     }
                                     SelfUpdateState::ReadyToApply => {
-                                        if shadcn.btn(ui, "✔ Restart to apply update").clicked()
-                                        {
-                                            self.pending_relaunch =
-                                                Some(RelaunchReason::Updated);
+                                        if shadcn.btn(ui, "✔ Restart to apply update").clicked() {
+                                            self.pending_relaunch = Some(RelaunchReason::Updated);
                                         }
                                     }
                                     SelfUpdateState::Failed(msg) => {
@@ -2039,12 +2109,9 @@ impl RealmHoundApp {
                             }
                             UpdateState::Error(err) => {
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Update check failed: {}",
-                                        err.message
-                                    ))
-                                    .color(Color32::from_rgb(200, 150, 100))
-                                    .small(),
+                                    RichText::new(format!("Update check failed: {}", err.message))
+                                        .color(Color32::from_rgb(200, 150, 100))
+                                        .small(),
                                 );
                                 ui.add_space(4.0);
                                 if shadcn.btn(ui, "Retry").clicked() {
@@ -2150,6 +2217,7 @@ impl RealmHoundApp {
                             ("taskbar", "🧭 Taskbar & Quests"),
                             ("loot", "🎒 Loot History"),
                             ("combat_history", "⚔ Combat History"),
+                            ("overlays", "🖥 Overlays"),
                             ("trophy_hall", "🏆 Trophy Hall"),
                             ("treasury", "💰 Treasury"),
                             ("party", "🎉 Party"),
@@ -2291,6 +2359,8 @@ impl RealmHoundApp {
                                                         SettingsCategory::Debug => {
                                                             self.render_debug_settings(ui, &shadcn)
                                                         }
+                                                        SettingsCategory::Overlays => self
+                                                            .render_overlay_settings(ui, &shadcn),
                                                     }
                                                 });
                                         });
@@ -7512,6 +7582,163 @@ impl RealmHoundApp {
         }
     }
 
+    /// Settings for the floating Live Combat / Live Loot overlay windows.
+    fn render_overlay_settings(&mut self, ui: &mut egui::Ui, shadcn: &crate::shadcn_ui::Shadcn) {
+        use realmhound_core::settings::MAX_LIVE_COMBAT_ROWS;
+
+        ui.add_space(10.0);
+        ui.heading("Overlays");
+        ui.add_space(15.0);
+
+        let Ok(mut overlays) = self.settings.read().map(|s| s.overlays.clone()) else {
+            return;
+        };
+        // Event-driven, never a whole-struct diff: the overlay windows write
+        // their live geometry into these same settings every frame, so a diff
+        // here would save to disk continuously.
+        let mut changed = false;
+
+        shadcn.card(ui, "overlay_windows", "Windows", |ui| {
+            changed |= shadcn
+                .switch(
+                    ui,
+                    &mut overlays.live_combat.visible,
+                    "Show the Live Combat overlay",
+                )
+                .changed();
+            ui.add_space(4.0);
+            changed |= shadcn
+                .switch(
+                    ui,
+                    &mut overlays.live_loot.visible,
+                    "Show the Live Loot overlay",
+                )
+                .changed();
+            if overlays.any_visible() && !crate::overlay::platform::is_supported() {
+                #[cfg(target_os = "linux")]
+                let restart_available = crate::overlay::platform::can_restart_for_overlays();
+                #[cfg(not(target_os = "linux"))]
+                let restart_available = false;
+
+                ui.add_space(6.0);
+                if restart_available {
+                    ui.label(RichText::new("Restart required to enable overlays.").weak());
+                    if shadcn.btn(ui, "Restart RealmHound").clicked() {
+                        self.pending_relaunch = Some(RelaunchReason::OverlayBackend);
+                    }
+                } else {
+                    ui.label(RichText::new("Overlays unavailable on this backend.").weak());
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        shadcn.card(ui, "overlay_lock", "Lock", |ui| {
+            changed |= shadcn
+                .switch(
+                    ui,
+                    &mut overlays.live_combat.locked,
+                    "Lock the Live Combat overlay",
+                )
+                .changed();
+            ui.add_space(4.0);
+            changed |= shadcn
+                .switch(
+                    ui,
+                    &mut overlays.live_loot.locked,
+                    "Lock the Live Loot overlay",
+                )
+                .changed();
+        });
+
+        ui.add_space(10.0);
+
+        shadcn.card(ui, "overlay_appearance", "Appearance", |ui| {
+            ui.label("Background opacity");
+            // Bound in place rather than via a clamped copy: feeding the slider
+            // a value it did not produce makes it report a change every frame,
+            // which walks the setting to the end of its range.
+            changed |= shadcn
+                .slider_value(ui, "overlay_opacity", &mut overlays.opacity, 0.2, 1.0)
+                .changed();
+            ui.label(RichText::new(format!("{:.0}%", overlays.opacity * 100.0)).weak());
+        });
+
+        ui.add_space(10.0);
+
+        shadcn.card(ui, "overlay_live_combat", "Live Combat overlay", |ui| {
+            changed |= shadcn
+                .switch(
+                    ui,
+                    &mut overlays.live_combat_follow_me,
+                    "Pin my own row above the list",
+                )
+                .changed();
+            ui.add_space(4.0);
+            changed |= shadcn
+                .switch(
+                    ui,
+                    &mut overlays.live_combat_class_icons,
+                    "Use default class icons (ignore skins and dyes)",
+                )
+                .changed();
+            ui.add_space(4.0);
+            changed |= shadcn
+                .switch(
+                    ui,
+                    &mut overlays.live_combat_share_bars,
+                    "Show damage bars behind each row",
+                )
+                .changed();
+            ui.add_space(6.0);
+            ui.label("Teammates shown");
+            // Settings saved before the cap may hold a larger value.
+            overlays.live_combat_rows = overlays.live_combat_rows.min(MAX_LIVE_COMBAT_ROWS);
+            changed |= shadcn
+                .slider_value(
+                    ui,
+                    "overlay_live_combat_rows",
+                    &mut overlays.live_combat_rows,
+                    0.0,
+                    MAX_LIVE_COMBAT_ROWS,
+                )
+                .changed();
+            let caption = if overlays.max_rows() == 0 {
+                "All teammates".to_string()
+            } else {
+                format!("Up to {} teammates", overlays.max_rows())
+            };
+            ui.label(RichText::new(caption).weak());
+        });
+
+        ui.add_space(10.0);
+
+        shadcn.card(ui, "overlay_live_loot", "Live Loot overlay", |ui| {
+            ui.label(
+                RichText::new(
+                    "Which bag colours the overlay counts follows the Live Feed's bag \
+                     toggles, so the two always agree.",
+                )
+                .weak(),
+            );
+            ui.add_space(8.0);
+            if shadcn.btn(ui, "🔄 Reset session tally").clicked() {
+                self.overlays.reset_live_loot();
+            }
+        });
+
+        if changed {
+            if let Ok(mut settings) = self.settings.write() {
+                // Only the fields this tab owns: the overlay windows are the
+                // authority for their own geometry and may have moved since the
+                // clone above.
+                settings.overlays.apply_preferences(&overlays);
+                settings.save();
+            }
+        }
+    }
+
     /// Persist the current treasury section order to settings.
     fn save_treasury_section_order(&self) {
         if let Ok(mut settings) = self.settings.write() {
@@ -9572,13 +9799,6 @@ impl RealmHoundApp {
                     text_only,
                     tab_tooltips,
                 );
-                crate::overlay::render_top_bar_button(
-                    ui,
-                    &shadcn,
-                    icon_only,
-                    text_only,
-                    tab_tooltips,
-                );
 
                 // Update notification indicator
                 self.update_panel.render_indicator(ui, &self.update_checker, &shadcn);
@@ -10117,6 +10337,14 @@ impl RealmHoundApp {
                     self.start_capture();
                 }
             }
+            if let Some(error) = self.capture_start_error.clone() {
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("[!] Capture problem")
+                        .color(egui::Color32::from_rgb(255, 100, 100)),
+                )
+                .hover_tip(error);
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
@@ -10203,6 +10431,18 @@ impl eframe::App for RealmHoundApp {
         // Update window state in settings (will be saved on exit)
         self.update_window_state(ctx);
 
+        // The floating overlays are separate native windows, so they render
+        // before the main window's panels and are unaffected by modal blocking.
+        // They also drive their own repaints while open, which is what keeps a
+        // live fight's clock-derived numbers moving.
+        let overlays_active = self.overlays.render(
+            ctx,
+            &self.settings,
+            &mut self.sprite_renderer,
+            &self.live_fights,
+            self.main_connection,
+        );
+
         // Update checker (runs on startup and every 2 hours)
         self.update_checker.update();
 
@@ -10212,8 +10452,7 @@ impl eframe::App for RealmHoundApp {
         // Check if any modal is open
         let modal_open = self.modals.any_blocking_open()
             || self.update_panel.is_details_open()
-            || crate::ppe_bridge_ui::is_open()
-            || crate::overlay::is_settings_open();
+            || crate::ppe_bridge_ui::is_open();
 
         // Bottom status bar
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
@@ -10238,8 +10477,10 @@ impl eframe::App for RealmHoundApp {
                 .send_control(ControlMsg::SetWatchlist(watchlist));
         }
 
-        // A minimized window never paints, so stop the worker waking it.
-        let live_demand = ctx.input(|input| input.viewport().minimized != Some(true));
+        // A minimized window never paints, so stop the worker waking it, unless
+        // an attached overlay still needs updates to prepare or paint itself.
+        let live_demand =
+            ctx.input(|input| input.viewport().minimized != Some(true)) || overlays_active;
         if self.live_demand != Some(live_demand) {
             self.live_demand = Some(live_demand);
             self.worker
@@ -10259,33 +10500,6 @@ impl eframe::App for RealmHoundApp {
         // PPE Bot Bridge modal
         crate::ppe_bridge_ui::render_modal(ctx, &self.shadcn);
 
-        // RotMG In-Game Overlay (settings modal + translucent child viewport)
-        let overlay_connected = matches!(
-            self.view_state.main_account_status,
-            MainAccountStatus::Connected
-        );
-        let overlay_char_id = self
-            .live_char_id
-            .filter(|_| overlay_connected)
-            .or(self.last_live_char_id);
-        crate::overlay::update_and_render(
-            ctx,
-            &self.shadcn,
-            &mut self.sprite_renderer,
-            &self.mission_view,
-            self.owned_mission_gen,
-            self.missions_panel.hidden_mission_ids(),
-            &mut self.quest_panel,
-            &self.account_data,
-            self.account_data_revision,
-            overlay_char_id,
-            self.live_feed_panel.is_seasonal(),
-            self.client_launch_unix,
-            overlay_connected,
-            self.view_state.map_pauses_boost_timers,
-            self.live_dps.as_ref(),
-        );
-
         // Update details window (modal)
         self.update_panel.render_details_window(
             ctx,
@@ -10295,6 +10509,32 @@ impl eframe::App for RealmHoundApp {
         );
         if self.update_panel.take_relaunch_request() {
             self.pending_relaunch = Some(RelaunchReason::Updated);
+        }
+
+        // Capture startup failures are shown once and remain in the status bar
+        // after dismissal, so a helper problem is never silent.
+        if let Some(error) = self.capture_start_error.clone() {
+            let mut open = true;
+            egui::Window::new("Capture problem")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(error).color(Color32::from_rgb(255, 200, 100)));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Retry").clicked() {
+                            self.capture_start_error = None;
+                            self.start_capture();
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            self.capture_start_error = None;
+                        }
+                    });
+                });
+            if !open {
+                self.capture_start_error = None;
+            }
         }
 
         // Changelog window (modal)
@@ -10334,6 +10574,13 @@ impl eframe::App for RealmHoundApp {
             let (glow, dye, char_dye, bytes) = self.sprite_renderer.cache_stats();
             crate::profiling::update_cache_stats(glow, dye, char_dye, bytes);
         }
+        // Only a rendered frame confirms a self-update actually started; a
+        // successful spawn alone is not enough to release the recovery copy.
+        if !self.startup_confirmed {
+            self.startup_confirmed = true;
+            realmhound_core::update::confirm_startup(self.self_updater.install_kind());
+        }
+
         crate::profiling::end_frame(ctx);
     }
 
@@ -10341,9 +10588,6 @@ impl eframe::App for RealmHoundApp {
         // Stop the worker (which flushes account/vault data on shutdown), with
         // a bounded join timeout so a stuck worker can't hang exit.
         self.worker.shutdown(std::time::Duration::from_secs(5));
-
-        // Flush any pending overlay notes or config changes to disk.
-        crate::overlay::flush_pending_saves();
 
         // Save settings on exit. Also capture the last-seen live character id
         // from app state so it persists even if the mid-session change-write in

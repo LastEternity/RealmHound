@@ -16,6 +16,7 @@ use realmhound_core::{
     api::AccountData as ApiAccountData,
     api::{ClientSeasons, PlayerMissions},
     capture::PacketReceiver,
+    combat::LiveFightSnapshot,
     loot::{LootBagType, ProcessedLootDrop},
     protocol::QuestFetchResponsePacket,
     session::MainAccountStatus,
@@ -819,6 +820,14 @@ pub struct ModelSnapshot {
     pub live_vault_data: Arc<LiveVaultData>,
     /// Currently playing character id.
     pub live_char_id: Option<i32>,
+    /// Every boss fight of the current map instance, for the Live Combat overlay,
+    /// oldest engagement first. Empty when nothing has been fought here.
+    /// Projected at most every 100 ms while expanded Live Combat is on screen.
+    /// The fight timer advances even when no new damage arrives.
+    ///
+    /// Shared rather than owned: the UI clones this list every frame, and a
+    /// finished fight's projection never changes again.
+    pub live_fights: Vec<std::sync::Arc<LiveFightSnapshot>>,
     /// Socket of the verified main game-client connection, if tracked. Lets the
     /// UI map the connection to its owning OS process for the forge-fire
     /// relaunch safeguard.
@@ -837,10 +846,6 @@ pub struct ModelSnapshot {
     pub live_events: Arc<LiveEventWindow>,
     /// Worker-owned Live Feed context (location, score, discovery, anchors).
     pub feed: Arc<FeedContext>,
-    /// Latest live boss DPS snapshot for the in-game overlay.
-    pub live_dps: Option<realmhound_core::combat::LiveBossDpsSnapshot>,
-    /// Monotonic generation bumped whenever `live_dps` changes.
-    pub live_dps_gen: u64,
 }
 
 impl ModelSnapshot {
@@ -858,6 +863,7 @@ impl ModelSnapshot {
             account_data: Arc::new(account_data),
             live_vault_data: Arc::new(live_vault_data),
             live_char_id,
+            live_fights: Vec::new(),
             main_connection: None,
             mission_view: Arc::new(MissionView::default()),
             token: None,
@@ -866,8 +872,6 @@ impl ModelSnapshot {
             quests: None,
             live_events: Arc::new(LiveEventWindow::default()),
             feed: Arc::new(FeedContext::default()),
-            live_dps: None,
-            live_dps_gen: 0,
         }
     }
 
@@ -887,12 +891,7 @@ impl ModelSnapshot {
         quests: Option<Arc<QuestView>>,
         live_events: Option<Arc<LiveEventWindow>>,
         feed: Option<Arc<FeedContext>>,
-        live_dps: Option<Option<realmhound_core::combat::LiveBossDpsSnapshot>>,
     ) -> Self {
-        let (live_dps, live_dps_gen) = match live_dps {
-            Some(new_dps) => (new_dps, self.live_dps_gen.wrapping_add(1)),
-            None => (self.live_dps.clone(), self.live_dps_gen),
-        };
         Self {
             selected_identity: self.selected_identity.clone(),
             view,
@@ -907,9 +906,14 @@ impl ModelSnapshot {
             quests: quests.or_else(|| self.quests.clone()),
             live_events: live_events.unwrap_or_else(|| self.live_events.clone()),
             feed: feed.unwrap_or_else(|| self.feed.clone()),
-            live_dps,
-            live_dps_gen,
+            live_fights: Vec::new(),
         }
+    }
+
+    /// Attach the Live Combat projection; empty while its body is not on screen.
+    pub fn with_live_fights(mut self, live_fights: Vec<Arc<LiveFightSnapshot>>) -> Self {
+        self.live_fights = live_fights;
+        self
     }
 }
 
@@ -949,7 +953,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
 
         assert!(Arc::ptr_eq(&next.live_vault_data, &old_vault));
@@ -976,12 +979,10 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         assert!(Arc::ptr_eq(with_token.token.as_ref().unwrap(), &token));
         let reused = with_token.next(
             ViewState::new(None, None),
-            None,
             None,
             None,
             None,

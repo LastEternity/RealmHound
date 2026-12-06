@@ -103,6 +103,13 @@ mod window_icon_tests {
 }
 
 fn main() -> Result<()> {
+    // Lets the release pipeline prove the built artifact runs on its documented
+    // oldest supported runtime without opening a window.
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("{} {}", PKG_NAME, VERSION);
+        return Ok(());
+    }
+
     // A relaunch replacement waits (bounded) for the previous instance to exit
     // before contending for the single-instance claim or the profile lock.
     if let Some(pid) = relaunch_wait_pid() {
@@ -151,8 +158,16 @@ fn main() -> Result<()> {
         .with_inner_size(window_size)
         .with_min_inner_size([800.0, 600.0])
         .with_title("RealmHound")
+        // eframe derives the GL config's alpha support from the *root* viewport
+        // alone, so the overlay child windows can only be see-through if this one
+        // asks for transparency too. The root clear and panels remain opaque.
+        //
+        // Windows is the exception: glutin still gives the context an 8-bit
+        // alpha buffer, but its WGL transparency probe reports false, so eframe
+        // logs an error and glutin strips the flag before the window exists.
+        // The platform layer applies DWM composition to each overlay instead.
+        .with_transparent(!cfg!(windows))
         .with_app_id("realmhound")
-        .with_transparent(true)
         .with_icon(window_icon());
 
     if let Some(pos) = window_pos.and_then(|(x, y)| validated_window_position(x, y, window_size)) {
@@ -161,6 +176,10 @@ fn main() -> Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        // Only enabled overlays require XWayland; otherwise keep winit's
+        // native backend preference.
+        #[cfg(target_os = "linux")]
+        event_loop_builder: overlay::platform::event_loop_hook(preview.overlays.any_visible()),
         ..Default::default()
     };
 
@@ -180,6 +199,8 @@ fn main() -> Result<()> {
                 "RealmHound",
                 options,
                 Box::new(move |cc| {
+                    #[cfg(target_os = "linux")]
+                    overlay::platform::record_backend(cc);
                     #[cfg(target_os = "macos")]
                     dock_icon::install();
                     Ok(Box::new(RootApp::build(
@@ -190,7 +211,7 @@ fn main() -> Result<()> {
                     )))
                 }),
             )
-            .map_err(|e| anyhow::anyhow!("Failed to run application: {}", e))?;
+            .or_else(startup_failure)?;
         }
         _ => {
             // Slow path: resolve on a background thread behind a progress screen.
@@ -198,6 +219,8 @@ fn main() -> Result<()> {
                 "RealmHound",
                 options,
                 Box::new(move |cc| {
+                    #[cfg(target_os = "linux")]
+                    overlay::platform::record_backend(cc);
                     #[cfg(target_os = "macos")]
                     dock_icon::install();
                     let egui_ctx = cc.egui_ctx.clone();
@@ -214,11 +237,27 @@ fn main() -> Result<()> {
                     Ok(Box::new(RootApp::new(rx, maximized)) as Box<dyn eframe::App>)
                 }),
             )
-            .map_err(|e| anyhow::anyhow!("Failed to run application: {}", e))?;
+            .or_else(startup_failure)?;
         }
     }
 
     Ok(())
+}
+
+/// Turn an eframe startup error into `main`'s result.
+///
+/// On Linux, a Wayland session put on XWayland whose X11 backend still cannot
+/// start is retried natively on Wayland in a fresh process instead of failing.
+fn startup_failure(e: eframe::Error) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if overlay::platform::is_forced_x11_failure(&e) {
+        tracing::warn!("[OVERLAY] XWayland startup failed ({e}); relaunching on native Wayland");
+        match overlay::platform::relaunch_on_wayland() {
+            Ok(()) => return Ok(()),
+            Err(spawn) => tracing::error!("[OVERLAY] Wayland relaunch failed: {spawn}"),
+        }
+    }
+    Err(anyhow::anyhow!("Failed to run application: {}", e))
 }
 
 #[cfg(all(feature = "latency-diagnostics", windows))]
@@ -610,16 +649,13 @@ impl RootApp {
 }
 
 impl eframe::App for RootApp {
+    /// Keep the root opaque even when a screen does not paint a full panel.
+    /// Immediate overlays are cleared separately by eframe and their callback.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        let c = visuals.window_fill();
-        [
-            c.r() as f32 / 255.0,
-            c.g() as f32 / 255.0,
-            c.b() as f32 / 255.0,
-            1.0,
-        ]
+        let mut color = visuals.panel_fill.to_normalized_gamma_f32();
+        color[3] = 1.0;
+        color
     }
-
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         if let RootState::Active(app) = &mut self.state {
             app.on_exit(gl);
@@ -695,6 +731,21 @@ mod root_app_tests {
     use super::*;
     use eframe::App;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn root_clear_is_opaque_even_with_transparent_panel_visuals() {
+        let root = RootApp::new(mpsc::channel().1, false);
+        let mut visuals = egui::Visuals::dark();
+        for fill in [
+            egui::Color32::from_rgb(25, 25, 30),
+            egui::Color32::TRANSPARENT,
+        ] {
+            visuals.panel_fill = fill;
+            let clear = root.clear_color(&visuals);
+            assert_eq!(clear[3], 1.0);
+            assert_eq!(&clear[..3], &fill.to_normalized_gamma_f32()[..3]);
+        }
+    }
 
     #[test]
     fn root_app_forwards_shutdown_to_active_app() {

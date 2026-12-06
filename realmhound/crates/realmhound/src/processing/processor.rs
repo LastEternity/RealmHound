@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use realmhound_core::{
     capture::{CaptureWriter, RawPacket},
-    combat::CombatManager,
+    combat::{CombatManager, LiveFightSnapshot},
     loot::{shiny_bag_tier, LootTracker, RecentBossKill},
     protocol::{ip_to_server_name, parse_packet_with_status, Packet, ParsedPacket},
     session::{AccountVerifyResult, HelloAction},
@@ -833,6 +833,13 @@ impl PacketProcessor {
         self.live_char_id
     }
 
+    /// Project the current encounter's boss fights for the Live Combat overlay,
+    /// oldest engagement first, limited to the boss groups Combat History is
+    /// set to record.
+    pub fn live_fights(&self) -> Vec<std::sync::Arc<LiveFightSnapshot>> {
+        self.combat.live_snapshots(now_ms())
+    }
+
     /// The socket of the verified main game-client connection, if one is
     /// currently tracked. Used by the UI to map the connection to its owning
     /// OS process (forge-fire relaunch safeguard). Only returned once the
@@ -1347,11 +1354,6 @@ impl PacketProcessor {
             self.encounters.encounters.clear();
             self.encounters.rev = self.encounters.rev.wrapping_add(1);
         }
-    }
-
-    /// Build the current live boss DPS snapshot for the in-game overlay.
-    pub fn live_dps_snapshot(&self) -> Option<realmhound_core::combat::LiveBossDpsSnapshot> {
-        self.combat.live_dps_snapshot()
     }
 
     /// Advance elapsed mission cooldowns before publishing or applying packets.
