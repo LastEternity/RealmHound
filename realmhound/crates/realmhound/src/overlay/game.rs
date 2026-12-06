@@ -275,7 +275,7 @@ mod tests {
         assert_eq!(game.pid, Some(pid));
         assert_eq!(game.window, Some(replacement.0));
         let title = format!("RealmHound preparation regression {}", pid);
-        assert!(!platform::promote(&title));
+        assert!(!platform::promote_with_focus(&title, false));
         let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: this test owns the window and the title buffer is NUL-terminated.
         assert_ne!(
@@ -287,9 +287,9 @@ mod tests {
             },
             0
         );
-        assert!(platform::promote(&title));
+        assert!(platform::promote_with_focus(&title, false));
         drop(replacement);
-        assert!(!platform::promote(&title));
+        assert!(!platform::promote_with_focus(&title, false));
         platform::dismiss_stale(&title, "");
     }
 
