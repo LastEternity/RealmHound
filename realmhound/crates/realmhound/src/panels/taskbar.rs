@@ -885,6 +885,12 @@ pub fn build_taskbar_items(
         if grouped.is_empty() {
             continue;
         }
+        // A choice mission whose options aren't all backed by a mark quest
+        // would lose the unmatched options on a fused pill; keep the plain
+        // mission pill so every option stays visible.
+        if mission_tasks[mi].choice && show_all_choice_options && grouped.len() < inc.len() {
+            continue;
+        }
 
         let is_choice = mission_tasks[mi].choice;
         let (variants, choice, used_quests): (Vec<CombinedVariant>, bool, Vec<usize>) = if is_choice

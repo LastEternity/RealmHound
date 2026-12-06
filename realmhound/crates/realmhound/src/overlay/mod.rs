@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, RichText};
 use realmhound_core::combat::LiveFightSnapshot;
 use realmhound_core::loot::ProcessedLootDrop;
-use realmhound_core::settings::{OverlayWindowSettings, Settings};
+use realmhound_core::settings::{
+    MergedOverlayTab, OverlaySettings, OverlayWindowSettings, Settings,
+};
 use realmhound_core::stream::ConnectionKey;
 
 use crate::panels::loot_filters::{LootFilters, PropertyFilters};
@@ -44,13 +46,20 @@ use crate::rendering::SpriteRenderer;
 mod game;
 mod live_combat;
 mod live_loot;
+pub mod missions;
+mod notes;
 pub mod platform;
+
+pub use missions::MissionsOverlayInput;
 
 /// Window title prefixes. [`platform`] uses them to tell one overlay's windows
 /// from the other's, so they must stay unique and stable. The title actually
 /// given to a window appends [`next_generation`].
+const MERGED_TITLE: &str = "RealmHound Overlay";
 const LIVE_COMBAT_TITLE: &str = "RealmHound Live Combat";
 const LIVE_LOOT_TITLE: &str = "RealmHound Live Loot";
+const MISSIONS_TITLE: &str = "RealmHound Missions";
+const NOTES_TITLE: &str = "RealmHound Notes";
 
 /// Source of the per-window suffix that makes every native overlay title
 /// unique.
@@ -220,6 +229,10 @@ struct WindowRuntime {
     resizable: Option<bool>,
     /// Last native visibility pushed to the backend, for the same reason.
     visible: Option<bool>,
+    /// Last keyboard-activation policy pushed to the platform layer.
+    allow_activate: Option<bool>,
+    /// Whether the inline quick-opacity bar is expanded on this window.
+    opacity_bar_open: bool,
     /// A pass-through or resizable change went out last frame. winit applies
     /// either by rewriting the window's whole native style, which drops the
     /// tweaks [`platform::promote`] added, so they are re-applied next frame
@@ -244,6 +257,8 @@ impl WindowRuntime {
             minimized: None,
             resizable: None,
             visible: None,
+            allow_activate: None,
+            opacity_bar_open: false,
             restyled: false,
             hidden: false,
             last_promoted: None,
@@ -269,6 +284,7 @@ impl WindowRuntime {
         self.minimized = None;
         self.resizable = None;
         self.visible = None;
+        self.allow_activate = None;
         self.restyled = false;
         self.hidden = false;
         self.last_promoted = None;
@@ -362,11 +378,16 @@ impl WindowRuntime {
         ctx: &egui::Context,
         cfg: &OverlayWindowSettings,
         passthrough: bool,
+        allow_activate: bool,
         attached: bool,
     ) {
-        let restyled = std::mem::take(&mut self.restyled);
+        let mut restyled = std::mem::take(&mut self.restyled);
         if !attached || !cfg.visible {
             self.set_visible(ctx, false);
+        }
+        if self.allow_activate != Some(allow_activate) {
+            self.allow_activate = Some(allow_activate);
+            restyled = true;
         }
         if self.passthrough != Some(passthrough) {
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(passthrough));
@@ -412,7 +433,7 @@ impl WindowRuntime {
             // Retire leftovers first: raising the live window afterwards leaves
             // it on top even if the stale one was in front a moment ago.
             platform::dismiss_stale(self.title, &self.native_title);
-            if platform::promote(&self.native_title) {
+            if platform::promote_with_focus(&self.native_title, allow_activate) {
                 if attached && self.visible == Some(true) {
                     self.hidden = platform::order_front(&self.native_title, self.hidden);
                 }
@@ -433,16 +454,21 @@ impl WindowRuntime {
     }
 }
 
-/// Owns both overlay windows and the state they render from.
+/// Owns the overlay windows (either merged into tabs or separate) and their state.
 pub struct OverlayManager {
+    merged_window: WindowRuntime,
     live_combat_window: WindowRuntime,
     live_combat: live_combat::LiveCombatOverlay,
     live_loot_window: WindowRuntime,
     live_loot: live_loot::LiveLootOverlay,
+    missions_window: WindowRuntime,
+    missions: missions::MissionsOverlay,
+    notes_window: WindowRuntime,
+    notes: notes::NotesOverlay,
     /// The game client the overlays attach to.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     game: game::GameWindow,
-    /// Only an attached, expanded Live Combat window needs worker projections.
+    /// Only an attached, expanded Live Combat view needs worker projections.
     live_combat_demand: Arc<AtomicBool>,
     /// Set once if the backend turned out not to support real child windows, so
     /// the warning is logged a single time instead of every frame.
@@ -458,10 +484,15 @@ impl Default for OverlayManager {
 impl OverlayManager {
     pub fn new() -> Self {
         Self {
+            merged_window: WindowRuntime::new(MERGED_TITLE),
             live_combat_window: WindowRuntime::new(LIVE_COMBAT_TITLE),
             live_combat: live_combat::LiveCombatOverlay::default(),
             live_loot_window: WindowRuntime::new(LIVE_LOOT_TITLE),
             live_loot: live_loot::LiveLootOverlay::default(),
+            missions_window: WindowRuntime::new(MISSIONS_TITLE),
+            missions: missions::MissionsOverlay::default(),
+            notes_window: WindowRuntime::new(NOTES_TITLE),
+            notes: notes::NotesOverlay::default(),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             game: game::GameWindow::default(),
             live_combat_demand: Arc::new(AtomicBool::new(false)),
@@ -471,6 +502,20 @@ impl OverlayManager {
 
     pub fn live_combat_signal(&self) -> Arc<AtomicBool> {
         self.live_combat_demand.clone()
+    }
+
+    /// True when the Missions & Quests pane is currently open and expanded, so
+    /// the caller only builds [`MissionsOverlayInput`] when needed.
+    pub fn wants_missions_input(&self, settings: &Arc<RwLock<Settings>>) -> bool {
+        let Ok(s) = settings.read() else {
+            return false;
+        };
+        let o = &s.overlays;
+        if o.merge_into_tabs {
+            o.merged.visible && !o.merged.minimized && o.active_tab == MergedOverlayTab::Missions
+        } else {
+            o.missions.visible && !o.missions.minimized
+        }
     }
 
     /// Record a loot drop for the Live Loot overlay's counters and recent list.
@@ -487,6 +532,14 @@ impl OverlayManager {
         self.live_loot.reset();
     }
 
+    fn close_all_windows(&mut self) {
+        self.merged_window.closed();
+        self.live_combat_window.closed();
+        self.live_loot_window.closed();
+        self.missions_window.closed();
+        self.notes_window.closed();
+    }
+
     /// Render whichever overlays are enabled. Call once per frame from the root
     /// `eframe::App::update`, before the main window's panels.
     ///
@@ -501,6 +554,7 @@ impl OverlayManager {
         sprites: &mut SpriteRenderer,
         live: &[Arc<LiveFightSnapshot>],
         main_connection: Option<ConnectionKey>,
+        missions_input: Option<MissionsOverlayInput<'_>>,
     ) -> bool {
         let Ok(s) = settings.read() else {
             self.live_combat_demand.store(false, Ordering::Relaxed);
@@ -509,19 +563,32 @@ impl OverlayManager {
         if !s.overlays.any_visible() {
             drop(s);
             self.live_combat_demand.store(false, Ordering::Relaxed);
-            self.live_combat_window.closed();
-            self.live_loot_window.closed();
+            self.close_all_windows();
+            if self.notes.take_save_ready(true) {
+                if let Ok(s) = settings.read() {
+                    s.save();
+                }
+            }
             return false;
         }
         let mut cfg = s.overlays.clone();
         let tracking_any = s.combat_history.tracks_any_group();
-        let loot_filters = cfg.live_loot.visible.then(|| {
+        let need_loot_filters = if cfg.merge_into_tabs {
+            cfg.merged.visible && cfg.active_tab == MergedOverlayTab::LiveLoot
+        } else {
+            cfg.live_loot.visible
+        };
+        let loot_filters = need_loot_filters.then(|| {
             (
                 LootFilters::from_live_feed_settings(&s.live_feed.filters),
                 PropertyFilters::from_live_feed_settings(&s.live_feed.filters),
             )
         });
         drop(s);
+
+        if let Some(ref input) = missions_input {
+            self.missions.refresh(&cfg, input);
+        }
 
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let attached = self.game.poll(main_connection);
@@ -531,100 +598,227 @@ impl OverlayManager {
             false
         };
 
-        // Overlays are *immediate* viewports, which eframe can only paint from
-        // inside the parent window's update: asking the overlay's own window to
-        // redraw just bounces the request to its parent. An idle main window
-        // therefore stops refreshing them, and every buffer swap then presents
-        // whichever frame is still sitting in the back buffer -- a long-dead
-        // fight drawn over the live one. Driving the parent keeps both buffers
-        // current for as long as an overlay is on screen.
-        //
-        // The rate is deliberate, not "as fast as the display will go": the
-        // main window is demand-driven everywhere else, and each overlay frame
-        // drags its entire UI along.
-        let animating =
-            cfg.live_combat.visible && !cfg.live_combat.minimized && live.iter().any(|f| !f.ended);
+        let combat_open_and_expanded = if cfg.merge_into_tabs {
+            cfg.merged.visible
+                && !cfg.merged.minimized
+                && cfg.active_tab == MergedOverlayTab::LiveCombat
+        } else {
+            cfg.live_combat.visible && !cfg.live_combat.minimized
+        };
+        let animating = combat_open_and_expanded && live.iter().any(|f| !f.ended);
         ctx.request_repaint_after(if !attached {
             DETACHED_POLL_INTERVAL
-        } else if animating {
+        } else if animating || self.notes.has_unsaved() {
             ACTIVE_FRAME_INTERVAL
         } else {
             IDLE_FRAME_INTERVAL
         });
 
         let before = cfg.clone();
-        let opacity = cfg.clamped_opacity();
         let max_rows = cfg.max_rows();
         let mut combat_visible = false;
         let mut overlays_active = false;
 
-        if cfg.live_combat.visible {
-            let mut content = live_combat::LiveCombatContent {
-                overlay: &mut self.live_combat,
-                fights: live,
-                follow: &mut cfg.live_combat_follow_me,
-                share_bars: &mut cfg.live_combat_share_bars,
-                class_icons: cfg.live_combat_class_icons,
-                tracking_any,
-                max_rows,
-            };
-            let embedded = show_window(
-                ctx,
-                &mut self.live_combat_window,
-                &mut cfg.live_combat,
-                opacity,
-                attached,
-                sprites,
-                &mut content,
-            );
-            let active = attached && !embedded && cfg.live_combat.visible;
-            overlays_active |= active;
-            combat_visible = active && self.live_combat_window.visible == Some(true);
-            self.warn_if_embedded(embedded);
-        } else {
+        let mut opacity = cfg.opacity;
+        let mut content_opacity = cfg.content_opacity;
+
+        if cfg.merge_into_tabs {
             self.live_combat_window.closed();
-        }
-
-        if let Some((bag_filters, item_filters)) = loot_filters {
-            let mut content = live_loot::LiveLootContent {
-                overlay: &mut self.live_loot,
-                filters: &bag_filters,
-                properties: &item_filters,
-            };
-            let embedded = show_window(
-                ctx,
-                &mut self.live_loot_window,
-                &mut cfg.live_loot,
-                opacity,
-                attached,
-                sprites,
-                &mut content,
-            );
-            overlays_active |= attached && !embedded && cfg.live_loot.visible;
-            self.warn_if_embedded(embedded);
-        } else {
             self.live_loot_window.closed();
-        }
+            self.missions_window.closed();
+            self.notes_window.closed();
 
-        if cfg.live_combat != before.live_combat
-            || cfg.live_loot != before.live_loot
-            || cfg.live_combat_follow_me != before.live_combat_follow_me
-            || cfg.live_combat_share_bars != before.live_combat_share_bars
-        {
-            if let Ok(mut s) = settings.write() {
-                // Only the state the windows themselves own. Writing the whole
-                // struct back would clobber a preference the settings tab
-                // changed after this clone was taken.
-                s.overlays.live_combat = cfg.live_combat.clone();
-                s.overlays.live_loot = cfg.live_loot.clone();
-                s.overlays.live_combat_follow_me = cfg.live_combat_follow_me;
-                s.overlays.live_combat_share_bars = cfg.live_combat_share_bars;
+            if cfg.merged.visible {
+                let mut merged_win = cfg.merged.clone();
+                let allow_activate =
+                    !merged_win.locked && cfg.active_tab == MergedOverlayTab::Notes;
+                let native_title = self.merged_window.native_title.clone();
+                let mut content = MergedContent {
+                    live_combat: &mut self.live_combat,
+                    live_loot: &mut self.live_loot,
+                    missions: &mut self.missions,
+                    notes: &mut self.notes,
+                    cfg: &mut cfg,
+                    fights: live,
+                    loot_filters: loot_filters.as_ref(),
+                    tracking_any,
+                    max_rows,
+                    locked: merged_win.locked,
+                    native_title: &native_title,
+                };
+                let embedded = show_window(
+                    ctx,
+                    &mut self.merged_window,
+                    &mut merged_win,
+                    &mut opacity,
+                    &mut content_opacity,
+                    allow_activate,
+                    attached,
+                    sprites,
+                    &mut content,
+                );
+                cfg.merged = merged_win;
+                let active = attached && !embedded && cfg.merged.visible;
+                overlays_active |= active;
+                combat_visible = active
+                    && self.merged_window.visible == Some(true)
+                    && !cfg.merged.minimized
+                    && cfg.active_tab == MergedOverlayTab::LiveCombat;
+                self.warn_if_embedded(embedded);
+            } else {
+                self.merged_window.closed();
+            }
+        } else {
+            self.merged_window.closed();
+
+            if cfg.live_combat.visible {
+                let mut content = live_combat::LiveCombatContent {
+                    overlay: &mut self.live_combat,
+                    fights: live,
+                    follow: &mut cfg.live_combat_follow_me,
+                    share_bars: &mut cfg.live_combat_share_bars,
+                    class_icons: cfg.live_combat_class_icons,
+                    tracking_any,
+                    max_rows,
+                };
+                let embedded = show_window(
+                    ctx,
+                    &mut self.live_combat_window,
+                    &mut cfg.live_combat,
+                    &mut opacity,
+                    &mut content_opacity,
+                    false,
+                    attached,
+                    sprites,
+                    &mut content,
+                );
+                let active = attached && !embedded && cfg.live_combat.visible;
+                overlays_active |= active;
+                combat_visible = active
+                    && self.live_combat_window.visible == Some(true)
+                    && !cfg.live_combat.minimized;
+                self.warn_if_embedded(embedded);
+            } else {
+                self.live_combat_window.closed();
+            }
+
+            if let Some((bag_filters, item_filters)) = loot_filters {
+                let mut content = live_loot::LiveLootContent {
+                    overlay: &mut self.live_loot,
+                    filters: &bag_filters,
+                    properties: &item_filters,
+                };
+                let embedded = show_window(
+                    ctx,
+                    &mut self.live_loot_window,
+                    &mut cfg.live_loot,
+                    &mut opacity,
+                    &mut content_opacity,
+                    false,
+                    attached,
+                    sprites,
+                    &mut content,
+                );
+                overlays_active |= attached && !embedded && cfg.live_loot.visible;
+                self.warn_if_embedded(embedded);
+            } else {
+                self.live_loot_window.closed();
+            }
+
+            if cfg.missions.visible {
+                let mut missions_win = cfg.missions.clone();
+                let mut content = missions::MissionsContent {
+                    overlay: &mut self.missions,
+                    cfg: &mut cfg,
+                };
+                let embedded = show_window(
+                    ctx,
+                    &mut self.missions_window,
+                    &mut missions_win,
+                    &mut opacity,
+                    &mut content_opacity,
+                    false,
+                    attached,
+                    sprites,
+                    &mut content,
+                );
+                cfg.missions = missions_win;
+                overlays_active |= attached && !embedded && cfg.missions.visible;
+                self.warn_if_embedded(embedded);
+            } else {
+                self.missions_window.closed();
+            }
+
+            if cfg.notes.visible {
+                let allow_activate = !cfg.notes.locked;
+                let native_title = self.notes_window.native_title.clone();
+                let mut notes_win = cfg.notes.clone();
+                let mut content = notes::NotesContent {
+                    overlay: &mut self.notes,
+                    text: &mut cfg.notes_text,
+                    locked: notes_win.locked,
+                    native_title: &native_title,
+                };
+                let embedded = show_window(
+                    ctx,
+                    &mut self.notes_window,
+                    &mut notes_win,
+                    &mut opacity,
+                    &mut content_opacity,
+                    allow_activate,
+                    attached,
+                    sprites,
+                    &mut content,
+                );
+                cfg.notes = notes_win;
+                overlays_active |= attached && !embedded && cfg.notes.visible;
+                self.warn_if_embedded(embedded);
+            } else {
+                self.notes_window.closed();
             }
         }
-        self.live_combat_demand.store(
-            combat_visible && !cfg.live_combat.minimized,
-            Ordering::Relaxed,
-        );
+
+        cfg.opacity = opacity;
+        cfg.content_opacity = content_opacity;
+
+        let notes_ready_to_persist = self.notes.take_save_ready(false);
+        let prefs_changed = cfg.active_tab != before.active_tab
+            || (cfg.opacity - before.opacity).abs() > f32::EPSILON
+            || (cfg.content_opacity - before.content_opacity).abs() > f32::EPSILON
+            || cfg.missions_display_mode != before.missions_display_mode;
+
+        if cfg.merged != before.merged
+            || cfg.live_combat != before.live_combat
+            || cfg.live_loot != before.live_loot
+            || cfg.missions != before.missions
+            || cfg.notes != before.notes
+            || cfg.live_combat_follow_me != before.live_combat_follow_me
+            || cfg.live_combat_share_bars != before.live_combat_share_bars
+            || cfg.notes_text != before.notes_text
+            || prefs_changed
+            || notes_ready_to_persist
+        {
+            if let Ok(mut s) = settings.write() {
+                // Only write back the fields the windows themselves mutate.
+                s.overlays.merged = cfg.merged.clone();
+                s.overlays.live_combat = cfg.live_combat.clone();
+                s.overlays.live_loot = cfg.live_loot.clone();
+                s.overlays.missions = cfg.missions.clone();
+                s.overlays.notes = cfg.notes.clone();
+                s.overlays.active_tab = cfg.active_tab;
+                s.overlays.opacity = cfg.opacity;
+                s.overlays.content_opacity = cfg.content_opacity;
+                s.overlays.live_combat_follow_me = cfg.live_combat_follow_me;
+                s.overlays.live_combat_share_bars = cfg.live_combat_share_bars;
+                s.overlays.missions_display_mode = cfg.missions_display_mode;
+                s.overlays.notes_text = cfg.notes_text.clone();
+                if prefs_changed || notes_ready_to_persist {
+                    s.save();
+                }
+            }
+        }
+        self.live_combat_demand
+            .store(combat_visible, Ordering::Relaxed);
         overlays_active
     }
 
@@ -636,6 +830,177 @@ impl OverlayManager {
             );
         }
     }
+}
+
+/// Combined tabbed overlay body hosting Combat, Loot, Missions, and Notes.
+struct MergedContent<'a> {
+    live_combat: &'a mut live_combat::LiveCombatOverlay,
+    live_loot: &'a mut live_loot::LiveLootOverlay,
+    missions: &'a mut missions::MissionsOverlay,
+    notes: &'a mut notes::NotesOverlay,
+    cfg: &'a mut OverlaySettings,
+    fights: &'a [Arc<LiveFightSnapshot>],
+    loot_filters: Option<&'a (LootFilters, PropertyFilters)>,
+    tracking_any: bool,
+    max_rows: usize,
+    locked: bool,
+    native_title: &'a str,
+}
+
+impl OverlayContent for MergedContent<'_> {
+    fn title_extras(&mut self, ui: &mut egui::Ui) {
+        match self.cfg.active_tab {
+            MergedOverlayTab::LiveCombat => {
+                let mut content = live_combat::LiveCombatContent {
+                    overlay: self.live_combat,
+                    fights: self.fights,
+                    follow: &mut self.cfg.live_combat_follow_me,
+                    share_bars: &mut self.cfg.live_combat_share_bars,
+                    class_icons: self.cfg.live_combat_class_icons,
+                    tracking_any: self.tracking_any,
+                    max_rows: self.max_rows,
+                };
+                content.title_extras(ui);
+            }
+            MergedOverlayTab::LiveLoot => {
+                if let Some((filters, properties)) = self.loot_filters {
+                    let mut content = live_loot::LiveLootContent {
+                        overlay: self.live_loot,
+                        filters,
+                        properties,
+                    };
+                    content.title_extras(ui);
+                }
+            }
+            MergedOverlayTab::Missions => {
+                let mut content = missions::MissionsContent {
+                    overlay: self.missions,
+                    cfg: self.cfg,
+                };
+                content.title_extras(ui);
+            }
+            MergedOverlayTab::Notes => {
+                let mut content = notes::NotesContent {
+                    overlay: self.notes,
+                    text: &mut self.cfg.notes_text,
+                    locked: self.locked,
+                    native_title: self.native_title,
+                };
+                content.title_extras(ui);
+            }
+        }
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, sprites: &mut SpriteRenderer, hits: &mut HitRegions) {
+        render_merged_tab_strip(ui, &mut self.cfg.active_tab, hits);
+        divider(ui);
+        match self.cfg.active_tab {
+            MergedOverlayTab::LiveCombat => {
+                let mut content = live_combat::LiveCombatContent {
+                    overlay: self.live_combat,
+                    fights: self.fights,
+                    follow: &mut self.cfg.live_combat_follow_me,
+                    share_bars: &mut self.cfg.live_combat_share_bars,
+                    class_icons: self.cfg.live_combat_class_icons,
+                    tracking_any: self.tracking_any,
+                    max_rows: self.max_rows,
+                };
+                content.body(ui, sprites, hits);
+            }
+            MergedOverlayTab::LiveLoot => {
+                if let Some((filters, properties)) = self.loot_filters {
+                    let mut content = live_loot::LiveLootContent {
+                        overlay: self.live_loot,
+                        filters,
+                        properties,
+                    };
+                    content.body(ui, sprites, hits);
+                }
+            }
+            MergedOverlayTab::Missions => {
+                let mut content = missions::MissionsContent {
+                    overlay: self.missions,
+                    cfg: self.cfg,
+                };
+                content.body(ui, sprites, hits);
+            }
+            MergedOverlayTab::Notes => {
+                let mut content = notes::NotesContent {
+                    overlay: self.notes,
+                    text: &mut self.cfg.notes_text,
+                    locked: self.locked,
+                    native_title: self.native_title,
+                };
+                content.body(ui, sprites, hits);
+            }
+        }
+    }
+}
+
+/// Render the 4-tab selector (`Combat` | `Loot` | `Missions` | `Notes`) and
+/// register its bounding rectangle in `hits` so a locked overlay can still
+/// switch tabs without unlocking.
+fn render_merged_tab_strip(
+    ui: &mut egui::Ui,
+    active_tab: &mut MergedOverlayTab,
+    hits: &mut HitRegions,
+) {
+    const GAP: f32 = 3.0;
+    const H: f32 = 18.0;
+    let count = MergedOverlayTab::ALL.len() as f32;
+    let tab_w = ((ui.available_width() - GAP * (count - 1.0)) / count).max(34.0);
+    let resp = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        for tab in MergedOverlayTab::ALL {
+            let selected = *active_tab == tab;
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(tab_w, H), egui::Sense::click());
+            if ui.is_rect_visible(rect) {
+                let hovered = response.hovered();
+                let (fill, stroke, text_col) = if selected {
+                    (
+                        Color32::from_rgb(42, 58, 88),
+                        Color32::from_rgb(110, 145, 200),
+                        Color32::from_rgb(225, 235, 252),
+                    )
+                } else if hovered {
+                    (
+                        Color32::from_gray(48),
+                        Color32::from_gray(78),
+                        Color32::from_gray(220),
+                    )
+                } else {
+                    (
+                        Color32::from_gray(32),
+                        Color32::from_gray(62),
+                        Color32::from_gray(165),
+                    )
+                };
+                ui.painter().rect_filled(rect, CornerRadius::same(3), fill);
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(3),
+                    egui::Stroke::new(1.0_f32, stroke),
+                    egui::StrokeKind::Inside,
+                );
+                let galley = ui.painter().layout_no_wrap(
+                    tab.short_label().to_owned(),
+                    egui::FontId::proportional(10.5),
+                    text_col,
+                );
+                let text_pos = egui::pos2(
+                    rect.center().x - galley.size().x * 0.5,
+                    rect.center().y - galley.size().y * 0.5,
+                );
+                ui.painter().galley(text_pos, galley, text_col);
+            }
+            overlay_tooltip(ui, &response, tab.label());
+            if response.clicked() && !selected {
+                *active_tab = tab;
+            }
+        }
+    });
+    hits.add(resp.response.rect);
 }
 
 /// What an individual overlay contributes to the shared window frame.
@@ -685,11 +1050,14 @@ impl HitRegions {
 ///
 /// Returns `true` when the backend could not give us a real child window, in
 /// which case nothing was drawn.
+#[allow(clippy::too_many_arguments)]
 fn show_window(
     ctx: &egui::Context,
     runtime: &mut WindowRuntime,
     cfg: &mut OverlayWindowSettings,
-    opacity: f32,
+    opacity: &mut f32,
+    content_opacity: &mut f32,
+    allow_activate: bool,
     attached: bool,
     sprites: &mut SpriteRenderer,
     content: &mut dyn OverlayContent,
@@ -711,7 +1079,7 @@ fn show_window(
         if !attached {
             // Keep the window alive but off screen while the game is not in
             // front, so reattaching does not pay for a fresh native window.
-            runtime.sync_native(ctx, cfg, cfg.locked, attached);
+            runtime.sync_native(ctx, cfg, cfg.locked, allow_activate, attached);
             return;
         }
         persist_geometry(ctx, cfg);
@@ -721,25 +1089,33 @@ fn show_window(
         // before anything the closure draws.
         let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4));
 
-        // Only the backdrop takes the opacity. Fading the text along with it
-        // (which is all a window-opacity overlay can do) makes the numbers
-        // unreadable against a bright game background, which defeats the point.
+        let clamped_bg = opacity.clamp(0.1, 1.0);
+        let clamped_fg = content_opacity.clamp(0.2, 1.0);
         let mut hits = HitRegions::default();
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             wipe_buffer(ui);
             ui.painter().rect_filled(
                 ui.ctx().viewport_rect(),
                 CornerRadius::same(8),
-                BACKDROP.gamma_multiply(perceptual_alpha(opacity)),
+                BACKDROP.gamma_multiply(perceptual_alpha(clamped_bg)),
             );
             // Floating scrollbars only materialize on hover, and a locked
             // overlay never sees a hover, so the user would have nothing to aim
             // at. A solid bar is always there to grab.
             ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
-            chrome(ui, title, cfg, content);
+            chrome(ui, title, cfg, &mut runtime.opacity_bar_open, content);
             if !cfg.minimized {
+                if runtime.opacity_bar_open {
+                    divider(ui);
+                    opacity_bar(ui, opacity, content_opacity, &mut hits);
+                }
                 divider(ui);
-                content.body(ui, sprites, &mut hits);
+                ui.scope(|ui| {
+                    if clamped_fg < 0.999 {
+                        ui.multiply_opacity(clamped_fg);
+                    }
+                    content.body(ui, sprites, &mut hits);
+                });
                 resize_grip(ui, cfg.locked);
             }
         });
@@ -762,14 +1138,21 @@ fn show_window(
         // Viewport commands target whichever viewport is current, so this has to
         // run inside the callback: from outside it would reconfigure the main
         // window instead. Last, so this frame's chrome clicks are included.
-        runtime.sync_native(ctx, cfg, cfg.locked && !over_chrome, attached);
+        runtime.sync_native(
+            ctx,
+            cfg,
+            cfg.locked && !over_chrome,
+            allow_activate,
+            attached,
+        );
     });
 
     // Windows rewrites extended styles when queued visibility/style commands
-    // are applied. Restore no-activation before returning to the event loop.
+    // are applied. Restore no-activation (or activation for unlocked Notes)
+    // before returning to the event loop.
     #[cfg(windows)]
     if !embedded && runtime.restyled && runtime.next_promotion_retry.is_none() {
-        if platform::promote(&runtime.native_title) {
+        if platform::promote_with_focus(&runtime.native_title, allow_activate) {
             runtime.restyled = false;
             runtime.last_promoted = Some(Instant::now());
         } else {
@@ -897,11 +1280,12 @@ fn persist_geometry(ctx: &egui::Context, cfg: &mut OverlayWindowSettings) {
 }
 
 /// The shared title bar: drag handle, overlay-specific buttons, then
-/// lock / minimize / close.
+/// opacity / lock / minimize / close.
 fn chrome(
     ui: &mut egui::Ui,
     title: &str,
     cfg: &mut OverlayWindowSettings,
+    opacity_open: &mut bool,
     content: &mut dyn OverlayContent,
 ) {
     let locked = cfg.locked;
@@ -946,9 +1330,81 @@ fn chrome(
             if lock_button(ui, locked, tip).clicked() {
                 cfg.locked = !cfg.locked;
             }
+            if !cfg.minimized && opacity_button(ui, *opacity_open).clicked() {
+                *opacity_open = !*opacity_open;
+            }
             content.title_extras(ui);
         });
     });
+}
+
+/// Vector-drawn sliders button that toggles the inline opacity controls.
+fn opacity_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(16.0, TITLE_BAR_H), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let color = if active {
+            Color32::from_rgb(120, 160, 230)
+        } else {
+            ui.style().interact(&response).fg_stroke.color
+        };
+        paint_opacity_sliders(ui.painter(), rect.center(), color);
+    }
+    overlay_tooltip(ui, &response, "Adjust background and content opacity");
+    response
+}
+
+fn paint_opacity_sliders(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let stroke = egui::Stroke::new(1.2_f32, color);
+    for (dy, knob_dx) in [(-2.5_f32, 1.8_f32), (2.5_f32, -1.8_f32)] {
+        let y = center.y + dy;
+        painter.line_segment(
+            [egui::pos2(center.x - 4.5, y), egui::pos2(center.x + 4.5, y)],
+            stroke,
+        );
+        painter.circle_filled(egui::pos2(center.x + knob_dx, y), 1.8, color);
+    }
+}
+
+/// Compact inline opacity sliders (Background & Content) registered in `hits`
+/// so they remain interactive even while the overlay is locked.
+fn opacity_bar(
+    ui: &mut egui::Ui,
+    bg_opacity: &mut f32,
+    content_opacity: &mut f32,
+    hits: &mut HitRegions,
+) {
+    let inner = ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (id_salt, label, val, min_v) in [
+            ("ov_bg_op", "Bg", bg_opacity, 0.10_f32),
+            ("ov_fg_op", "Text", content_opacity, 0.20_f32),
+        ] {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_sized(
+                    egui::vec2(26.0, 14.0),
+                    egui::Label::new(
+                        RichText::new(label)
+                            .size(10.0)
+                            .color(Color32::from_gray(175)),
+                    ),
+                );
+                let pct = (*val * 100.0).round() as i32;
+                let avail = (ui.available_width() - 32.0).clamp(40.0, 220.0);
+                ui.spacing_mut().slider_width = avail;
+                ui.push_id(id_salt, |ui| {
+                    ui.add(egui::Slider::new(val, min_v..=1.0).show_value(false));
+                });
+                ui.label(
+                    RichText::new(format!("{pct}%"))
+                        .size(10.0)
+                        .color(Color32::from_gray(165)),
+                );
+            });
+        }
+    });
+    hits.add(inner.response.rect);
 }
 
 /// Strip the product prefix: the overlay is only ~300px wide and the user knows
@@ -1221,7 +1677,7 @@ mod tests {
         runtime.native_title = format!("RealmHound missing preparation {}", std::process::id());
         let ctx = egui::Context::default();
         let output = ctx.run(Default::default(), |ctx| {
-            runtime.sync_native(ctx, &cfg, cfg.locked, true);
+            runtime.sync_native(ctx, &cfg, cfg.locked, false, true);
         });
         assert_eq!(runtime.visible, Some(false));
         assert!(runtime.last_promoted.is_none());
@@ -1244,7 +1700,7 @@ mod tests {
                 .iter()
                 .any(|command| matches!(command, egui::ViewportCommand::Visible(true))));
             let _ = ctx.run(Default::default(), |ctx| {
-                runtime.sync_native(ctx, &cfg, cfg.locked, false);
+                runtime.sync_native(ctx, &cfg, cfg.locked, false, false);
             });
             assert_eq!(runtime.visible, Some(false));
         }
@@ -1281,11 +1737,12 @@ mod tests {
             runtime.last_promoted = last;
             runtime.restyled = true;
             runtime.visible = Some(false);
+            runtime.allow_activate = Some(false);
             runtime.passthrough = Some(cfg.locked);
             runtime.minimized = Some(cfg.minimized);
             runtime.resizable = Some(!cfg.locked);
             let _ = ctx.run(Default::default(), |ctx| {
-                runtime.sync_native(ctx, &cfg, cfg.locked, false);
+                runtime.sync_native(ctx, &cfg, cfg.locked, false, false);
             });
             assert_eq!(runtime.last_promoted, last);
             assert!(runtime.restyled);
@@ -1293,7 +1750,7 @@ mod tests {
             let retry = std::time::Instant::now() + std::time::Duration::from_secs(60);
             runtime.next_promotion_retry = Some(retry);
             let _ = ctx.run(Default::default(), |ctx| {
-                runtime.sync_native(ctx, &cfg, cfg.locked, false);
+                runtime.sync_native(ctx, &cfg, cfg.locked, false, false);
             });
             assert_eq!(runtime.last_promoted, last);
             assert_eq!(runtime.next_promotion_retry, Some(retry));
@@ -1301,7 +1758,7 @@ mod tests {
             runtime.next_promotion_retry =
                 Some(std::time::Instant::now() - super::PROMOTE_RETRY_INTERVAL);
             let _ = ctx.run(Default::default(), |ctx| {
-                runtime.sync_native(ctx, &cfg, cfg.locked, false);
+                runtime.sync_native(ctx, &cfg, cfg.locked, false, false);
             });
             assert_eq!(runtime.last_promoted, last);
             assert!(runtime.restyled);
@@ -1320,23 +1777,28 @@ mod tests {
         let signal: Arc<AtomicBool> = overlays.live_combat_signal();
         let ctx = egui::Context::default();
         let mut sprites = SpriteRenderer::new();
-        for (combat, loot, collapsed) in [
-            (false, false, false),
-            (false, true, false),
-            (true, false, true),
-            (true, false, false),
-        ] {
-            {
-                let mut s = settings.write().unwrap();
-                s.overlays.live_combat.visible = combat;
-                s.overlays.live_combat.minimized = collapsed;
-                s.overlays.live_loot.visible = loot;
+        for merge in [true, false] {
+            for (combat, loot, collapsed) in [
+                (false, false, false),
+                (false, true, false),
+                (true, false, true),
+                (true, false, false),
+            ] {
+                {
+                    let mut s = settings.write().unwrap();
+                    s.overlays.merge_into_tabs = merge;
+                    s.overlays.merged.visible = combat || loot;
+                    s.overlays.merged.minimized = collapsed;
+                    s.overlays.live_combat.visible = combat;
+                    s.overlays.live_combat.minimized = collapsed;
+                    s.overlays.live_loot.visible = loot;
+                }
+                signal.store(true, Ordering::Relaxed);
+                let _ = ctx.run(Default::default(), |ctx| {
+                    assert!(!overlays.render(ctx, &settings, &mut sprites, &[], None, None));
+                });
+                assert!(!signal.load(Ordering::Relaxed));
             }
-            signal.store(true, Ordering::Relaxed);
-            let _ = ctx.run(Default::default(), |ctx| {
-                assert!(!overlays.render(ctx, &settings, &mut sprites, &[], None));
-            });
-            assert!(!signal.load(Ordering::Relaxed));
         }
     }
 
@@ -1431,8 +1893,15 @@ mod tests {
 
         let font = egui::FontId::proportional(11.0);
         ctx.fonts_mut(|fonts| {
-            // The lock toggle is painted, not typed, so it is not listed here.
-            for glyph in [CLOSE_GLYPH, MINIMIZE_GLYPH, RESTORE_GLYPH, RESET_GLYPH] {
+            // The lock and opacity toggles are painted, not typed, so they are not listed here.
+            for glyph in [
+                CLOSE_GLYPH,
+                MINIMIZE_GLYPH,
+                RESTORE_GLYPH,
+                RESET_GLYPH,
+                super::notes::COPY_GLYPH,
+                super::missions::MODE_GLYPH,
+            ] {
                 assert!(
                     fonts.has_glyphs(&font, glyph),
                     "{glyph:?} has no glyph and would render as a tofu box"

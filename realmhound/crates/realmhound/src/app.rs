@@ -7582,9 +7582,12 @@ impl RealmHoundApp {
         }
     }
 
-    /// Settings for the floating Live Combat / Live Loot overlay windows.
+    /// Settings for the floating overlay windows (tabbed or separate).
     fn render_overlay_settings(&mut self, ui: &mut egui::Ui, shadcn: &crate::shadcn_ui::Shadcn) {
-        use realmhound_core::settings::MAX_LIVE_COMBAT_ROWS;
+        use realmhound_core::settings::{
+            MergedOverlayTab, OverlayMissionFilterSource, OverlayMissionsDisplayMode,
+            OverlayQuestFilterSource, OverlayQuestSide, MAX_LIVE_COMBAT_ROWS,
+        };
 
         ui.add_space(10.0);
         ui.heading("Overlays");
@@ -7599,21 +7602,95 @@ impl RealmHoundApp {
         let mut changed = false;
 
         shadcn.card(ui, "overlay_windows", "Windows", |ui| {
-            changed |= shadcn
+            let was_merged = overlays.merge_into_tabs;
+            let merge_resp = shadcn
                 .switch(
                     ui,
-                    &mut overlays.live_combat.visible,
-                    "Show the Live Combat overlay",
+                    &mut overlays.merge_into_tabs,
+                    "Merge overlays into a single tabbed window",
                 )
-                .changed();
-            ui.add_space(4.0);
-            changed |= shadcn
-                .switch(
-                    ui,
-                    &mut overlays.live_loot.visible,
-                    "Show the Live Loot overlay",
-                )
-                .changed();
+                .hover_tip(
+                    "Combines Live Combat, Live Loot, Missions & Quests, and Notes into one \
+                     tabbed window (enabled by default). Turn off to place and show each of \
+                     the four overlays independently.",
+                );
+            if merge_resp.changed() {
+                changed = true;
+                if overlays.merge_into_tabs && !was_merged {
+                    if overlays.live_combat.visible
+                        || overlays.live_loot.visible
+                        || overlays.missions.visible
+                        || overlays.notes.visible
+                    {
+                        overlays.merged.visible = true;
+                    }
+                } else if !overlays.merge_into_tabs && was_merged && overlays.merged.visible {
+                    let any_sep = overlays.live_combat.visible
+                        || overlays.live_loot.visible
+                        || overlays.missions.visible
+                        || overlays.notes.visible;
+                    if !any_sep {
+                        match overlays.active_tab {
+                            MergedOverlayTab::LiveCombat => overlays.live_combat.visible = true,
+                            MergedOverlayTab::LiveLoot => overlays.live_loot.visible = true,
+                            MergedOverlayTab::Missions => overlays.missions.visible = true,
+                            MergedOverlayTab::Notes => overlays.notes.visible = true,
+                        }
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
+
+            if overlays.merge_into_tabs {
+                changed |= shadcn
+                    .switch(
+                        ui,
+                        &mut overlays.merged.visible,
+                        "Show the RealmHound overlay",
+                    )
+                    .changed();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Active tab:");
+                    for tab in MergedOverlayTab::ALL {
+                        let selected = overlays.active_tab == tab;
+                        if ui.selectable_label(selected, tab.label()).clicked() && !selected {
+                            overlays.active_tab = tab;
+                            changed = true;
+                        }
+                    }
+                });
+            } else {
+                changed |= shadcn
+                    .switch(
+                        ui,
+                        &mut overlays.live_combat.visible,
+                        "Show the Live Combat overlay",
+                    )
+                    .changed();
+                ui.add_space(4.0);
+                changed |= shadcn
+                    .switch(
+                        ui,
+                        &mut overlays.live_loot.visible,
+                        "Show the Live Loot overlay",
+                    )
+                    .changed();
+                ui.add_space(4.0);
+                changed |= shadcn
+                    .switch(
+                        ui,
+                        &mut overlays.missions.visible,
+                        "Show the Missions & Quests overlay",
+                    )
+                    .changed();
+                ui.add_space(4.0);
+                changed |= shadcn
+                    .switch(ui, &mut overlays.notes.visible, "Show the Notes overlay")
+                    .changed();
+            }
+
             if overlays.any_visible() && !crate::overlay::platform::is_supported() {
                 #[cfg(target_os = "linux")]
                 let restart_available = crate::overlay::platform::can_restart_for_overlays();
@@ -7635,21 +7712,43 @@ impl RealmHoundApp {
         ui.add_space(10.0);
 
         shadcn.card(ui, "overlay_lock", "Lock", |ui| {
-            changed |= shadcn
-                .switch(
-                    ui,
-                    &mut overlays.live_combat.locked,
-                    "Lock the Live Combat overlay",
-                )
-                .changed();
-            ui.add_space(4.0);
-            changed |= shadcn
-                .switch(
-                    ui,
-                    &mut overlays.live_loot.locked,
-                    "Lock the Live Loot overlay",
-                )
-                .changed();
+            if overlays.merge_into_tabs {
+                changed |= shadcn
+                    .switch(
+                        ui,
+                        &mut overlays.merged.locked,
+                        "Lock the RealmHound overlay",
+                    )
+                    .changed();
+            } else {
+                changed |= shadcn
+                    .switch(
+                        ui,
+                        &mut overlays.live_combat.locked,
+                        "Lock the Live Combat overlay",
+                    )
+                    .changed();
+                ui.add_space(4.0);
+                changed |= shadcn
+                    .switch(
+                        ui,
+                        &mut overlays.live_loot.locked,
+                        "Lock the Live Loot overlay",
+                    )
+                    .changed();
+                ui.add_space(4.0);
+                changed |= shadcn
+                    .switch(
+                        ui,
+                        &mut overlays.missions.locked,
+                        "Lock the Missions & Quests overlay",
+                    )
+                    .changed();
+                ui.add_space(4.0);
+                changed |= shadcn
+                    .switch(ui, &mut overlays.notes.locked, "Lock the Notes overlay")
+                    .changed();
+            }
         });
 
         ui.add_space(10.0);
@@ -7660,9 +7759,33 @@ impl RealmHoundApp {
             // a value it did not produce makes it report a change every frame,
             // which walks the setting to the end of its range.
             changed |= shadcn
-                .slider_value(ui, "overlay_opacity", &mut overlays.opacity, 0.2, 1.0)
+                .slider_value(ui, "overlay_opacity", &mut overlays.opacity, 0.1, 1.0)
                 .changed();
             ui.label(RichText::new(format!("{:.0}%", overlays.opacity * 100.0)).weak());
+
+            ui.add_space(6.0);
+            ui.label("Content opacity (text, icons, bars)");
+            changed |= shadcn
+                .slider_value(
+                    ui,
+                    "overlay_content_opacity",
+                    &mut overlays.content_opacity,
+                    0.2,
+                    1.0,
+                )
+                .changed();
+            ui.label(RichText::new(format!("{:.0}%", overlays.content_opacity * 100.0)).weak());
+
+            if (overlays.opacity - 0.9).abs() > 0.005
+                || (overlays.content_opacity - 1.0).abs() > 0.005
+            {
+                ui.add_space(6.0);
+                if shadcn.btn(ui, "🔄 Reset opacity to defaults").clicked() {
+                    overlays.opacity = 0.9;
+                    overlays.content_opacity = 1.0;
+                    changed = true;
+                }
+            }
         });
 
         ui.add_space(10.0);
@@ -7725,6 +7848,151 @@ impl RealmHoundApp {
             ui.add_space(8.0);
             if shadcn.btn(ui, "🔄 Reset session tally").clicked() {
                 self.overlays.reset_live_loot();
+            }
+        });
+
+        ui.add_space(10.0);
+
+        shadcn.card(
+            ui,
+            "overlay_missions_quests",
+            "Missions & Quests overlay",
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Display style:");
+                    for mode in OverlayMissionsDisplayMode::ALL {
+                        let selected = overlays.missions_display_mode == mode;
+                        if ui.selectable_label(selected, mode.label()).clicked() && !selected {
+                            overlays.missions_display_mode = mode;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                changed |= shadcn
+                    .switch(
+                        ui,
+                        &mut overlays.missions_show_missions,
+                        "Show Missions section",
+                    )
+                    .changed();
+                if overlays.missions_show_missions {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Missions source:");
+                        for src in OverlayMissionFilterSource::ALL {
+                            let selected = overlays.missions_source == src;
+                            if ui.selectable_label(selected, src.label()).clicked() && !selected {
+                                overlays.missions_source = src;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    changed |= shadcn
+                        .switch(
+                            ui,
+                            &mut overlays.missions_show_claimable,
+                            "Include claimable missions",
+                        )
+                        .changed();
+                    ui.add_space(4.0);
+                    changed |= shadcn
+                        .switch(
+                            ui,
+                            &mut overlays.missions_only_eligible,
+                            "Only show missions eligible for current character",
+                        )
+                        .changed();
+                    ui.add_space(4.0);
+                    changed |= shadcn
+                        .switch(ui, &mut overlays.missions_show_names, "Show mission titles")
+                        .changed();
+                    ui.add_space(4.0);
+                    changed |= shadcn
+                        .switch(
+                            ui,
+                            &mut overlays.missions_show_rewards,
+                            "Show mission BXP and item rewards",
+                        )
+                        .changed();
+                }
+
+                ui.add_space(8.0);
+                changed |= shadcn
+                    .switch(
+                        ui,
+                        &mut overlays.missions_show_quests,
+                        "Show Daily Quests section",
+                    )
+                    .changed();
+                if overlays.missions_show_quests {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Quests source:");
+                        for src in OverlayQuestFilterSource::ALL {
+                            let selected = overlays.quests_source == src;
+                            if ui.selectable_label(selected, src.label()).clicked() && !selected {
+                                overlays.quests_source = src;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Mark counts:");
+                        for side in OverlayQuestSide::ALL {
+                            let selected = overlays.quests_side == side;
+                            if ui.selectable_label(selected, side.label()).clicked() && !selected {
+                                overlays.quests_side = side;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    changed |= shadcn
+                        .switch(
+                            ui,
+                            &mut overlays.quests_only_with_progress,
+                            "Only show quests where I own at least 1 mark",
+                        )
+                        .changed();
+                    ui.add_space(4.0);
+                    changed |= shadcn
+                        .switch(ui, &mut overlays.quests_show_names, "Show quest titles")
+                        .changed();
+                    ui.add_space(4.0);
+                    changed |= shadcn
+                        .switch(
+                            ui,
+                            &mut overlays.quests_show_rewards,
+                            "Show quest reward icons",
+                        )
+                        .changed();
+                }
+            },
+        );
+
+        ui.add_space(10.0);
+
+        shadcn.card(ui, "overlay_notes", "Notes overlay", |ui| {
+            ui.label(
+                RichText::new(
+                    "Scratchpad synced with the Notes overlay / tab. Unlock the overlay in-game \
+                     to type directly on top of RotMG, or edit here.",
+                )
+                .weak(),
+            );
+            ui.add_space(6.0);
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut overlays.notes_text)
+                    .id_salt("settings_overlay_notes_edit")
+                    .hint_text("Type notes here…")
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(5),
+            );
+            if resp.changed() {
+                changed = true;
             }
         });
 
@@ -10435,13 +10703,59 @@ impl eframe::App for RealmHoundApp {
         // before the main window's panels and are unaffected by modal blocking.
         // They also drive their own repaints while open, which is what keeps a
         // live fight's clock-derived numbers moving.
-        let overlays_active = self.overlays.render(
-            ctx,
-            &self.settings,
-            &mut self.sprite_renderer,
-            &self.live_fights,
-            self.main_connection,
-        );
+        let overlays_active = if self.overlays.wants_missions_input(&self.settings) {
+            let overlay_connected = matches!(
+                self.view_state.main_account_status,
+                MainAccountStatus::Connected
+            );
+            let overlay_char_id = self
+                .live_char_id
+                .filter(|_| overlay_connected)
+                .or(self.last_live_char_id);
+            let quests_revision = self.quest_panel.quests_revision();
+            let quests_stale = self.quest_panel.daily_quests_stale(
+                (self.client_launch_unix > 0).then_some(self.client_launch_unix),
+                chrono::Utc::now(),
+            );
+            let hidden_missions = self.missions_panel.hidden_mission_ids();
+            let is_seasonal = self.live_feed_panel.is_seasonal();
+            let (quests, hidden_quests, item_counts, quest_mark_mode, taskbar_settings, _) = self
+                .quest_panel
+                .overlay_snapshot(&self.account_data, self.account_data_revision);
+            let missions_input = crate::overlay::MissionsOverlayInput {
+                mission_view: &self.mission_view,
+                mission_gen: self.owned_mission_gen,
+                hidden_missions,
+                quests,
+                quests_revision,
+                hidden_quests,
+                item_counts,
+                quest_mark_mode,
+                taskbar_settings,
+                quests_stale,
+                account_data: &self.account_data,
+                account_epoch: self.account_data_revision,
+                live_char_id: overlay_char_id,
+                is_seasonal_char: is_seasonal,
+            };
+            self.overlays.render(
+                ctx,
+                &self.settings,
+                &mut self.sprite_renderer,
+                &self.live_fights,
+                self.main_connection,
+                Some(missions_input),
+            )
+        } else {
+            self.overlays.render(
+                ctx,
+                &self.settings,
+                &mut self.sprite_renderer,
+                &self.live_fights,
+                self.main_connection,
+                None,
+            )
+        };
 
         // Update checker (runs on startup and every 2 hours)
         self.update_checker.update();

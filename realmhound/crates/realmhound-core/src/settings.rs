@@ -180,9 +180,11 @@ pub struct OverlayWindowSettings {
     pub y: Option<f32>,
 
     /// Last inner width in logical pixels.
+    #[serde(default)]
     pub width: f32,
 
     /// Last inner height in logical pixels.
+    #[serde(default)]
     pub height: f32,
 }
 
@@ -202,20 +204,197 @@ impl OverlayWindowSettings {
     }
 }
 
+/// Active tab when overlays are merged into a single window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MergedOverlayTab {
+    #[default]
+    LiveCombat,
+    LiveLoot,
+    Missions,
+    Notes,
+}
+
+impl MergedOverlayTab {
+    pub const ALL: [Self; 4] = [
+        Self::LiveCombat,
+        Self::LiveLoot,
+        Self::Missions,
+        Self::Notes,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::LiveCombat => "Combat",
+            Self::LiveLoot => "Loot",
+            Self::Missions => "Missions",
+            Self::Notes => "Notes",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LiveCombat => "Live Combat",
+            Self::LiveLoot => "Live Loot",
+            Self::Missions => "Missions & Quests",
+            Self::Notes => "Notes",
+        }
+    }
+}
+
+/// Visual layout style of the Missions & Quests overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayMissionsDisplayMode {
+    /// Cards with progress bars and quest mark chips.
+    #[default]
+    CompactCards,
+    /// Ultra-compact icon-only pill strip.
+    UltraCompactPills,
+}
+
+impl OverlayMissionsDisplayMode {
+    pub const ALL: [Self; 2] = [Self::CompactCards, Self::UltraCompactPills];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CompactCards => "Compact cards & progress bars",
+            Self::UltraCompactPills => "Ultra-compact icon pills",
+        }
+    }
+}
+
+/// Which missions to include in the Missions overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayMissionFilterSource {
+    /// Pinned with the compass in Missions, falling back to active in-progress.
+    #[default]
+    TrackedOrActive,
+    /// Strictly missions pinned with the compass in Missions.
+    TrackedOnly,
+    /// All active in-progress (and optionally claimable) missions.
+    AllInProgress,
+}
+
+impl OverlayMissionFilterSource {
+    pub const ALL: [Self; 3] = [
+        Self::TrackedOrActive,
+        Self::TrackedOnly,
+        Self::AllInProgress,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TrackedOrActive => "Tracked (compass) or active fallback",
+            Self::TrackedOnly => "Tracked (compass) only",
+            Self::AllInProgress => "All in-progress missions",
+        }
+    }
+}
+
+/// Which Tinkerer quests to include in the Missions overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayQuestFilterSource {
+    /// Pinned Daily Quest Chests, falling back to all Daily Quest Chests.
+    #[default]
+    TrackedOrAllChests,
+    /// Strictly Daily Quest Chests pinned with the compass in Quests.
+    TrackedChestsOnly,
+    /// All Daily Quest Chests (not hidden in Quests).
+    AllDailyChests,
+    /// All active daily & event quests.
+    AllDailyQuests,
+}
+
+impl OverlayQuestFilterSource {
+    pub const ALL: [Self; 4] = [
+        Self::TrackedOrAllChests,
+        Self::TrackedChestsOnly,
+        Self::AllDailyChests,
+        Self::AllDailyQuests,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TrackedOrAllChests => "Tracked chests (or all chests fallback)",
+            Self::TrackedChestsOnly => "Tracked chests (compass) only",
+            Self::AllDailyChests => "All daily quest chests",
+            Self::AllDailyQuests => "All daily & event quests",
+        }
+    }
+}
+
+/// Which storage side's mark counts to display on quest rows in the overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayQuestSide {
+    /// Follow the Quests tab mark progress setting / current character season.
+    #[default]
+    FollowApp,
+    /// Seasonal mark counts only.
+    Seasonal,
+    /// Regular mark counts only.
+    Regular,
+    /// Both Seasonal and Regular side by side.
+    Both,
+}
+
+impl OverlayQuestSide {
+    pub const ALL: [Self; 4] = [Self::FollowApp, Self::Seasonal, Self::Regular, Self::Both];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FollowApp => "Auto (match character / Quests tab)",
+            Self::Seasonal => "Seasonal only",
+            Self::Regular => "Regular only",
+            Self::Both => "Both (Seasonal & Regular)",
+        }
+    }
+}
+
 /// Floating always-on-top overlay windows drawn over the game client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlaySettings {
-    /// Live Combat overlay window.
+    /// Combine Live Combat, Live Loot, Missions, and Notes into one tabbed
+    /// overlay window (enabled by default). When false, each runs as its own
+    /// independent floating overlay window.
+    #[serde(default = "default_true")]
+    pub merge_into_tabs: bool,
+
+    /// Combined tabbed overlay window used while `merge_into_tabs` is enabled.
+    #[serde(default = "default_merged_overlay")]
+    pub merged: OverlayWindowSettings,
+
+    /// Active tab in the combined tabbed overlay window.
+    #[serde(default)]
+    pub active_tab: MergedOverlayTab,
+
+    /// Live Combat overlay window (used when `merge_into_tabs` is false).
     #[serde(default = "default_live_combat_overlay", alias = "dps")]
     pub live_combat: OverlayWindowSettings,
 
-    /// Live Loot overlay window.
+    /// Live Loot overlay window (used when `merge_into_tabs` is false).
     #[serde(default = "default_live_loot_overlay", alias = "loot")]
     pub live_loot: OverlayWindowSettings,
 
-    /// Shared window opacity for every overlay, `0.2`-`1.0`.
+    /// Missions & Quests overlay window (used when `merge_into_tabs` is false).
+    #[serde(default = "default_missions_overlay")]
+    pub missions: OverlayWindowSettings,
+
+    /// Notes scratchpad overlay window (used when `merge_into_tabs` is false).
+    #[serde(default = "default_notes_overlay")]
+    pub notes: OverlayWindowSettings,
+
+    /// Shared backdrop opacity for every overlay, `0.1`-`1.0` (default `0.9`).
     #[serde(default = "default_overlay_opacity")]
     pub opacity: f32,
+
+    /// Shared foreground content (text, icons, bars) opacity for every overlay,
+    /// `0.2`-`1.0` (default `1.0`).
+    #[serde(default = "default_overlay_content_opacity")]
+    pub content_opacity: f32,
 
     /// Pin the local player's Live Combat row above the scrolling list.
     #[serde(default = "default_true", alias = "dps_follow_me")]
@@ -238,10 +417,70 @@ pub struct OverlaySettings {
     /// setting to the end of its range.
     #[serde(default = "default_live_combat_rows", alias = "dps_rows")]
     pub live_combat_rows: f32,
+
+    /// Cards vs ultra-compact pills layout for the Missions & Quests overlay.
+    #[serde(default)]
+    pub missions_display_mode: OverlayMissionsDisplayMode,
+
+    /// Show the Missions section in the Missions & Quests overlay.
+    #[serde(default = "default_true")]
+    pub missions_show_missions: bool,
+
+    /// Which missions to include in the Missions & Quests overlay.
+    #[serde(default)]
+    pub missions_source: OverlayMissionFilterSource,
+
+    /// Include claimable missions in the Missions & Quests overlay.
+    #[serde(default = "default_true")]
+    pub missions_show_claimable: bool,
+
+    /// Only show missions eligible for the currently playing character.
+    #[serde(default)]
+    pub missions_only_eligible: bool,
+
+    /// Show mission title labels on cards.
+    #[serde(default = "default_true")]
+    pub missions_show_names: bool,
+
+    /// Show BXP and item reward chips on mission cards.
+    #[serde(default = "default_true")]
+    pub missions_show_rewards: bool,
+
+    /// Show the Daily Quests section in the Missions & Quests overlay.
+    #[serde(default = "default_true")]
+    pub missions_show_quests: bool,
+
+    /// Which quests to include in the Missions & Quests overlay.
+    #[serde(default)]
+    pub quests_source: OverlayQuestFilterSource,
+
+    /// Which storage side(s) to count marks on in the Missions & Quests overlay.
+    #[serde(default)]
+    pub quests_side: OverlayQuestSide,
+
+    /// Hide quests where you currently own 0 required marks.
+    #[serde(default)]
+    pub quests_only_with_progress: bool,
+
+    /// Show quest titles above mark chips.
+    #[serde(default = "default_true")]
+    pub quests_show_names: bool,
+
+    /// Show quest chest / reward icon on each quest row.
+    #[serde(default = "default_true")]
+    pub quests_show_rewards: bool,
+
+    /// Persistent scratchpad text shown in the Notes overlay / tab.
+    #[serde(default)]
+    pub notes_text: String,
 }
 
 /// Highest non-zero value of the Live Combat "teammates shown" slider.
 pub const MAX_LIVE_COMBAT_ROWS: f32 = 25.0;
+
+fn default_merged_overlay() -> OverlayWindowSettings {
+    OverlayWindowSettings::at(330.0, 260.0)
+}
 
 fn default_live_combat_overlay() -> OverlayWindowSettings {
     OverlayWindowSettings::at(320.0, 240.0)
@@ -251,8 +490,20 @@ fn default_live_loot_overlay() -> OverlayWindowSettings {
     OverlayWindowSettings::at(320.0, 180.0)
 }
 
+fn default_missions_overlay() -> OverlayWindowSettings {
+    OverlayWindowSettings::at(320.0, 260.0)
+}
+
+fn default_notes_overlay() -> OverlayWindowSettings {
+    OverlayWindowSettings::at(300.0, 200.0)
+}
+
 fn default_overlay_opacity() -> f32 {
     0.9
+}
+
+fn default_overlay_content_opacity() -> f32 {
+    1.0
 }
 
 fn default_live_combat_rows() -> f32 {
@@ -262,22 +513,46 @@ fn default_live_combat_rows() -> f32 {
 impl Default for OverlaySettings {
     fn default() -> Self {
         Self {
+            merge_into_tabs: true,
+            merged: default_merged_overlay(),
+            active_tab: MergedOverlayTab::LiveCombat,
             live_combat: default_live_combat_overlay(),
             live_loot: default_live_loot_overlay(),
+            missions: default_missions_overlay(),
+            notes: default_notes_overlay(),
             opacity: default_overlay_opacity(),
+            content_opacity: default_overlay_content_opacity(),
             live_combat_follow_me: true,
             live_combat_class_icons: false,
             live_combat_share_bars: true,
             live_combat_rows: default_live_combat_rows(),
+            missions_display_mode: OverlayMissionsDisplayMode::CompactCards,
+            missions_show_missions: true,
+            missions_source: OverlayMissionFilterSource::TrackedOrActive,
+            missions_show_claimable: true,
+            missions_only_eligible: false,
+            missions_show_names: true,
+            missions_show_rewards: true,
+            missions_show_quests: true,
+            quests_source: OverlayQuestFilterSource::TrackedOrAllChests,
+            quests_side: OverlayQuestSide::FollowApp,
+            quests_only_with_progress: false,
+            quests_show_names: true,
+            quests_show_rewards: true,
+            notes_text: String::new(),
         }
     }
 }
 
 impl OverlaySettings {
-    /// Clamp opacity into the range the overlay windows can actually render at.
-    /// A fully transparent overlay would be invisible but still swallow clicks.
+    /// Clamp backdrop opacity into the range the overlay windows render at.
     pub fn clamped_opacity(&self) -> f32 {
-        self.opacity.clamp(0.2, 1.0)
+        self.opacity.clamp(0.1, 1.0)
+    }
+
+    /// Clamp foreground content opacity into a readable range (`0.2`..=`1.0`).
+    pub fn clamped_content_opacity(&self) -> f32 {
+        self.content_opacity.clamp(0.2, 1.0)
     }
 
     /// Maximum Live Combat rows to render (0 = every participant).
@@ -287,9 +562,16 @@ impl OverlaySettings {
             .clamp(0.0, MAX_LIVE_COMBAT_ROWS) as usize
     }
 
-    /// Whether any overlay window is currently shown.
+    /// Whether any overlay window is currently shown in the active layout mode.
     pub fn any_visible(&self) -> bool {
-        self.live_combat.visible || self.live_loot.visible
+        if self.merge_into_tabs {
+            self.merged.visible
+        } else {
+            self.live_combat.visible
+                || self.live_loot.visible
+                || self.missions.visible
+                || self.notes.visible
+        }
     }
 
     /// Copy the user-editable preferences from `other`, leaving window geometry
@@ -299,15 +581,38 @@ impl OverlaySettings {
     /// user drags, so the settings UI must not write back a stale copy it read
     /// several frames ago.
     pub fn apply_preferences(&mut self, other: &Self) {
+        self.merge_into_tabs = other.merge_into_tabs;
+        self.merged.visible = other.merged.visible;
+        self.merged.locked = other.merged.locked;
+        self.active_tab = other.active_tab;
         self.live_combat.visible = other.live_combat.visible;
         self.live_combat.locked = other.live_combat.locked;
         self.live_loot.visible = other.live_loot.visible;
         self.live_loot.locked = other.live_loot.locked;
+        self.missions.visible = other.missions.visible;
+        self.missions.locked = other.missions.locked;
+        self.notes.visible = other.notes.visible;
+        self.notes.locked = other.notes.locked;
         self.opacity = other.opacity;
+        self.content_opacity = other.content_opacity;
         self.live_combat_follow_me = other.live_combat_follow_me;
         self.live_combat_class_icons = other.live_combat_class_icons;
         self.live_combat_share_bars = other.live_combat_share_bars;
         self.live_combat_rows = other.live_combat_rows;
+        self.missions_display_mode = other.missions_display_mode;
+        self.missions_show_missions = other.missions_show_missions;
+        self.missions_source = other.missions_source;
+        self.missions_show_claimable = other.missions_show_claimable;
+        self.missions_only_eligible = other.missions_only_eligible;
+        self.missions_show_names = other.missions_show_names;
+        self.missions_show_rewards = other.missions_show_rewards;
+        self.missions_show_quests = other.missions_show_quests;
+        self.quests_source = other.quests_source;
+        self.quests_side = other.quests_side;
+        self.quests_only_with_progress = other.quests_only_with_progress;
+        self.quests_show_names = other.quests_show_names;
+        self.quests_show_rewards = other.quests_show_rewards;
+        self.notes_text.clone_from(&other.notes_text);
     }
 }
 
@@ -3235,6 +3540,61 @@ mod tests {
         assert_eq!(parsed.live_combat.width, 400.0);
         assert!(!parsed.live_combat_follow_me);
         assert_eq!(parsed.max_rows(), 25, "rows saved under the old 85 cap");
+    }
+
+    #[test]
+    fn overlay_enabled_state_survives_upgrade_and_removed_keys() {
+        // An older settings file: overlay on, plus a key that no longer exists.
+        let old = r#"{
+            "version": 1,
+            "overlays": {
+                "merged": { "visible": true, "width": 300.0, "height": 250.0 },
+                "missions": { "visible": true },
+                "missions_show_all_choices": true
+            }
+        }"#;
+        let s = Settings::from_json(old).unwrap();
+        assert!(s.overlays.merged.visible);
+        assert!(s.overlays.missions.visible);
+        assert_eq!(s.overlays.merged.width, 300.0);
+    }
+
+    #[test]
+    fn merged_and_separate_overlays_default_and_preserve_geometry() {
+        let mut d = OverlaySettings::default();
+        assert!(d.merge_into_tabs, "merged tabbed mode is on by default");
+        assert_eq!(d.active_tab, MergedOverlayTab::LiveCombat);
+        assert_eq!(d.opacity, 0.9);
+        assert_eq!(d.content_opacity, 1.0);
+        assert!(!d.any_visible());
+
+        d.merged.visible = true;
+        assert!(d.any_visible());
+
+        d.merge_into_tabs = false;
+        assert!(!d.any_visible());
+        d.missions.visible = true;
+        assert!(d.any_visible());
+        d.missions.visible = false;
+        d.notes.visible = true;
+        assert!(d.any_visible());
+
+        // Geometry modified by dragging stays intact when preferences are applied.
+        d.merged.x = Some(120.0);
+        d.merged.y = Some(80.0);
+        d.merged.width = 410.0;
+        let mut edited = OverlaySettings::default();
+        edited.active_tab = MergedOverlayTab::Notes;
+        edited.opacity = 0.65;
+        edited.content_opacity = 0.85;
+        edited.notes_text = "O3 run checklist".to_string();
+        d.apply_preferences(&edited);
+        assert_eq!(d.merged.x, Some(120.0));
+        assert_eq!(d.merged.width, 410.0);
+        assert_eq!(d.active_tab, MergedOverlayTab::Notes);
+        assert_eq!(d.opacity, 0.65);
+        assert_eq!(d.content_opacity, 0.85);
+        assert_eq!(d.notes_text, "O3 run checklist");
     }
 
     #[test]

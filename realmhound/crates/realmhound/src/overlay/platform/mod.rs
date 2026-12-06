@@ -57,30 +57,48 @@ pub enum DragKind {
     Resize,
 }
 
-/// Apply the always-on-top / all-Spaces / never-steal-focus promotion to the
-/// overlay window titled `title`.
+/// Apply the always-on-top / all-Spaces promotion to the overlay window titled
+/// `title`, allowing keyboard activation only when `allow_activate` is true
+/// (used by an unlocked Notes overlay so the user can type into it).
 ///
 /// Returns true only when the window was found and preparation succeeded.
 /// Safe before creation; must run on the UI thread.
-pub fn promote(title: &str) -> bool {
+pub fn promote_with_focus(title: &str, allow_activate: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
+        let _ = allow_activate;
         macos::promote(title)
     }
     #[cfg(windows)]
     {
-        windows::promote(title)
+        windows::promote(title, allow_activate)
     }
     #[cfg(target_os = "linux")]
     {
-        linux::promote(title)
+        linux::promote(title, allow_activate)
     }
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         // BSD: winit's always-on-top window level is all we can portably ask
         // for.
-        let _ = title;
+        let _ = (title, allow_activate);
         false
+    }
+}
+
+/// Request native keyboard focus for an unlocked interactive overlay (Notes).
+pub fn focus_window(title: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        linux::focus_window(title);
+    }
+    #[cfg(windows)]
+    {
+        windows::focus_window(title);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = title;
     }
 }
 

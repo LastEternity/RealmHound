@@ -59,21 +59,32 @@ fn find(title: &str) -> Option<HWND> {
     Some(hwnd)
 }
 
-pub(super) fn promote(title: &str) -> bool {
+pub(super) fn promote(title: &str, allow_activate: bool) -> bool {
     let Some(hwnd) = find(title) else {
         return false;
     };
-    let wanted = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize;
+    let tool = WS_EX_TOOLWINDOW as isize;
+    let no_activate = WS_EX_NOACTIVATE as isize;
     // SAFETY: `hwnd` came from `FindWindowW` and is only read/written through
     // the documented extended-style index and compositor calls.
     unsafe {
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if current & wanted != wanted {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current | wanted);
+        let desired = if allow_activate {
+            (current | tool) & !no_activate
+        } else {
+            current | tool | no_activate
+        };
+        if current != desired {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
         }
-        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & wanted != wanted
-            || !ensure_transparency(title, hwnd, current & WS_EX_LAYERED as isize != 0)
-        {
+        let updated = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let style_ok = (updated & tool == tool)
+            && if allow_activate {
+                updated & no_activate == 0
+            } else {
+                updated & no_activate == no_activate
+            };
+        if !style_ok || !ensure_transparency(title, hwnd, current & WS_EX_LAYERED as isize != 0) {
             return false;
         }
         SetWindowPos(
@@ -85,6 +96,16 @@ pub(super) fn promote(title: &str) -> bool {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         ) != 0
+    }
+}
+
+pub(super) fn focus_window(title: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    if let Some(hwnd) = find(title) {
+        // SAFETY: `hwnd` is a live top-level window belonging to this process.
+        unsafe {
+            SetForegroundWindow(hwnd);
+        }
     }
 }
 

@@ -428,7 +428,7 @@ impl X11 {
         Some(())
     }
 
-    fn prepare(&self, window: Window) -> Option<()> {
+    fn prepare(&self, window: Window, allow_activate: bool) -> Option<()> {
         // Override-redirect bypasses the WM's fullscreen stacking layer.
         let attributes = self.conn.get_window_attributes(window).ok()?.reply().ok()?;
         if !attributes.override_redirect {
@@ -441,14 +441,15 @@ impl X11 {
                 .check()
                 .ok()?;
         }
-        // ICCCM no-input hints keep keyboard focus on the game.
+        // ICCCM no-input hints keep keyboard focus on the game unless an
+        // interactive overlay (unlocked Notes) needs text input.
         let mut hints = WmHints::get(&self.conn, window)
             .ok()?
             .reply()
             .ok()?
             .unwrap_or_default();
-        if hints.input != Some(false) {
-            hints.input = Some(false);
+        if hints.input != Some(allow_activate) {
+            hints.input = Some(allow_activate);
             hints.set(&self.conn, window).ok()?.check().ok()?;
         }
         self.add_states(window, self.atoms.above, self.atoms.skip_taskbar)?;
@@ -500,18 +501,33 @@ pub(super) fn dismiss_stale(prefix: &str, keep: &str) {
     });
 }
 
-pub(super) fn promote(title: &str) -> bool {
+pub(super) fn promote(title: &str, allow_activate: bool) -> bool {
     let Some(x) = x11() else {
         return false;
     };
     let Some(window) = window(x, title) else {
         return false;
     };
-    let prepared = x.prepare(window).is_some();
+    let prepared = x.prepare(window, allow_activate).is_some();
     if !prepared {
         FOUND.with(|found| found.borrow_mut().remove(title));
     }
     prepared
+}
+
+pub(super) fn focus_window(title: &str) {
+    let Some(x) = x11() else {
+        return;
+    };
+    let Some(window) = window(x, title) else {
+        return;
+    };
+    let _ = x.conn.set_input_focus(
+        x11rb::protocol::xproto::InputFocus::PARENT,
+        window,
+        x11rb::CURRENT_TIME,
+    );
+    let _ = x.conn.flush();
 }
 
 pub(super) fn order_front(title: &str) {
@@ -909,7 +925,7 @@ mod tests {
                 .map_state,
             MapState::UNMAPPED
         );
-        assert_eq!(x.prepare(window), Some(()));
+        assert_eq!(x.prepare(window, false), Some(()));
         assert_eq!(
             WmHints::get(&x.conn, window)
                 .unwrap()
@@ -941,7 +957,7 @@ mod tests {
             root
         );
         x.conn.unmap_window(window).unwrap().check().unwrap();
-        assert_eq!(x.prepare(window), Some(()));
+        assert_eq!(x.prepare(window, false), Some(()));
         assert_eq!(x.find(title), Some(window));
         assert_eq!(super::window(&x, title), Some(window));
         x.conn
@@ -958,7 +974,7 @@ mod tests {
         assert_eq!(x.find(title), Some(window));
         assert_eq!(x.find("wrong generation"), None);
         x.conn.destroy_window(window).unwrap().check().unwrap();
-        assert_eq!(x.prepare(window), None);
+        assert_eq!(x.prepare(window, false), None);
         assert_eq!(x.find(title), None);
         assert_eq!(super::window(&x, title), None);
         let replacement = create_named_window(&x, title);
