@@ -389,23 +389,39 @@ impl FlatLayoutMigration {
     pub fn pending(&self) -> bool {
         match load_journal(&self.local) {
             Ok(Some(journal)) => journal.phase != MigrationPhase::Complete,
-            Ok(None) => {
-                let settings_path = match self.local.ensure_no_links("settings.json") {
-                    Ok(path) => path,
-                    Err(_) => return true,
-                };
-                let settings = match read_legacy_account_settings(&settings_path) {
-                    Ok(settings) => settings,
-                    Err(_) => return true,
-                };
-                if settings.and_then(|settings| settings.account_id).is_some() {
-                    return true;
-                }
-                let items = flat_layout_inventory(self.roaming.is_some());
-                self.has_migratable_sources(&items).unwrap_or(true)
-            }
+            Ok(None) => self.has_unmigrated_flat_sources(),
             Err(_) => true,
         }
+    }
+
+    /// Whether flat-layout migration still has unmigrated legacy sources to
+    /// relocate (treats both [`MigrationPhase::Complete`] and terminal
+    /// [`MigrationPhase::AwaitingAttribution`] quarantine as finished).
+    pub fn has_pending_flat_sources(&self) -> bool {
+        match load_journal(&self.local) {
+            Ok(Some(journal)) => !matches!(
+                journal.phase,
+                MigrationPhase::Complete | MigrationPhase::AwaitingAttribution
+            ),
+            Ok(None) => self.has_unmigrated_flat_sources(),
+            Err(_) => true,
+        }
+    }
+
+    fn has_unmigrated_flat_sources(&self) -> bool {
+        let settings_path = match self.local.ensure_no_links("settings.json") {
+            Ok(path) => path,
+            Err(_) => return true,
+        };
+        let settings = match read_legacy_account_settings(&settings_path) {
+            Ok(settings) => settings,
+            Err(_) => return true,
+        };
+        if settings.and_then(|settings| settings.account_id).is_some() {
+            return true;
+        }
+        let items = flat_layout_inventory(self.roaming.is_some());
+        self.has_migratable_sources(&items).unwrap_or(true)
     }
 
     /// Run or resume the migration using the current time.
@@ -664,7 +680,7 @@ impl FlatLayoutMigration {
             // are missing or corrupt so the copy pass recreates them. The
             // destination is migration-owned because the Prepared journal exists.
             self.revalidate_known_destinations(journal, items, &paths, &account_id)?;
-            tracing::info!("[MIGRATION] Copying account data and databases into the profile");
+            tracing::debug!("[MIGRATION] Copying account data and databases into the profile");
             self.copy_known_sources(journal, items, &paths, &account_id)?;
             if phase_before(journal.phase, MigrationPhase::CopiesValidated) {
                 journal.phase = MigrationPhase::CopiesValidated;
@@ -683,7 +699,7 @@ impl FlatLayoutMigration {
                 last_client_launch_unix: settings.last_client_launch_unix,
                 credential_target: None,
             };
-            tracing::info!("[MIGRATION] Committing account selection to the registry");
+            tracing::debug!("[MIGRATION] Committing account selection to the registry");
             self.registry.commit_migration_known(&binding)?;
             journal.phase = MigrationPhase::RegistryCommitted;
             journal.recovery = RecoveryStatus::ResumableAfterCommit;
@@ -704,7 +720,7 @@ impl FlatLayoutMigration {
         account_key: AccountKey,
     ) -> Result<MigrationOutcome, MigrationError> {
         if phase_before(journal.phase, MigrationPhase::OriginalsBackedUp) {
-            tracing::info!("[MIGRATION] Backing up and removing legacy originals");
+            tracing::debug!("[MIGRATION] Backing up and removing legacy originals");
             self.back_up_originals(journal, items)?;
             if let Err(error) = self.remove_plaintext_token(journal) {
                 // Startup retries cleanup and surfaces a warning, independently
@@ -744,7 +760,7 @@ impl FlatLayoutMigration {
             MigrationLock::acquire_target(&self.local, Path::new(QUARANTINE_DIR))?;
 
         if phase_before(journal.phase, MigrationPhase::RegistryCommitted) {
-            tracing::info!("[MIGRATION] Quarantining unattributed legacy data");
+            tracing::debug!("[MIGRATION] Quarantining unattributed legacy data");
             self.revalidate_unknown_destinations(journal, items)?;
             self.copy_unknown_sources(journal, items)?;
             if phase_before(journal.phase, MigrationPhase::CopiesValidated) {
@@ -1301,15 +1317,15 @@ impl FlatLayoutMigration {
             let text = String::from_utf8_lossy(&bytes);
             let cache = parse_legacy_character_cache(&text)
                 .map_err(|source| MigrationError::JsonInvalid { source })?;
-            data.characters = cache;
+            data.characters = std::sync::Arc::new(cache);
             data.last_api_update = data.characters.last_updated;
         }
         if let Some(bytes) = self.read_optional("live_vault.json")? {
             let text = String::from_utf8_lossy(&bytes);
             let (regular, seasonal) = parse_legacy_vault(&text)
                 .map_err(|source| MigrationError::JsonInvalid { source })?;
-            data.regular_vault = regular;
-            data.seasonal_vault = seasonal;
+            data.regular_vault = std::sync::Arc::new(regular);
+            data.seasonal_vault = std::sync::Arc::new(seasonal);
         }
         write_json_atomic_at(&destination, &data, BackupPolicy::Single)?;
         Ok(())
@@ -1381,8 +1397,16 @@ impl FlatLayoutMigration {
 
             if item.class == SourceClass::Obsolete {
                 // Backup-only sources were copied+validated into the backup
-                // during CopiesValidated. Revalidate that copy, then delete the
-                // original only after the backup is proven intact.
+                // during CopiesValidated. A pre-#99 journal could still carry a
+                // retired Attributable item (event_notification_log.csv) whose
+                // copy went into the profile instead, so make sure the backup
+                // copy exists before deleting the original.
+                let backup = self.backup_destination(&backup_dir, &item.source)?;
+                if !self.path_exists(&backup)? && self.path_exists(&self.absolute_source(item)?)? {
+                    self.copy_backup_only_source(journal, item)?;
+                }
+                // Revalidate that copy, then delete the original only after the
+                // backup is proven intact.
                 self.delete_backup_only_original(journal, item, &backup_dir)?;
                 mark_backed_up(journal, item.id);
                 save_journal(&self.local, journal)?;

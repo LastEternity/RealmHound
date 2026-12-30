@@ -1,63 +1,34 @@
-# RotMG In-Game Overlay (v0.0.3)
-* Added real-time in-game overlay with live RotMG window tracking.
-* Added live boss DPS HUD, mission tracklist, and quest monitor directly on top of the game client.
-* Added customizable overlay settings modal accessible from the top navigation bar.
+# Upstream Sync (v0.23.0 – v0.24.0)
+* Merged all upstream improvements from pillarzz/RealmHound up through v0.24.0 while preserving PPE Bot integration and the tabbed/Missions/Notes overlay features.
 
-# Upstream Sync
-* Merged latest upstream improvements from pillarzz/RealmHound.
-* Decoupled UI rendering correctness from frame cadence for smoother performance.
-* Deferred window maximization until after initial presentation to prevent startup rendering glitches.
-* Enhanced Linux Steam and Proton compatibility with native Wayland clipboard support and font fallbacks.
+# Overlays
+* Added a Reset Overlay Positions button in Settings covering both merged and separate overlay windows.
+* Offloaded locked-overlay cursor hit-testing to a background poller on Windows and Linux to reduce UI thread wakeups.
+* Improved Windows overlay z-order handling, layered alpha caching, and macOS Full Screen / off-screen window detection.
+* Overhauled the Missions & Quests overlay: always displays all active missions and full objective lists without (+N) cutoffs, wraps wide multi-condition pills cleanly, joins AND mission conditions with & (and OR conditions with |), shows READY pills for completable daily quests, and updates immediately when missions complete or unlock in-game.
 
-# PPE Discord Bot Integration (v0.0.2)
-* Added RotMG PPE Discord Bot HTTP bridge integration (`source: "tomato"` payload compatibility).
-* Added pull-up `🤖 PPE Bot` modal in the top bar with Bridge Review, Bridge Log, and Bot Configuration views.
-* Added automatic ETag-cached CSV sync on app startup from `tseringgg/rotmgppebot` with built-in fallback and manual refresh button (downloading a local CSV is now optional).
-* Updated repository and self-updater targets to `LastEternity/RealmHound`.
-
-# Platform
-* Added Linux (Steam and Proton) support.
-
-# Performance
-* Reduced startup time, optimized Loot/Combat History searching.
+# Snapshots
+* Added Copy snapshot image clipping across Combat History, Trophy Hall, Vault, Character Stats, Exaltations, and Chat.
 
 # Combat History
-* Fixed healed and phase-gated bosses deflating the whole team's damage through the overkill trim.
-* My Performance card now differentiates weapon native shots, enchantment and other additional projectiles.
-* Fixed enchantment sub-attack and proc projectiles missing from damage attribution.
-* Fixed ability stat scaling not attributed correctly.
-* Fixed ability damage sometimes being credited to the wrong activation.
-* Fixed abilities scaling from MAXHP losing their bonus.
-* Fixed healed bosses under-reporting damage after a mid-fight HP rescale.
-* Fixed solo realm encounters reporting damage above the boss's max HP (e.g. Artificial Sprite God).
-* Fight cards save dungeon mods along with the total Loot, Dust, and XP bonuses they granted.
+* Added an O3 guarded damage percentage column.
+* Added pet sprites and fixed pet inventory tracking.
+* Added a "Last 24h" date filter across Combat, Loot, and Chat History, and fixed date filters to use local calendar days.
+* Grouped Jewel Anglers into Sunken Treasure encounter cards, including historical fights.
+* Added Druid sigils support, improved player death detection, and fixed Midnight Star, trap, Cloak of the Deep, and Ice Sculpture attribution.
 
-# Character and Loot
-* Fixed expired loot-boost timers still showing 0:00 on character cards.
+# Characters, Quests, and Treasury
+* Added "Items Found" lifetime counters (white bags, shinies, STs, top-tier) and Primordial Cavern to Character Stats.
+* Added character card context menu button, Exaltation totals, "Show items" button on quests, and Seasonal/Regular filter in Treasury.
+* Added S31 Part 2 / S32 Part 1 shinies and Primordial Cavern to Trophy Hall.
 
-# Vault and Treasury
-* Items with empty enchantment slots stored in vault now show their true rarity and owned count correctly.
+# Live Feed, Sounds, and Callouts
+* Added Dungeon ping and FOV portal notification sounds, and organized Dungeon mods under Sound > Dungeons.
+* Added support for reskinned realm encounters and Oryxmas boss alerts.
+* Added Exaltation progress/milestone notifications, party banlist/watchlist notifications, customizable key-pop gratitude messages, and emote code support in custom dungeon callouts.
+* Fixed /server updating the current Server and Realm name in the Live Feed top bar.
 
-# Trophy Hall
-* New "Show discovered item rarities" option that shows the highest discovered rarity gems in dungeon's collection (inside dungeon page).
-
-# Missions and Quests
-* Repeatable missions without a "(Repeatable)" title now show their cooldown and return to In Progress correctly.
-* Added new settings for tracking mark progress and quest chests on Seasonal/Regular in Settings -> Taskbar & Quests.
-
-# Chat & message notifications
-* Added filtering by multiple message authors in the Name search.
-* Added up to 20 custom Chat alerts, each with its own trigger words, volume, sound, and group name.
-* Existing single custom Chat triggers migrate automatically into the first alert.
-
-# Live Feed
-* Fixed Totalia the Malevolent not producing a Live Feed entry/notification sound when selected in the settings.
-
-# Settings and Sounds
-* Added category-wide custom sounds for Veteran/Adept/Seasonal realm bosses and both enchantment categories.
-* Entries still using the default sound inherit the category sound; separate entry custom sounds take priority.
-
-# Items and Abilities
-* Fixed Aeonic Talon and other items defined only in the supplemental equipment catalog.
-* Fixed Teratoma and Stoneborn Husk ability data.
-* Fixed supplemental catalogs wiping blueprint and ability mappings.
+# Performance, Capture, and Platform
+* Major performance improvements across startup time, idle RAM, SQLite/UI-thread stalls, virtualized grids, and gameplay CPU/FPS overhead.
+* Improved packet capture resilience for anti-DPI VPNs, multi-interface capture, and Windows clipboard auto-copy.
+* Added an "Open Logs" button in About and Debug settings and streamlined logging with PII redaction.

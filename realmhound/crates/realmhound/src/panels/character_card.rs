@@ -66,6 +66,10 @@ const LOOT_BOOST_LEFT: f32 = -11.0;
 const NAME_FONT_SIZE: f32 = 13.0;
 const NAME_ROW_SPACING: f32 = 4.0;
 
+/// Reserved right edge of the full card's top row for the Characters panel's
+/// `...` menu button, which sits at the card's top-right corner.
+pub const CARD_TOP_RIGHT_RESERVE: f32 = 14.0;
+
 /// Width of `text` laid out as a single line at `font`. Used by the rows that
 /// have to fit a fixed card width, so the cap is computed from the real font
 /// rather than from a guess at how wide the text is.
@@ -307,6 +311,8 @@ pub struct CharacterCardWidget {
     /// game in safe areas/loading). Only rendered on the live card; `None`
     /// hides the boost line.
     pub loot_boost_secs: Option<u32>,
+    /// Whether the loot-drop boost is currently paused (safe area / loading).
+    pub loot_boost_paused: bool,
     /// Whether this character has a Blood Ritual in effect, resolved by the caller
     /// against the tiers the feed delivered. Passed in rather than read off the
     /// character so the pill is right regardless of refresh timing.
@@ -335,6 +341,7 @@ impl CharacterCardWidget {
             stat_display: StatDisplay::None,
             pet: None,
             loot_boost_secs: None,
+            loot_boost_paused: false,
             blood_ritual_active: false,
             show_inventory: true,
             show_backpack: true,
@@ -355,6 +362,7 @@ impl CharacterCardWidget {
             stat_display: StatDisplay::None,
             pet: None,
             loot_boost_secs: None,
+            loot_boost_paused: false,
             blood_ritual_active: false,
             show_inventory: true,
             show_backpack: true,
@@ -378,6 +386,7 @@ impl CharacterCardWidget {
             stat_display: StatDisplay::None,
             pet: None,
             loot_boost_secs: None,
+            loot_boost_paused: false,
             blood_ritual_active: false,
             show_inventory: true,
             show_backpack: true,
@@ -422,6 +431,11 @@ impl CharacterCardWidget {
         self
     }
 
+    pub fn with_loot_boost_paused(mut self, paused: bool) -> Self {
+        self.loot_boost_paused = paused;
+        self
+    }
+
     /// Configure which inventory sections are shown (toggles).
     pub fn with_sections(
         mut self,
@@ -451,6 +465,13 @@ impl CharacterCardWidget {
         if item.is_empty() {
             sprite_renderer.render_empty_slot(ui, SLOT_SIZE);
         } else {
+            // Fast-path off-screen slots before string/asset lookups.
+            let est_rect = egui::Rect::from_min_size(ui.cursor().min, egui::Vec2::splat(SLOT_SIZE));
+            if !ui.is_rect_visible(est_rect) {
+                let _ = ui.allocate_exact_size(egui::Vec2::splat(SLOT_SIZE), egui::Sense::hover());
+                return;
+            }
+
             let search_active = !self.highlight_items.is_empty();
             let should_highlight = search_active && {
                 let am = realmhound_core::assets::get_asset_manager();
@@ -776,8 +797,11 @@ impl CharacterCardWidget {
                                 text_width(ui, text, small.clone()) + NAME_ROW_SPACING
                             })
                             .sum();
-                        let name_room =
-                            (CARD_CONTENT_WIDTH - CARD_TEXT_INDENT - badges_w).max(0.0);
+                        let name_room = (CARD_CONTENT_WIDTH
+                            - CARD_TEXT_INDENT
+                            - badges_w
+                            - CARD_TOP_RIGHT_RESERVE)
+                            .max(0.0);
 
                         ui.scope(|ui| {
                             ui.set_max_width(name_room);
@@ -921,9 +945,9 @@ impl CharacterCardWidget {
                                 );
                                 ui.interact(hit, ui.id().with("loot_boost"), Sense::hover())
                                     .on_hover_text(HINT);
-                                if is_live {
+                                if is_live && !self.loot_boost_paused && ui.is_rect_visible(hit) {
                                     ui.ctx()
-                                        .request_repaint_after(std::time::Duration::from_millis(500));
+                                        .request_repaint_after(std::time::Duration::from_secs(1));
                                 }
                             }
 
@@ -1274,7 +1298,7 @@ mod tests {
             ui.set_max_width(CARD_CONTENT_WIDTH);
             let badge = "\u{25cf} LIVE";
             let badges_w = text_width(ui, badge, small_font(ui)) + NAME_ROW_SPACING;
-            let room = CARD_CONTENT_WIDTH - CARD_TEXT_INDENT - badges_w;
+            let room = CARD_CONTENT_WIDTH - CARD_TEXT_INDENT - badges_w - CARD_TOP_RIGHT_RESERVE;
             let mut row_w = 0.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = NAME_ROW_SPACING;
@@ -1291,7 +1315,7 @@ mod tests {
             row_w
         });
 
-        let row_budget = CARD_CONTENT_WIDTH - CARD_TEXT_INDENT;
+        let row_budget = CARD_CONTENT_WIDTH - CARD_TEXT_INDENT - CARD_TOP_RIGHT_RESERVE;
         assert!(
             row_w <= row_budget,
             "the row came to {row_w:.1}px of its {row_budget:.1}px budget"

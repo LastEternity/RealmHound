@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Current settings file version for migration support.
-const SETTINGS_VERSION: u32 = 9;
+pub const SETTINGS_VERSION: u32 = 9;
 
 /// Rename an unparseable data file to a timestamped `.corrupt-<ts>.bak` sibling
 /// so a single bad field can't silently wipe the user's data on the next save.
@@ -26,10 +26,13 @@ pub(crate) fn back_up_corrupt_file(path: &std::path::Path) {
     };
     let backup = path.with_extension(ext);
     match std::fs::rename(path, &backup) {
-        Ok(()) => tracing::warn!("[SETTINGS] Backed up corrupt file to {:?}", backup),
+        Ok(()) => tracing::warn!(
+            "[SETTINGS] Backed up corrupt file to {}",
+            crate::logging::redact_path(&backup)
+        ),
         Err(e) => tracing::error!(
-            "[SETTINGS] Failed to back up corrupt file {:?}: {}",
-            path,
+            "[SETTINGS] Failed to back up corrupt file {}: {}",
+            crate::logging::redact_path(path),
             e
         ),
     }
@@ -44,6 +47,8 @@ pub enum SettingsLoadError {
     Read(std::io::Error),
     /// The settings file is present but not valid settings JSON.
     Parse(serde_json::Error),
+    /// The settings file was written by a newer version of RealmHound.
+    UnsupportedVersion { found: u32, max_supported: u32 },
 }
 
 impl std::fmt::Display for SettingsLoadError {
@@ -51,6 +56,13 @@ impl std::fmt::Display for SettingsLoadError {
         match self {
             SettingsLoadError::Read(source) => write!(f, "could not read settings: {source}"),
             SettingsLoadError::Parse(source) => write!(f, "settings are not valid: {source}"),
+            SettingsLoadError::UnsupportedVersion {
+                found,
+                max_supported,
+            } => write!(
+                f,
+                "settings version {found} is newer than supported ({max_supported})"
+            ),
         }
     }
 }
@@ -60,6 +72,7 @@ impl std::error::Error for SettingsLoadError {
         match self {
             SettingsLoadError::Read(source) => Some(source),
             SettingsLoadError::Parse(source) => Some(source),
+            SettingsLoadError::UnsupportedVersion { .. } => None,
         }
     }
 }
@@ -70,6 +83,10 @@ pub struct Settings {
     /// Settings file version for future migrations.
     #[serde(default = "default_version")]
     pub version: u32,
+
+    /// Compatibility epoch stamped once migrations and backfills complete.
+    #[serde(default)]
+    pub compat_epoch: u32,
 
     /// Window position and size settings.
     #[serde(default)]
@@ -268,27 +285,27 @@ impl OverlayMissionsDisplayMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayMissionFilterSource {
-    /// Pinned with the compass in Missions, falling back to active in-progress.
+    /// All active in-progress (and optionally claimable) missions.
     #[default]
+    AllInProgress,
+    /// Pinned with the compass in Missions, falling back to active in-progress.
     TrackedOrActive,
     /// Strictly missions pinned with the compass in Missions.
     TrackedOnly,
-    /// All active in-progress (and optionally claimable) missions.
-    AllInProgress,
 }
 
 impl OverlayMissionFilterSource {
     pub const ALL: [Self; 3] = [
+        Self::AllInProgress,
         Self::TrackedOrActive,
         Self::TrackedOnly,
-        Self::AllInProgress,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::AllInProgress => "All in-progress missions",
             Self::TrackedOrActive => "Tracked (compass) or active fallback",
             Self::TrackedOnly => "Tracked (compass) only",
-            Self::AllInProgress => "All in-progress missions",
         }
     }
 }
@@ -427,7 +444,7 @@ pub struct OverlaySettings {
     pub missions_show_missions: bool,
 
     /// Which missions to include in the Missions & Quests overlay.
-    #[serde(default)]
+    #[serde(default, rename = "missions_filter")]
     pub missions_source: OverlayMissionFilterSource,
 
     /// Include claimable missions in the Missions & Quests overlay.
@@ -528,7 +545,7 @@ impl Default for OverlaySettings {
             live_combat_rows: default_live_combat_rows(),
             missions_display_mode: OverlayMissionsDisplayMode::CompactCards,
             missions_show_missions: true,
-            missions_source: OverlayMissionFilterSource::TrackedOrActive,
+            missions_source: OverlayMissionFilterSource::AllInProgress,
             missions_show_claimable: true,
             missions_only_eligible: false,
             missions_show_names: true,
@@ -935,6 +952,36 @@ pub struct LiveFeedSettings {
     #[serde(default = "default_true")]
     pub show_area_unlocks: bool,
 
+    /// Custom "thank you" message copied when the user clicks a key-pop entry.
+    /// `[Name]` is replaced with the opener's IGN. Defaults to
+    /// [`crate::thanks::DEFAULT_KEY_POP`].
+    #[serde(default = "default_key_pop_thanks")]
+    pub key_pop_thanks: String,
+
+    /// Custom "thank you" message for Wine Cellar Incantation unlocks.
+    /// `[Name]` is replaced with the popper's IGN. Defaults to
+    /// [`crate::thanks::DEFAULT_INC`].
+    #[serde(default = "default_area_unlock_inc_thanks")]
+    pub area_unlock_inc_thanks: String,
+
+    /// Custom "thank you" message for Vial of Pure Darkness unlocks.
+    /// `[Name]` is replaced with the popper's IGN. Defaults to
+    /// [`crate::thanks::DEFAULT_VIAL`].
+    #[serde(default = "default_area_unlock_vial_thanks")]
+    pub area_unlock_vial_thanks: String,
+
+    /// Custom "thank you" message for Lost Halls rune unlocks. `[Names]` is
+    /// replaced with the popper list and `[Rune]` with the rune type. Defaults
+    /// to [`crate::thanks::DEFAULT_RUNES`].
+    #[serde(default = "default_area_unlock_runes_thanks")]
+    pub area_unlock_runes_thanks: String,
+
+    /// Copy the area-unlock "thank you" message to the clipboard automatically
+    /// when someone unlocks an area for the local player. Off by default; there
+    /// is deliberately no equivalent for key pops.
+    #[serde(default)]
+    pub auto_clipboard_area_unlock_thanks: bool,
+
     /// Show dungeon-entry callouts (created when the user enters a dungeon) in
     /// the Live Feed. Defaults to `true`.
     #[serde(default = "default_true")]
@@ -959,6 +1006,11 @@ pub struct LiveFeedSettings {
     /// `true`.
     #[serde(default = "default_true")]
     pub show_dust_full: bool,
+
+    /// Show exaltation progress gain notifications in the Live Feed. Defaults
+    /// to `true`.
+    #[serde(default = "default_true")]
+    pub show_exaltations: bool,
 
     /// Capture the server's `/who` reply and show the sorted player roster as a
     /// click-to-copy entry in the Live Feed. Defaults to `true`.
@@ -1333,6 +1385,26 @@ fn default_realm_status_threshold() -> i32 {
     33
 }
 
+/// Default key-pop "thank you" message.
+fn default_key_pop_thanks() -> String {
+    crate::thanks::DEFAULT_KEY_POP.to_string()
+}
+
+/// Default Wine Cellar Incantation "thank you" message.
+fn default_area_unlock_inc_thanks() -> String {
+    crate::thanks::DEFAULT_INC.to_string()
+}
+
+/// Default Vial of Pure Darkness "thank you" message.
+fn default_area_unlock_vial_thanks() -> String {
+    crate::thanks::DEFAULT_VIAL.to_string()
+}
+
+/// Default Lost Halls rune "thank you" message.
+fn default_area_unlock_runes_thanks() -> String {
+    crate::thanks::DEFAULT_RUNES.to_string()
+}
+
 /// Default number of consecutive dungeon spawns compared when recognizing an
 /// event mod from the user's own runs (3).
 fn default_learn_event_mods_runs() -> u32 {
@@ -1483,11 +1555,17 @@ impl Default for LiveFeedSettings {
             show_key_pops: true,
             key_pop_tiers: KeyPopTierFilter::default(),
             show_area_unlocks: true,
+            key_pop_thanks: default_key_pop_thanks(),
+            area_unlock_inc_thanks: default_area_unlock_inc_thanks(),
+            area_unlock_vial_thanks: default_area_unlock_vial_thanks(),
+            area_unlock_runes_thanks: default_area_unlock_runes_thanks(),
+            auto_clipboard_area_unlock_thanks: false,
             show_dungeon_entries: true,
             show_boss_calls: true,
             show_loot_drops: true,
             show_realm_warnings: true,
             show_dust_full: true,
+            show_exaltations: true,
             custom_clip_buttons: default_clip_buttons(),
             season_warnings: SeasonWarningSettings::default(),
             taskbar: TaskbarSettings::default(),
@@ -1960,10 +2038,43 @@ impl Default for PartyListLayout {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BanlistWarningMode {
+    OnEveryPortalChange,
+    OnlyOnce,
+    #[default]
+    Off,
+}
+
+impl BanlistWarningMode {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WatchlistWarningMode {
+    OnlyOnce,
+    #[default]
+    Off,
+}
+
+impl WatchlistWarningMode {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartySettings {
     #[serde(default)]
     pub mod_tools: bool,
+
+    #[serde(default)]
+    pub banlist_warning: BanlistWarningMode,
+
+    #[serde(default)]
+    pub watchlist_warning: WatchlistWarningMode,
 
     #[serde(default)]
     pub view_mode: PartyViewMode,
@@ -1972,10 +2083,22 @@ pub struct PartySettings {
     pub list_layout: PartyListLayout,
 }
 
+impl PartySettings {
+    pub fn banlist_sound_available(&self) -> bool {
+        self.mod_tools && self.banlist_warning.is_enabled()
+    }
+
+    pub fn watchlist_sound_available(&self) -> bool {
+        self.mod_tools && self.watchlist_warning.is_enabled()
+    }
+}
+
 impl Default for PartySettings {
     fn default() -> Self {
         Self {
             mod_tools: false,
+            banlist_warning: BanlistWarningMode::default(),
+            watchlist_warning: WatchlistWarningMode::default(),
             view_mode: PartyViewMode::default(),
             list_layout: PartyListLayout::default(),
         }
@@ -2443,8 +2566,9 @@ pub struct CharactersSettings {
     #[serde(default)]
     pub last_live_char_id: Option<i32>,
 
-    /// Stats-page block flow order (indices into the 7 stats blocks). Restored
-    /// only when the length matches the current block count.
+    /// Stats-page block flow order (indices into the 8 stats blocks). Restored
+    /// when the length matches the current block count; legacy 7-block layouts
+    /// are upgraded by inserting ITEMS FOUND below STATISTICS.
     #[serde(default)]
     pub stats_block_order: Option<Vec<usize>>,
 
@@ -2454,7 +2578,8 @@ pub struct CharactersSettings {
     pub stats_block_column: Option<Vec<usize>>,
 
     /// Stats-page per-category visibility (the "Show categories" dropdown).
-    /// Restored only when the length matches the current category count.
+    /// Restored when the length matches the current category count; legacy
+    /// 6-category layouts default the new ITEMS FOUND category to visible.
     #[serde(default)]
     pub stats_category_visible: Option<Vec<bool>>,
 
@@ -2747,6 +2872,14 @@ pub struct SoundSettings {
     #[serde(default)]
     pub trade: bool,
 
+    /// Play a sound notification for Live Feed banlist check warning messages.
+    #[serde(default)]
+    pub banlist_check: bool,
+
+    /// Play a sound notification for Live Feed watchlist check warning messages.
+    #[serde(default)]
+    pub watchlist_check: bool,
+
     /// Play a ping when a chat message from another player mentions the local
     /// character name (IGN) as a whole word. Only the message body is searched,
     /// never the author or the whisper recipient. Off by default.
@@ -2801,6 +2934,10 @@ pub struct SoundSettings {
     /// the Alien Invasion). Each section is off by default.
     #[serde(default)]
     pub realm_events: RealmEventSounds,
+
+    /// Dungeon chat-ping and FOV portal notification sounds. Off by default.
+    #[serde(default)]
+    pub dungeons: DungeonSounds,
 
     /// Enchantment notification sounds (tiered enchants and unique/awakened
     /// enchants) that play when a matching enchant appears in a loot bag. Both
@@ -2919,6 +3056,53 @@ pub struct EnchantEntry {
     /// used for matching). Resolved lazily from assets in the settings UI.
     #[serde(default)]
     pub icon_id: u16,
+}
+
+/// Which dungeon event triggered a dungeon notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DungeonTriggerKind {
+    Ping,
+    Portal,
+}
+
+/// One selected dungeon in the Dungeons sound section.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DungeonSoundOverride {
+    /// Canonical dungeon display name from the Character Stats catalog.
+    #[serde(default)]
+    pub dungeon: String,
+    /// Playback volume (0.0-1.0) for this dungeon.
+    #[serde(default = "default_event_volume")]
+    pub volume: f32,
+    /// Notify when another player pings this dungeon in chat.
+    #[serde(default = "default_true")]
+    pub ping: bool,
+    /// Notify when this dungeon's portal appears in the player's FOV.
+    #[serde(default = "default_true")]
+    pub portal: bool,
+}
+
+/// Dungeon chat-ping / FOV-portal notification settings. Uses the same
+/// None/All/Selected semantics as the realm-event sections; per-dungeon
+/// `ping`/`portal` flags choose which trigger kinds are active.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DungeonSounds {
+    #[serde(default)]
+    pub mode: EventMode,
+    #[serde(default = "default_event_volume")]
+    pub default_volume: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<DungeonSoundOverride>,
+}
+
+impl Default for DungeonSounds {
+    fn default() -> Self {
+        Self {
+            mode: EventMode::None,
+            default_volume: default_event_volume(),
+            overrides: Vec::new(),
+        }
+    }
 }
 
 /// Configuration for the realm-event notification sounds.
@@ -3059,6 +3243,8 @@ impl Default for SoundSettings {
             guild: false,
             pm: false,
             trade: false,
+            banlist_check: false,
+            watchlist_check: false,
             // Extra chat pings (IGN mention, custom trigger) are opt-in
             ign_mention: false,
             custom_chat: false,
@@ -3075,6 +3261,8 @@ impl Default for SoundSettings {
             sound_volumes: HashMap::new(),
             // Realm-event notifications all off by default
             realm_events: RealmEventSounds::default(),
+            // Dungeon ping/portal notifications off by default
+            dungeons: DungeonSounds::default(),
             // Enchantment notifications off by default (seeded examples)
             enchantments: EnchantmentSounds::default(),
         }
@@ -3127,6 +3315,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
+            compat_epoch: 0,
             window: WindowSettings::default(),
             loot: LootSettings::default(),
             loot_tracking: LootTrackingSettings::default(),
@@ -3164,6 +3353,15 @@ impl Settings {
     /// - The file cannot be read
     /// - The JSON is invalid/corrupted
     pub fn load() -> Self {
+        Self::load_with_log(true)
+    }
+
+    /// Load settings without emitting the debug load-path line (for internal checks).
+    pub fn load_quiet() -> Self {
+        Self::load_with_log(false)
+    }
+
+    fn load_with_log(log_loaded: bool) -> Self {
         let Some(path) = Self::settings_path() else {
             tracing::warn!("[SETTINGS] Could not determine settings path, using defaults");
             return Self::default();
@@ -3177,8 +3375,24 @@ impl Settings {
         match std::fs::read_to_string(&path) {
             Ok(contents) => match Self::from_json(&contents) {
                 Ok(settings) => {
-                    tracing::info!("[SETTINGS] Loaded settings from {:?}", path);
+                    if log_loaded {
+                        tracing::debug!(
+                            "[SETTINGS] Loaded settings from {}",
+                            crate::logging::redact_path(&path)
+                        );
+                    }
                     settings
+                }
+                Err(SettingsLoadError::UnsupportedVersion {
+                    found,
+                    max_supported,
+                }) => {
+                    tracing::warn!(
+                        "[SETTINGS] Settings version {} is newer than supported ({}); using defaults without modifying file",
+                        found,
+                        max_supported
+                    );
+                    Self::default()
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -3209,7 +3423,7 @@ impl Settings {
     /// survives retries instead of being backed up before migration reads it.
     pub fn load_explicit(path: &Path) -> Result<Self, SettingsLoadError> {
         match std::fs::read_to_string(path) {
-            Ok(contents) => Self::from_json(&contents).map_err(SettingsLoadError::Parse),
+            Ok(contents) => Self::from_json(&contents),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(SettingsLoadError::Read(e)),
         }
@@ -3217,8 +3431,15 @@ impl Settings {
 
     /// Parse a settings document and apply forward migrations. Shared by
     /// [`Self::load`] and [`Self::load_explicit`]; neither relocates the source.
-    fn from_json(contents: &str) -> Result<Self, serde_json::Error> {
-        let mut settings: Settings = serde_json::from_str(contents)?;
+    fn from_json(contents: &str) -> Result<Self, SettingsLoadError> {
+        let mut settings: Settings =
+            serde_json::from_str(contents).map_err(SettingsLoadError::Parse)?;
+        if settings.version > SETTINGS_VERSION {
+            return Err(SettingsLoadError::UnsupportedVersion {
+                found: settings.version,
+                max_supported: SETTINGS_VERSION,
+            });
+        }
         settings.apply_load_migrations();
         Ok(settings)
     }
@@ -3307,11 +3528,63 @@ impl Settings {
             std::fs::create_dir_all(parent).map_err(SettingsSaveError::Io)?;
         }
 
-        let json = serde_json::to_string_pretty(self).map_err(SettingsSaveError::Serialize)?;
+        // Preserve a higher compat_epoch stamped on disk by a background sweep.
+        let preserved_epoch = read_on_disk_compat_epoch(&path);
+        let json = if preserved_epoch > self.compat_epoch {
+            let mut copy = self.clone();
+            copy.compat_epoch = preserved_epoch;
+            serde_json::to_string_pretty(&copy).map_err(SettingsSaveError::Serialize)?
+        } else {
+            serde_json::to_string_pretty(self).map_err(SettingsSaveError::Serialize)?
+        };
         std::fs::write(&path, json).map_err(SettingsSaveError::Io)?;
-        tracing::debug!("[SETTINGS] Saved settings to {:?}", path);
+        tracing::debug!(
+            "[SETTINGS] Saved settings to {}",
+            crate::logging::redact_path(&path)
+        );
         Ok(())
     }
+
+    /// Atomically save settings to `settings.json` under an explicit storage root.
+    pub fn save_to_root(
+        &self,
+        root: &crate::storage::StorageRoot,
+    ) -> Result<(), crate::storage::StorageError> {
+        let preserved_epoch = root
+            .ensure_no_links("settings.json")
+            .ok()
+            .map(|path| read_on_disk_compat_epoch(&path))
+            .unwrap_or(0);
+        if preserved_epoch > self.compat_epoch {
+            let mut copy = self.clone();
+            copy.compat_epoch = preserved_epoch;
+            crate::storage::write_json_atomic(
+                root,
+                "settings.json",
+                &copy,
+                crate::storage::BackupPolicy::None,
+            )
+        } else {
+            crate::storage::write_json_atomic(
+                root,
+                "settings.json",
+                self,
+                crate::storage::BackupPolicy::None,
+            )
+        }
+    }
+}
+
+fn read_on_disk_compat_epoch(path: &Path) -> u32 {
+    #[derive(Deserialize)]
+    struct EpochOnly {
+        #[serde(default)]
+        compat_epoch: u32,
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<EpochOnly>(&s).ok())
+        .map_or(0, |e| e.compat_epoch)
 }
 
 /// Failure while persisting settings to disk.
@@ -3525,6 +3798,35 @@ mod tests {
         assert_eq!(back.realm_events.veteran.overrides.len(), 1);
         assert_eq!(back.realm_events.veteran.overrides[0].boss_id, 22146);
         assert_eq!(back.realm_events.veteran.overrides[0].volume, 0.8);
+    }
+
+    #[test]
+    fn dungeon_sounds_default_off_and_round_trip() {
+        let d = SoundSettings::default();
+        assert_eq!(d.dungeons.mode, EventMode::None);
+        assert_eq!(d.dungeons.default_volume, 0.10);
+        assert!(d.dungeons.overrides.is_empty());
+
+        let parsed: SoundSettings = serde_json::from_str(r#"{ "volume": 0.5 }"#).unwrap();
+        assert_eq!(parsed.dungeons.mode, EventMode::None);
+
+        let mut s = SoundSettings::default();
+        s.dungeons.mode = EventMode::Selected;
+        s.dungeons.default_volume = 0.4;
+        s.dungeons.overrides.push(DungeonSoundOverride {
+            dungeon: "Woodland Labyrinth".into(),
+            volume: 0.8,
+            ping: true,
+            portal: false,
+        });
+        let back: SoundSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.dungeons.mode, EventMode::Selected);
+        assert_eq!(back.dungeons.default_volume, 0.4);
+        assert_eq!(back.dungeons.overrides.len(), 1);
+        assert_eq!(back.dungeons.overrides[0].dungeon, "Woodland Labyrinth");
+        assert!(back.dungeons.overrides[0].ping);
+        assert!(!back.dungeons.overrides[0].portal);
     }
 
     #[test]
@@ -3807,6 +4109,27 @@ mod tests {
         assert!(tracking.track_marks);
         assert!(tracking.track_tiered_items);
         assert_eq!(tracking.min_tiered_tier, 10);
+    }
+
+    #[test]
+    fn live_feed_thanks_messages_have_shipped_defaults() {
+        let lf = LiveFeedSettings::default();
+        assert_eq!(lf.key_pop_thanks, "Thanks [Name] for the key!");
+        assert_eq!(lf.area_unlock_inc_thanks, "Thanks [Name] for the inc!");
+        assert_eq!(lf.area_unlock_vial_thanks, "Thanks [Name] for the vial!");
+        assert_eq!(
+            lf.area_unlock_runes_thanks,
+            "Thanks [Names] for the [Rune]!"
+        );
+        assert!(!lf.auto_clipboard_area_unlock_thanks);
+    }
+
+    #[test]
+    fn live_feed_thanks_messages_fill_from_missing_json_fields() {
+        let lf: LiveFeedSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(lf.key_pop_thanks, crate::thanks::DEFAULT_KEY_POP);
+        assert_eq!(lf.area_unlock_runes_thanks, crate::thanks::DEFAULT_RUNES);
+        assert!(!lf.auto_clipboard_area_unlock_thanks);
     }
 
     #[test]
@@ -4397,5 +4720,51 @@ mod tests {
             Settings::load_explicit(&path),
             Err(SettingsLoadError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn load_explicit_is_read_only_and_handles_future_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+
+        // Missing file returns defaults without creating anything on disk.
+        let missing = Settings::load_explicit(&path).unwrap();
+        assert_eq!(missing.compat_epoch, 0);
+        assert!(!path.exists());
+
+        // Legacy v1 file is migrated in memory without writing to disk.
+        let v1 = br#"{"version": 1}"#;
+        std::fs::write(&path, v1).unwrap();
+        let loaded = Settings::load_explicit(&path).unwrap();
+        assert_eq!(loaded.version, SETTINGS_VERSION);
+        assert_eq!(loaded.compat_epoch, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), v1);
+
+        // Future version is rejected cleanly instead of silently downgrading.
+        let future = format!(
+            r#"{{"version": {}, "compat_epoch": 2}}"#,
+            SETTINGS_VERSION + 1
+        );
+        std::fs::write(&path, &future).unwrap();
+        assert!(matches!(
+            Settings::load_explicit(&path),
+            Err(SettingsLoadError::UnsupportedVersion {
+                found,
+                max_supported,
+            }) if found == SETTINGS_VERSION + 1 && max_supported == SETTINGS_VERSION
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn compat_epoch_round_trips_via_save_to_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::storage::StorageRoot::from_path(temp.path()).unwrap();
+        let mut settings = Settings::default();
+        settings.compat_epoch = crate::compat::CURRENT_EPOCH;
+        settings.save_to_root(&root).unwrap();
+
+        let loaded = Settings::load_explicit(&temp.path().join("settings.json")).unwrap();
+        assert_eq!(loaded.compat_epoch, crate::compat::CURRENT_EPOCH);
     }
 }

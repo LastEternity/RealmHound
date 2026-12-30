@@ -4,7 +4,10 @@ use crate::ui_ext::HoverTooltipExt;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{self, Color32, RichText, ScrollArea, Sense, TextFormat, Ui};
-use realmhound_core::assets::get_asset_manager;
+use realmhound_core::assets::{
+    get_asset_manager, JACK_FROST_BOSS_ID, JOTUNN_BOSS_ID, PERMAFROST_LORD_BOSS_ID,
+    SNOWY_FROST_GOD_BOSS_ID,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -103,11 +106,11 @@ trait ChatRow {
     /// Checks both the sender and the recipient so every visible name is
     /// searchable regardless of message direction.
     fn name_contains(&self, query: &str) -> bool {
-        if self.sender().to_ascii_lowercase().contains(query) {
+        if contains_ascii_icase(self.sender(), query) {
             return true;
         }
         self.recipient()
-            .is_some_and(|r| r.to_ascii_lowercase().contains(query))
+            .is_some_and(|r| contains_ascii_icase(r, query))
     }
 
     /// Case-insensitive (ASCII) search match. `query` must be already lowercased
@@ -115,10 +118,10 @@ trait ChatRow {
     fn matches_search(&self, query: &str, scope: SearchScope) -> bool {
         match scope {
             SearchScope::All => {
-                self.name_contains(query) || self.text().to_ascii_lowercase().contains(query)
+                self.name_contains(query) || contains_ascii_icase(self.text(), query)
             }
             SearchScope::Name => self.name_contains(query),
-            SearchScope::Text => self.text().to_ascii_lowercase().contains(query),
+            SearchScope::Text => contains_ascii_icase(self.text(), query),
         }
     }
 
@@ -267,6 +270,15 @@ impl ChatMessage {
 
         // Parse boss spawn JSON first (needed to filter Oryx messages)
         let (mut text, mut boss_id) = Self::parse_boss_spawn_text(&packet.text);
+        let special_boss = (chat_type == ChatType::Announcement)
+            .then(|| Self::special_announcement_boss(&packet.name, &packet.text))
+            .flatten();
+        if let Some((id, name)) = special_boss {
+            if boss_id.is_none() {
+                boss_id = Some(id);
+                text = name.to_string();
+            }
+        }
 
         // Filter announcements - only keep Oryx the Mad God, Mysterious Crystal,
         // and Commander Calbrik boss spawn messages.
@@ -275,8 +287,9 @@ impl ChatMessage {
             let is_crystal = packet.name.contains("Mysterious Crystal");
             let is_calbrik = packet.name.contains("Commander Calbrik");
             let is_herman = packet.name.contains("Herman the Rodent Hunter");
+            let is_special = special_boss.is_some();
 
-            if !is_oryx && !is_crystal && !is_calbrik && !is_herman {
+            if !is_oryx && !is_crystal && !is_calbrik && !is_herman && !is_special {
                 return None;
             }
 
@@ -333,8 +346,7 @@ impl ChatMessage {
             if is_crystal && boss_id.is_none() {
                 let asset_manager = get_asset_manager();
                 boss_id = asset_manager
-                    .object_id_for_name("New Mysterious Crystal")
-                    .or_else(|| asset_manager.object_id_for_name("Mysterious Crystal"))
+                    .encounter_id_for_name("Mysterious Crystal")
                     .or_else(|| asset_manager.killer_sprite_id("Mysterious Crystal"));
                 if boss_id.is_some() {
                     text = "Mysterious Crystal".to_string();
@@ -435,6 +447,45 @@ impl ChatMessage {
         matches!(key, "AI_Alien_Taunt")
     }
 
+    /// Seasonal realm bosses that announce their spawn as enemy chat lines
+    /// rather than Oryx stringlist announcements.
+    fn special_announcement_boss(name: &str, text: &str) -> Option<(i32, &'static str)> {
+        let sender = name
+            .split(',')
+            .next()
+            .unwrap_or(name)
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .to_lowercase();
+        let body = text.to_lowercase();
+        if (sender.contains("jotunn") || sender.contains("jötunn"))
+            && body.contains("come face me")
+            && body.contains("runic tundra")
+        {
+            return Some((JOTUNN_BOSS_ID, "Jotunn"));
+        }
+        if sender.contains("snowy")
+            && sender.contains("frost god")
+            && body.contains("come see the snowman")
+        {
+            return Some((SNOWY_FROST_GOD_BOSS_ID, "Snowy The Frost God"));
+        }
+        if sender.contains("jack frost")
+            && body.contains("given life to a soul")
+            && body.contains("neither jolly nor happy")
+        {
+            return Some((JACK_FROST_BOSS_ID, "Jack Frost"));
+        }
+        if sender.contains("permafrost")
+            && (body.contains("embrace the realm of eternal ice")
+                || body.contains("endless winter will soon be upon us"))
+        {
+            return Some((PERMAFROST_LORD_BOSS_ID, "Permafrost Lord"));
+        }
+        None
+    }
+
     /// Detect an Alien Invasion wave from Commander Calbrik's taunt text.
     ///
     /// Each wave of the Adept and Veteran invasions is announced by a distinct
@@ -498,7 +549,7 @@ impl ChatMessage {
                         Self::encounter_name_override(boss_id_name_raw)
                     {
                         let boss_id = asset_manager
-                            .object_id_for_name(sprite_id_name)
+                            .encounter_id_for_name(sprite_id_name)
                             .or_else(|| asset_manager.killer_sprite_id(sprite_id_name));
                         return (override_name.to_string(), boss_id);
                     }
@@ -511,8 +562,7 @@ impl ChatMessage {
                         .replace("APOSs", "'s")
                         .replace("APOS", "'");
 
-                    // Look up the boss ID in asset manager
-                    let boss_id = asset_manager.object_id_for_name(&boss_id_name);
+                    let boss_id = asset_manager.encounter_id_for_name(&boss_id_name);
 
                     // Get display name - use text before JSON if available, otherwise use asset name
                     let display_name = if json_start > 0 {
@@ -585,6 +635,8 @@ const HISTORY_MAX_DAYS: usize = 400;
 pub enum HistoryRange {
     /// Just today's log.
     Today,
+    /// Rolling 24-hour window ending now.
+    Last24Hours,
     /// The last 7 days.
     LastWeek,
     /// The last 30 days.
@@ -601,6 +653,9 @@ pub enum HistoryRange {
 /// only re-read files when the effective range changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadedSel {
+    /// Rolling 24-hour window keyed by the local date so the cache key stays
+    /// stable across frames while rolling over at midnight.
+    Last24Hours(NaiveDate),
     /// Inclusive day range.
     Range(NaiveDate, NaiveDate),
     /// All available log files.
@@ -789,6 +844,190 @@ fn parse_log_line(line: &str) -> Option<ParsedLogLine> {
     })
 }
 
+/// Allocation-free ASCII case-insensitive substring check (`needle_lower` must
+/// already be ASCII-lowercased).
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Cache key for the memoized history filter pass (`(matched_count, visible_indices)`).
+#[derive(Clone, PartialEq)]
+struct HistoryFilterKey {
+    entries_rev: u64,
+    filters: ChatFilters,
+    authors: Vec<AuthorFilter>,
+    query: String,
+    scope: SearchScope,
+    jump_window: Option<(usize, usize)>,
+}
+
+/// Result produced by a background chat log file load.
+struct HistoryLoadOutput {
+    entries: Vec<HistoryEntry>,
+    author_catalog: Vec<AuthorFilter>,
+    author_catalog_lower: Vec<String>,
+    truncated: bool,
+    error: Option<String>,
+}
+
+/// Pure disk loader shared between background `AsyncSlot` loads and synchronous
+/// jump-out-of-filter / unit-test loads.
+fn load_history_from_disk(
+    log_dir: &Path,
+    sel: LoadedSel,
+    filters: &ChatFilters,
+    author_filters: &[AuthorFilter],
+) -> HistoryLoadOutput {
+    load_history_from_disk_at(log_dir, sel, filters, author_filters, Local::now())
+}
+
+fn load_history_from_disk_at<Tz: chrono::TimeZone>(
+    log_dir: &Path,
+    sel: LoadedSel,
+    filters: &ChatFilters,
+    author_filters: &[AuthorFilter],
+    now: DateTime<Tz>,
+) -> HistoryLoadOutput {
+    let mut entries = Vec::new();
+    let mut author_catalog: std::collections::HashMap<String, (i16, bool)> =
+        std::collections::HashMap::new();
+    let mut truncated = false;
+
+    let cutoff =
+        matches!(sel, LoadedSel::Last24Hours(_)).then(|| now.clone() - chrono::Duration::hours(24));
+
+    let mut files: Vec<(NaiveDate, PathBuf)> = Vec::new();
+    match sel {
+        LoadedSel::Last24Hours(_) => {
+            let start = cutoff
+                .as_ref()
+                .map(|c| c.date_naive())
+                .unwrap_or_else(|| now.date_naive());
+            let end = now.date_naive();
+            for day in start.iter_days() {
+                if day > end {
+                    break;
+                }
+                files.push((
+                    day,
+                    log_dir.join(format!("chat_{}.log", day.format("%Y-%m-%d"))),
+                ));
+            }
+        }
+        LoadedSel::Range(start, end) => {
+            let mut days = 0usize;
+            for day in start.iter_days() {
+                if day > end || days >= HISTORY_MAX_DAYS {
+                    break;
+                }
+                days += 1;
+                files.push((
+                    day,
+                    log_dir.join(format!("chat_{}.log", day.format("%Y-%m-%d"))),
+                ));
+            }
+        }
+        LoadedSel::All => {
+            if let Ok(read_dir) = fs::read_dir(log_dir) {
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    let date = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.strip_prefix("chat_"))
+                        .and_then(|n| n.strip_suffix(".log"))
+                        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+                    if let Some(date) = date {
+                        files.push((date, path));
+                    }
+                }
+            }
+            files.sort_by_key(|(date, _)| *date);
+            if files.len() > HISTORY_MAX_DAYS {
+                files.drain(0..files.len() - HISTORY_MAX_DAYS);
+            }
+        }
+    }
+
+    let tz = now.timezone();
+    'outer: for (date, path) in files {
+        let Ok(contents) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in contents.lines() {
+            if entries.len() >= HISTORY_MAX_ENTRIES {
+                truncated = true;
+                break 'outer;
+            }
+            if let Some(parsed) = parse_log_line(line) {
+                if let Some(ref cutoff_dt) = cutoff {
+                    let Ok(parsed_time) = NaiveTime::parse_from_str(&parsed.time, "%H:%M:%S")
+                    else {
+                        continue;
+                    };
+                    let naive = date.and_time(parsed_time);
+                    let in_window = match tz.from_local_datetime(&naive) {
+                        chrono::LocalResult::Single(dt) => dt >= *cutoff_dt,
+                        chrono::LocalResult::Ambiguous(_, late) => late >= *cutoff_dt,
+                        chrono::LocalResult::None => naive >= cutoff_dt.naive_local(),
+                    };
+                    if !in_window {
+                        continue;
+                    }
+                }
+                if !filters.should_show(parsed.chat_type) {
+                    continue;
+                }
+                let author = author_catalog
+                    .entry(parsed.sender.clone())
+                    .or_insert((0, false));
+                author.0 = author.0.max(parsed.stars);
+                author.1 |= parsed.is_supporter;
+                if let Some(recipient) = &parsed.recipient {
+                    author_catalog
+                        .entry(recipient.clone())
+                        .or_insert((0, false));
+                }
+                if !passes_author_filters(author_filters, &parsed) {
+                    continue;
+                }
+                entries.push(HistoryEntry { date, line: parsed });
+            }
+        }
+    }
+
+    let mut catalog: Vec<AuthorFilter> = author_catalog
+        .into_iter()
+        .map(|(name, (stars, is_supporter))| AuthorFilter {
+            name,
+            stars,
+            is_supporter,
+        })
+        .collect();
+    catalog.sort_by_key(|a| a.name.to_ascii_lowercase());
+    let catalog_lower = catalog
+        .iter()
+        .map(|a| a.name.to_ascii_lowercase())
+        .collect();
+
+    HistoryLoadOutput {
+        entries,
+        author_catalog: catalog,
+        author_catalog_lower: catalog_lower,
+        truncated,
+        error: None,
+    }
+}
+
 /// Chat panel state and UI.
 pub struct ChatPanel {
     /// Filter settings for each chat type (persisted to settings).
@@ -842,6 +1081,16 @@ pub struct ChatPanel {
     /// Per-account chat log directory. Injected so the panel resolves no path
     /// itself; an empty path disables logging and history.
     log_dir: PathBuf,
+    /// Monotonic revision bumped whenever `history_entries` changes.
+    history_entries_rev: u64,
+    /// Cached `(matched_count, visible_indices)` from the last filter pass.
+    history_visible_memo: crate::memo::Memo<HistoryFilterKey, (usize, Vec<usize>)>,
+    /// Background loader for persisted `.log` files.
+    history_load_slot: crate::async_slot::AsyncSlot<HistoryLoadOutput>,
+    /// Last rendered history-row viewport size, reused by the image clip view.
+    clip_viewport: egui::Vec2,
+    /// Scroll offset of the history list when the clip button was last drawn.
+    clip_scroll_offset: f32,
 }
 
 /// Filter settings for chat types.
@@ -907,6 +1156,11 @@ impl Default for ChatPanel {
             history_scroll_to_bottom: true,
             status_message: None,
             log_dir: PathBuf::new(),
+            history_entries_rev: 0,
+            history_visible_memo: crate::memo::Memo::new(),
+            history_load_slot: crate::async_slot::AsyncSlot::new(),
+            clip_viewport: egui::Vec2::ZERO,
+            clip_scroll_offset: 0.0,
         }
     }
 }
@@ -938,10 +1192,34 @@ impl ChatPanel {
         &self.filters
     }
 
+    /// Block until any background chat-log loader thread exits and closes its
+    /// file handles (required before Windows account deletion).
+    pub fn drain_background_readers(&mut self) {
+        self.history_load_slot.drain();
+    }
+
+    /// Drop loaded chat history buffers to reclaim 30-60 MB after the user has
+    /// been away from the Chat tab for an idle grace period.
+    pub fn evict_history(&mut self) {
+        self.history_load_slot.cancel();
+        self.history_entries.clear();
+        self.history_entries.shrink_to_fit();
+        self.history_author_catalog.clear();
+        self.history_author_catalog.shrink_to_fit();
+        self.history_author_catalog_lower.clear();
+        self.history_author_catalog_lower.shrink_to_fit();
+        self.history_author_catalog_rev = self.history_author_catalog_rev.wrapping_add(1);
+        self.history_loaded = None;
+        self.clear_history_jump();
+        self.history_entries_rev = self.history_entries_rev.wrapping_add(1);
+        self.history_visible_memo = crate::memo::Memo::new();
+    }
+
     /// Reload the chat history from disk and scroll to the newest messages on the
     /// next frame. Called when the Chat tab is (re)activated so it always opens on
     /// the latest messages, and picks up anything logged since it was last viewed.
     pub fn reset_scroll(&mut self) {
+        self.history_load_slot.cancel();
         self.history_loaded = None;
         self.clear_history_jump();
         self.history_scroll_to_bottom = true;
@@ -951,9 +1229,10 @@ impl ChatPanel {
     /// set within the last 3 seconds, otherwise clear it.
     fn show_status_line(&mut self, ui: &mut egui::Ui) {
         if let Some((msg, time)) = &self.status_message {
-            if time.elapsed().as_secs() < 3 {
+            let remaining = Duration::from_secs(3).saturating_sub(time.elapsed());
+            if !remaining.is_zero() {
                 ui.label(RichText::new(msg).color(Color32::GREEN));
-                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(remaining);
             } else {
                 self.status_message = None;
             }
@@ -976,6 +1255,7 @@ impl ChatPanel {
         self.history_author_popup_open = false;
         self.history_search = String::new();
         self.filters.show_whisper = true;
+        self.history_load_slot.cancel();
         self.history_loaded = None;
     }
 
@@ -1318,9 +1598,10 @@ impl ChatPanel {
         ui: &mut Ui,
         shadcn: &crate::shadcn_ui::Shadcn,
         sprite_renderer: &mut SpriteRenderer,
+        image_clip: &mut crate::image_clip::ImageClipController,
     ) -> bool {
         let filters_before = self.filters.clone();
-        self.render_history(ui, shadcn, sprite_renderer);
+        self.render_history(ui, shadcn, sprite_renderer, image_clip);
         self.filters != filters_before
     }
 
@@ -1342,6 +1623,7 @@ impl ChatPanel {
         };
         match self.history_range {
             HistoryRange::Today => LoadedSel::Range(today, today),
+            HistoryRange::Last24Hours => LoadedSel::Last24Hours(today),
             HistoryRange::LastWeek => rolling(6),
             HistoryRange::LastMonth => rolling(29),
             HistoryRange::LastYear => rolling(364),
@@ -1354,119 +1636,102 @@ impl ChatPanel {
         }
     }
 
-    /// Load and parse persisted chat logs for the given selection into memory.
-    /// Applies chat-type and sender filters during loading so the entry cap
-    /// only counts rows the user actually wants to see.
-    fn load_history(&mut self, sel: LoadedSel) {
-        self.history_entries.clear();
-        self.history_author_catalog.clear();
-        self.history_author_catalog_lower.clear();
-        // Invalidate the suggestion cache immediately: the catalogue is empty
-        // until the load finishes, including when it fails early.
+    fn apply_history_load_output(&mut self, output: HistoryLoadOutput) {
+        self.history_entries = output.entries;
+        self.history_author_catalog = output.author_catalog;
+        self.history_author_catalog_lower = output.author_catalog_lower;
         self.history_author_catalog_rev = self.history_author_catalog_rev.wrapping_add(1);
-        self.history_truncated = false;
-        self.history_error = None;
+        self.history_truncated = output.truncated;
+        self.history_error = output.error;
+        self.history_entries_rev = self.history_entries_rev.wrapping_add(1);
+    }
 
+    /// Synchronously load persisted chat logs into memory (used for unit tests
+    /// and the rare "Find in chat" jump out of an author-filtered view).
+    fn load_history(&mut self, sel: LoadedSel) {
+        self.history_load_slot.cancel();
         let Some(log_dir) = self.chat_log_dir().map(Path::to_path_buf) else {
-            self.history_error = Some("Could not locate the chat log directory.".to_string());
+            self.apply_history_load_output(HistoryLoadOutput {
+                entries: Vec::new(),
+                author_catalog: Vec::new(),
+                author_catalog_lower: Vec::new(),
+                truncated: false,
+                error: Some("Could not locate the chat log directory.".to_string()),
+            });
             return;
         };
+        let output =
+            load_history_from_disk(&log_dir, sel, &self.filters, &self.history_author_filters);
+        self.apply_history_load_output(output);
+    }
 
+    /// Start an asynchronous background load of persisted chat logs.
+    fn load_history_async(&mut self, sel: LoadedSel, egui_ctx: &egui::Context) {
+        let Some(log_dir) = self.chat_log_dir().map(Path::to_path_buf) else {
+            self.apply_history_load_output(HistoryLoadOutput {
+                entries: Vec::new(),
+                author_catalog: Vec::new(),
+                author_catalog_lower: Vec::new(),
+                truncated: false,
+                error: Some("Could not locate the chat log directory.".to_string()),
+            });
+            return;
+        };
+        let filters = self.filters.clone();
+        let author_filters = self.history_author_filters.clone();
+        self.history_error = None;
+        self.history_load_slot
+            .spawn("chat-history-load", egui_ctx.clone(), move || {
+                load_history_from_disk(&log_dir, sel, &filters, &author_filters)
+            });
+    }
+
+    fn ensure_visible_memo(
+        &mut self,
+        query: &str,
+        scope: SearchScope,
+        has_search: bool,
+        jump_window: Option<(usize, usize)>,
+    ) -> &(usize, Vec<usize>) {
+        let key = HistoryFilterKey {
+            entries_rev: self.history_entries_rev,
+            filters: self.filters.clone(),
+            authors: self.history_author_filters.clone(),
+            query: if has_search {
+                query.to_string()
+            } else {
+                String::new()
+            },
+            scope,
+            jump_window,
+        };
+        let entries = &self.history_entries;
         let filters = &self.filters;
-        let author_filters = &self.history_author_filters;
-        let mut author_catalog: std::collections::HashMap<String, (i16, bool)> =
-            std::collections::HashMap::new();
-
-        // Build the ordered list of (date, path) files to read.
-        let mut files: Vec<(NaiveDate, PathBuf)> = Vec::new();
-        match sel {
-            LoadedSel::Range(start, end) => {
-                let mut days = 0usize;
-                for day in start.iter_days() {
-                    if day > end || days >= HISTORY_MAX_DAYS {
-                        break;
-                    }
-                    days += 1;
-                    files.push((
-                        day,
-                        log_dir.join(format!("chat_{}.log", day.format("%Y-%m-%d"))),
-                    ));
+        let authors = &self.history_author_filters;
+        self.history_visible_memo.update(key, || {
+            let mut matched = 0usize;
+            let mut indices = Vec::new();
+            for (idx, entry) in entries.iter().enumerate() {
+                if !filters.should_show(entry.line.chat_type) {
+                    continue;
                 }
-            }
-            LoadedSel::All => {
-                if let Ok(read_dir) = fs::read_dir(&log_dir) {
-                    for entry in read_dir.flatten() {
-                        let path = entry.path();
-                        let date = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .and_then(|n| n.strip_prefix("chat_"))
-                            .and_then(|n| n.strip_suffix(".log"))
-                            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
-                        if let Some(date) = date {
-                            files.push((date, path));
-                        }
-                    }
+                if !passes_author_filters(authors, &entry.line) {
+                    continue;
                 }
-                files.sort_by_key(|(date, _)| *date);
-                if files.len() > HISTORY_MAX_DAYS {
-                    // Keep the most recent days when there are very many files.
-                    files.drain(0..files.len() - HISTORY_MAX_DAYS);
+                if has_search && !entry.line.matches_search(query, scope) {
+                    continue;
                 }
-            }
-        }
-
-        'outer: for (date, path) in files {
-            let Ok(contents) = fs::read_to_string(&path) else {
-                continue;
-            };
-            for line in contents.lines() {
-                if self.history_entries.len() >= HISTORY_MAX_ENTRIES {
-                    self.history_truncated = true;
-                    break 'outer;
-                }
-                if let Some(parsed) = parse_log_line(line) {
-                    if !filters.should_show(parsed.chat_type) {
+                matched += 1;
+                if let Some((lo, hi)) = jump_window {
+                    if idx < lo || idx > hi {
                         continue;
                     }
-                    // Index both whisper participants: author filtering matches
-                    // either name, so a contact seen only as the recipient of our
-                    // outgoing whispers must still be suggested. Recipients carry
-                    // no sender metadata of their own.
-                    let author = author_catalog
-                        .entry(parsed.sender.clone())
-                        .or_insert((0, false));
-                    author.0 = author.0.max(parsed.stars);
-                    author.1 |= parsed.is_supporter;
-                    if let Some(recipient) = &parsed.recipient {
-                        author_catalog
-                            .entry(recipient.clone())
-                            .or_insert((0, false));
-                    }
-                    if !passes_author_filters(author_filters, &parsed) {
-                        continue;
-                    }
-                    self.history_entries
-                        .push(HistoryEntry { date, line: parsed });
                 }
+                indices.push(idx);
             }
-        }
-
-        self.history_author_catalog = author_catalog
-            .into_iter()
-            .map(|(name, (stars, is_supporter))| AuthorFilter {
-                name,
-                stars,
-                is_supporter,
-            })
-            .collect();
-        self.history_author_catalog
-            .sort_by_key(|a| a.name.to_ascii_lowercase());
-        self.history_author_catalog_lower = self
-            .history_author_catalog
-            .iter()
-            .map(|a| a.name.to_ascii_lowercase())
-            .collect();
+            (matched, indices)
+        });
+        self.history_visible_memo.get().expect("memo just updated")
     }
 
     /// Rebuild the cached author suggestions for `query` (already trimmed and
@@ -1495,7 +1760,13 @@ impl ChatPanel {
         ui: &mut Ui,
         shadcn: &crate::shadcn_ui::Shadcn,
         sprite_renderer: &mut SpriteRenderer,
+        image_clip: &mut crate::image_clip::ImageClipController,
     ) {
+        // Poll background chat log load before rendering.
+        if let Some(output) = self.history_load_slot.poll() {
+            self.apply_history_load_output(output);
+        }
+
         // Keep custom dates ordered so the pickers always reflect a valid range.
         if self.history_start > self.history_end {
             std::mem::swap(&mut self.history_start, &mut self.history_end);
@@ -1509,36 +1780,30 @@ impl ChatPanel {
         let prev_filters = self.filters.clone();
         let prev_authors = self.history_author_filters.clone();
 
-        // Compute the message-count label from last frame's loaded entries/filters,
-        // so it can be shown at the very left of the toolbar (matching the Live tab).
+        // Compute the message-count label from the memoized filter pass.
         let count_query = self.history_search.trim().to_ascii_lowercase();
         let count_has_search = !count_query.is_empty()
             && !(self.history_search_scope == SearchScope::Name
                 && !self.history_author_filters.is_empty());
         let count_filtering_inputs = count_has_search || !self.history_author_filters.is_empty();
-        let count_passes = |e: &HistoryEntry| -> bool {
-            if !self.filters.should_show(e.line.chat_type) {
-                return false;
-            }
-            if !passes_author_filters(&self.history_author_filters, &e.line) {
-                return false;
-            }
-            if count_has_search
-                && !e
-                    .line
-                    .matches_search(&count_query, self.history_search_scope)
-            {
-                return false;
-            }
-            true
-        };
+        let pre_jump_window = self.history_jump_to.map(|t| {
+            (
+                t.saturating_sub(HISTORY_JUMP_WINDOW),
+                t.saturating_add(HISTORY_JUMP_WINDOW),
+            )
+        });
         let count_matched = self
-            .history_entries
-            .iter()
-            .filter(|e| count_passes(e))
-            .count();
+            .ensure_visible_memo(
+                &count_query,
+                self.history_search_scope,
+                count_has_search,
+                pre_jump_window,
+            )
+            .0;
         let count_filtering = count_filtering_inputs || count_matched != self.history_entries.len();
-        let count_label = if count_filtering {
+        let count_label = if self.history_load_slot.is_pending() {
+            "Loading history...".to_string()
+        } else if count_filtering {
             format!(
                 "{} of {} entries",
                 count_matched,
@@ -1563,6 +1828,7 @@ impl ChatPanel {
                 let mut range_key = Some(
                     match self.history_range {
                         HistoryRange::Today => "today",
+                        HistoryRange::Last24Hours => "last_24h",
                         HistoryRange::LastWeek => "last_week",
                         HistoryRange::LastMonth => "last_month",
                         HistoryRange::LastYear => "last_year",
@@ -1578,6 +1844,7 @@ impl ChatPanel {
                     100.0,
                     &[
                         ("today", "Today"),
+                        ("last_24h", "Last 24h"),
                         ("last_week", "Last week"),
                         ("last_month", "Last month"),
                         ("last_year", "Last year"),
@@ -1588,6 +1855,7 @@ impl ChatPanel {
                 if let Some(key) = &range_key {
                     self.history_range = match key.as_str() {
                         "today" => HistoryRange::Today,
+                        "last_24h" => HistoryRange::Last24Hours,
                         "last_week" => HistoryRange::LastWeek,
                         "last_month" => HistoryRange::LastMonth,
                         "last_year" => HistoryRange::LastYear,
@@ -1638,6 +1906,13 @@ impl ChatPanel {
                     shadcn,
                     "history_search_scope",
                     &mut self.history_search_scope,
+                );
+
+                shadcn.band_divider(ui);
+                crate::image_clip::clip_button_labeled(
+                    ui,
+                    crate::image_clip::ClipTarget::ChatVisible,
+                    image_clip,
                 );
 
                 // In Name mode the search box is an author tag input: typing
@@ -1748,7 +2023,7 @@ impl ChatPanel {
         // Lazy-load: only re-read files when the effective selection changes.
         let sel = self.current_selection();
         if self.history_loaded != Some(sel) {
-            self.load_history(sel);
+            self.load_history_async(sel, ui.ctx());
             self.history_loaded = Some(sel);
             // Entry indices are invalidated by a reload.
             self.clear_history_jump();
@@ -1759,28 +2034,19 @@ impl ChatPanel {
         // Status line.
         let query = self.history_search.trim().to_ascii_lowercase();
         let scope = self.history_search_scope;
-        let author_filters = self.history_author_filters.clone();
-        let has_search =
-            !query.is_empty() && !(scope == SearchScope::Name && !author_filters.is_empty());
-        let filters = self.filters.clone();
-        let filtering = has_search || !author_filters.is_empty();
+        let has_search = !query.is_empty()
+            && !(scope == SearchScope::Name && !self.history_author_filters.is_empty());
+        let filtering = has_search || !self.history_author_filters.is_empty();
 
-        // A history entry passes the current filters.
-        let passes = |e: &HistoryEntry| -> bool {
-            if !filters.should_show(e.line.chat_type) {
-                return false;
-            }
-            if !passes_author_filters(&author_filters, &e.line) {
-                return false;
-            }
-            if has_search && !e.line.matches_search(&query, scope) {
-                return false;
-            }
-            true
-        };
-
-        // Count matches up front so we can show "N of M" after filtering.
-        let matched = self.history_entries.iter().filter(|e| passes(e)).count();
+        let jump_window = self.history_jump_to.map(|t| {
+            (
+                t.saturating_sub(HISTORY_JUMP_WINDOW),
+                t.saturating_add(HISTORY_JUMP_WINDOW),
+            )
+        });
+        let matched = self
+            .ensure_visible_memo(&query, scope, has_search, jump_window)
+            .0;
         // "Filtering" for status purposes also covers active type filters.
         let filtering = filtering || matched != self.history_entries.len();
 
@@ -1826,15 +2092,6 @@ impl ChatPanel {
         // Show the date next to each row when the range can span multiple days.
         let show_dates = !matches!(sel, LoadedSel::Range(start, end) if start == end);
 
-        // When a "Find in chat" jump is active, render only a window of entries
-        // around the target so the jumped-to line stays in view without rendering
-        // the entire (possibly huge) history.
-        let jump_window = self.history_jump_to.map(|t| {
-            (
-                t.saturating_sub(HISTORY_JUMP_WINDOW),
-                t.saturating_add(HISTORY_JUMP_WINDOW),
-            )
-        });
         let jump_target = self.history_jump_to;
         let jump_flash = self.history_jump_flash;
         let do_scroll = self.history_jump_scroll;
@@ -1845,23 +2102,12 @@ impl ChatPanel {
         let mut pending_status: Option<String> = None;
         let mut jump_scrolled = false;
 
-        // Build a filtered index of entry indices that pass the current filters.
-        // This allows virtualized rendering via show_rows without iterating all
-        // entries each frame.
-        let visible_indices: Vec<usize> = self
-            .history_entries
-            .iter()
-            .enumerate()
-            .filter(|(idx, entry)| {
-                if let Some((lo, hi)) = jump_window {
-                    if *idx < lo || *idx > hi {
-                        return false;
-                    }
-                }
-                passes(entry)
-            })
-            .map(|(idx, _)| idx)
-            .collect();
+        // Reuse the memoized filtered index (0 scans / 0 allocations on steady frames).
+        let visible_indices: &[usize] = self
+            .history_visible_memo
+            .get()
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[]);
 
         let total_rows = visible_indices.len();
         let row_height = ui.text_style_height(&egui::TextStyle::Body);
@@ -1886,16 +2132,17 @@ impl ChatPanel {
                     scroll_area = scroll_area.vertical_scroll_offset(offset);
                 }
             }
-        } else if self.history_scroll_to_bottom {
-            // Pin to the newest messages after a (re)load. A very large offset is
-            // clamped by egui to the bottom of the content.
+        } else if self.history_scroll_to_bottom && !self.history_load_slot.is_pending() {
+            // Pin to the newest messages once the (re)load has completed.
             let row_pitch = row_height + spacing;
             scroll_area = scroll_area.vertical_scroll_offset(total_rows as f32 * row_pitch);
         } else {
             // Keyboard PgUp/PgDn/Home/End navigation.
             scroll_area = nav.apply(scroll_area);
         }
-        self.history_scroll_to_bottom = false;
+        if !self.history_load_slot.is_pending() {
+            self.history_scroll_to_bottom = false;
+        }
 
         let scroll_output = scroll_area.show_rows(ui, row_height, total_rows, |ui, row_range| {
             for visible_row in row_range {
@@ -1983,7 +2230,9 @@ impl ChatPanel {
             }
 
             if total_rows == 0 {
-                if self.history_entries.is_empty() {
+                if self.history_load_slot.is_pending() {
+                    crate::panels::empty_state(ui, "Loading chat history...", None);
+                } else if self.history_entries.is_empty() {
                     crate::panels::empty_state(ui, "No chat history for this range", None);
                 } else {
                     crate::panels::empty_state(ui, "No history matches your filters", None);
@@ -1992,6 +2241,8 @@ impl ChatPanel {
         });
         // Remember the scroll offset for the next PgUp/PgDn keyboard step.
         nav.store(ui, &scroll_output);
+        self.clip_viewport = scroll_output.inner_rect.size();
+        self.clip_scroll_offset = scroll_output.state.offset.y;
 
         if let Some(author) = pending_author {
             self.add_author_filter(author);
@@ -2040,22 +2291,194 @@ impl ChatPanel {
 
         // Keep repainting while the flash is active, then drop it.
         if let Some((_, deadline)) = self.history_jump_flash {
-            if Instant::now() < deadline {
-                ui.ctx().request_repaint();
+            let now = Instant::now();
+            if now < deadline {
+                ui.ctx()
+                    .request_repaint_after(deadline.saturating_duration_since(now));
             } else {
                 self.history_jump_flash = None;
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn bench_seed_history(&mut self, count: usize, search: &str) {
+        let today = Local::now().date_naive();
+        self.history_entries.clear();
+        self.history_entries.reserve(count);
+        for i in 0..count {
+            let text = if i % 200 == 0 {
+                format!("Calling Oryx Sanctuary run #{i} join fast")
+            } else {
+                format!("Selling life pots and tops at nexus trade #{i}")
+            };
+            self.history_entries.push(HistoryEntry {
+                date: today,
+                line: ParsedLogLine {
+                    time: "12:34:56".to_string(),
+                    chat_type: match i % 4 {
+                        0 => ChatType::Normal,
+                        1 => ChatType::Guild,
+                        2 => ChatType::Party,
+                        _ => ChatType::Whisper,
+                    },
+                    sender: format!("Player{}", i % 500),
+                    recipient: if i % 4 == 3 {
+                        Some(format!("Target{}", i % 200))
+                    } else {
+                        None
+                    },
+                    text,
+                    stars: (i % 90) as i16,
+                    is_supporter: i % 17 == 0,
+                },
+            });
+        }
+        self.history_loaded = Some(self.current_selection());
+        self.history_search = search.to_string();
+        self.history_entries_rev = self.history_entries_rev.wrapping_add(1);
+    }
 }
 
 impl Panel for ChatPanel {
     fn show(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
-        if self.render(ui, ctx.shadcn, ctx.sprite_renderer) {
+        if let Some(mut clip) = ctx.clip.take() {
+            if matches!(clip.target, crate::image_clip::ClipTarget::ChatVisible) {
+                let shadcn = &*ctx.shadcn;
+                let sprite_renderer = &mut *ctx.sprite_renderer;
+                self.render_clip_rows(ui, shadcn, sprite_renderer, &mut clip);
+            }
+            ctx.clip = Some(clip);
+            return Vec::new();
+        }
+        if self.render(ui, ctx.shadcn, ctx.sprite_renderer, ctx.image_clip) {
             vec![AppAction::SaveChatSettings]
         } else {
             vec![]
         }
+    }
+}
+
+impl ChatPanel {
+    /// Render just the visible row area for an image clip (no toolbar/hints).
+    fn render_clip_rows(
+        &mut self,
+        ui: &mut Ui,
+        shadcn: &crate::shadcn_ui::Shadcn,
+        sprite_renderer: &mut SpriteRenderer,
+        clip: &mut crate::image_clip::ClipRenderState,
+    ) {
+        let _ = shadcn;
+        let sel = self.current_selection();
+        if self.history_loaded != Some(sel) {
+            self.load_history(sel);
+            self.history_loaded = Some(sel);
+        }
+
+        let query = self.history_search.trim().to_ascii_lowercase();
+        let scope = self.history_search_scope;
+        let author_filters = self.history_author_filters.clone();
+        let has_search =
+            !query.is_empty() && !(scope == SearchScope::Name && !author_filters.is_empty());
+        let filters = self.filters.clone();
+        let jump_window = self.history_jump_to.map(|t| {
+            (
+                t.saturating_sub(HISTORY_JUMP_WINDOW),
+                t.saturating_add(HISTORY_JUMP_WINDOW),
+            )
+        });
+        let show_dates = !matches!(sel, LoadedSel::Range(start, end) if start == end);
+
+        let passes = |e: &HistoryEntry| -> bool {
+            if !filters.should_show(e.line.chat_type) {
+                return false;
+            }
+            if !passes_author_filters(&author_filters, &e.line) {
+                return false;
+            }
+            if has_search && !e.line.matches_search(&query, scope) {
+                return false;
+            }
+            true
+        };
+        let visible_indices: Vec<usize> = self
+            .history_entries
+            .iter()
+            .enumerate()
+            .filter(|(idx, entry)| {
+                if let Some((lo, hi)) = jump_window {
+                    if *idx < lo || *idx > hi {
+                        return false;
+                    }
+                }
+                passes(entry)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let row_height = ui.text_style_height(&egui::TextStyle::Body);
+        let spacing = ui.spacing().item_spacing.y;
+        let wanted = if self.clip_viewport.x > 0.0 && self.clip_viewport.y > 0.0 {
+            self.clip_viewport
+        } else {
+            ui.available_size()
+        };
+        let entries = &self.history_entries;
+        let total_rows = visible_indices.len();
+        let row_pitch = (row_height + spacing).max(1.0);
+        let rows_fit = (((wanted.y + spacing) / row_pitch).floor() as usize).max(1);
+        let (start_row, visible_rows) = if total_rows == 0 {
+            (0, 0)
+        } else {
+            let start = ((self.clip_scroll_offset.max(0.0) / row_pitch).floor() as usize)
+                .min(total_rows.saturating_sub(rows_fit));
+            let count = rows_fit.min(total_rows.saturating_sub(start)).max(1);
+            (start, count)
+        };
+        let content_h = if total_rows == 0 {
+            wanted.y
+        } else {
+            visible_rows as f32 * row_pitch - spacing
+        };
+        let size = crate::image_clip::fixed_viewport_size(ui, egui::vec2(wanted.x, content_h));
+        let end_row = start_row + visible_rows;
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("image_clip_chat_scroll")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .vertical_scroll_offset(start_row as f32 * row_pitch);
+        let mut max_row_right: f32 = 0.0;
+        let out = ui
+            .allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+                scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
+                    for visible_row in row_range {
+                        if total_rows > 0 && (visible_row < start_row || visible_row >= end_row) {
+                            continue;
+                        }
+                        let idx = visible_indices[visible_row];
+                        let entry = &entries[idx];
+                        let date = show_dates.then_some(entry.date);
+                        let row = ui.horizontal(|ui| {
+                            Self::render_row(ui, &entry.line, date, &query, scope, sprite_renderer);
+                        });
+                        max_row_right = max_row_right.max(row.response.rect.right());
+                    }
+                    if total_rows == 0 {
+                        if self.history_entries.is_empty() {
+                            crate::panels::empty_state(ui, "No chat history for this range", None);
+                        } else {
+                            crate::panels::empty_state(ui, "No history matches your filters", None);
+                        }
+                    }
+                })
+            })
+            .inner;
+        clip.report.viewport_rect = out.inner_rect;
+        clip.report.viewport_size = out.inner_rect.size();
+        clip.report.content_size = size;
+        clip.report.applied_offset = egui::Vec2::ZERO;
+        clip.report.content_width = (max_row_right > out.inner_rect.left())
+            .then_some(max_row_right - out.inner_rect.left());
     }
 }
 
@@ -2165,6 +2588,148 @@ mod tests {
             None
         );
         assert_eq!(ChatMessage::alien_wave_override("hello guild"), None);
+    }
+
+    #[test]
+    fn jotunn_announcement_resolves_to_boss_call() {
+        for (name, object_id) in [("#Jotunn", 100), ("Jotunn", -1), ("The Jotunn", -1)] {
+            let mut packet = make_packet(name, "", "Come face me in the Runic Tundra!");
+            packet.object_id = object_id;
+            let msg = ChatMessage::from_text_packet(&packet)
+                .unwrap_or_else(|| panic!("{name} announcement should be kept"));
+            assert_eq!(msg.boss_id, Some(JOTUNN_BOSS_ID), "{name}");
+            assert_eq!(msg.text, "Jotunn", "{name}");
+        }
+    }
+
+    #[test]
+    fn jotunn_player_chat_cannot_spoof_announcement() {
+        let packet = make_packet("Jotunn", "", "Come face me in the Runic Tundra!");
+        let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
+        assert_eq!(msg.chat_type, ChatType::Normal);
+        assert_eq!(msg.boss_id, None);
+        assert_eq!(msg.text, "Come face me in the Runic Tundra!");
+    }
+
+    #[test]
+    fn other_jotunn_chat_is_not_a_spawn_call() {
+        let packet = make_packet("Jotunn", "", "You fight well, mortal.");
+        let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
+        assert_eq!(msg.boss_id, None);
+        assert_eq!(msg.text, "You fight well, mortal.");
+    }
+
+    #[test]
+    fn snowy_spawn_announcement_resolves_to_boss_call() {
+        for (name, object_id) in [
+            ("#Snowy The Frost God", 100),
+            ("Snowy The Frost God,a1b2", -1),
+            ("Snowy The Frost God", -1),
+        ] {
+            let mut packet = make_packet(name, "", "Come see the Snowman!");
+            packet.object_id = object_id;
+            let msg = ChatMessage::from_text_packet(&packet)
+                .unwrap_or_else(|| panic!("{name} announcement should be kept"));
+            assert_eq!(msg.chat_type, ChatType::Announcement, "{name}");
+            assert_eq!(msg.boss_id, Some(SNOWY_FROST_GOD_BOSS_ID), "{name}");
+            assert_eq!(msg.text, "Snowy The Frost God", "{name}");
+        }
+    }
+
+    #[test]
+    fn snowy_spawn_announcement_cannot_be_spoofed_by_player_chat() {
+        let packet = make_packet("Snowy The Frost God", "", "Come see the Snowman!");
+        let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
+        assert_eq!(msg.chat_type, ChatType::Normal);
+        assert_eq!(msg.boss_id, None);
+        assert_eq!(msg.text, "Come see the Snowman!");
+    }
+
+    #[test]
+    fn jack_frost_spawn_announcement_resolves_to_boss_call() {
+        let spawn = "Brrrrr! You've given life to a soul that is neither jolly nor happy!";
+        for (name, object_id) in [
+            ("#Jack Frost", 100),
+            ("Jack Frost,a1b2", -1),
+            ("Jack Frost", -1),
+        ] {
+            let mut packet = make_packet(name, "", spawn);
+            packet.object_id = object_id;
+            let msg = ChatMessage::from_text_packet(&packet)
+                .unwrap_or_else(|| panic!("{name} announcement should be kept"));
+            assert_eq!(msg.chat_type, ChatType::Announcement, "{name}");
+            assert_eq!(msg.boss_id, Some(JACK_FROST_BOSS_ID), "{name}");
+            assert_eq!(msg.text, "Jack Frost", "{name}");
+        }
+    }
+
+    #[test]
+    fn jack_frost_combat_taunt_is_not_a_spawn_call() {
+        let packet = make_packet(
+            "#Jack Frost",
+            "",
+            "Your dreams of a White Oryxmas shall only be nightmares!",
+        );
+        assert!(ChatMessage::from_text_packet(&packet).is_none());
+    }
+
+    #[test]
+    fn jack_frost_spawn_announcement_cannot_be_spoofed_by_player_chat() {
+        let packet = make_packet(
+            "Jack Frost",
+            "",
+            "Brrrrr! You've given life to a soul that is neither jolly nor happy!",
+        );
+        let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
+        assert_eq!(msg.chat_type, ChatType::Normal);
+        assert_eq!(msg.boss_id, None);
+    }
+
+    #[test]
+    fn permafrost_lord_activation_announcement_resolves_to_boss_call() {
+        for text in [
+            "No! You too will embrace the realm of eternal ice!",
+            "Futile! The endless winter will soon be upon us all!",
+        ] {
+            for (name, object_id) in [
+                ("#Permafrost Lord", 100),
+                ("Permafrost Lord,a1b2", -1),
+                ("Permafrost Lord", -1),
+            ] {
+                let mut packet = make_packet(name, "", text);
+                packet.object_id = object_id;
+                let msg = ChatMessage::from_text_packet(&packet)
+                    .unwrap_or_else(|| panic!("{name} announcement should be kept"));
+                assert_eq!(msg.chat_type, ChatType::Announcement, "{name}");
+                assert_eq!(msg.boss_id, Some(PERMAFROST_LORD_BOSS_ID), "{name}");
+                assert_eq!(msg.text, "Permafrost Lord", "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn permafrost_lord_activation_cannot_be_spoofed_by_player_chat() {
+        let packet = make_packet(
+            "Permafrost Lord",
+            "",
+            "No! You too will embrace the realm of eternal ice!",
+        );
+        let msg = ChatMessage::from_text_packet(&packet).expect("normal chat is kept");
+        assert_eq!(msg.chat_type, ChatType::Normal);
+        assert_eq!(msg.boss_id, None);
+    }
+
+    #[test]
+    fn permafrost_lord_combat_taunts_are_not_spawn_calls() {
+        for text in [
+            "Ice, sorrow, darkness!",
+            "The lands will be painted white!",
+            "With the winter's might!",
+            "Enough!",
+        ] {
+            let packet = make_packet("#Permafrost Lord", "", text);
+            assert!(ChatMessage::from_text_packet(&packet).is_none(), "{text}");
+        }
     }
 
     #[test]
@@ -2456,5 +3021,85 @@ mod tests {
         // UFO spawn. The actual callout comes from Commander Calbrik.
         assert!(ChatMessage::is_suppressed_encounter("AI_Alien_Taunt"));
         assert!(!ChatMessage::is_suppressed_encounter("The_Plague_Doctor"));
+    }
+
+    #[test]
+    fn boss_spawn_prefers_new_realm_rework_variant() {
+        let _guard = crate::test_support::asset_manager_guard();
+        let mgr = get_asset_manager();
+        if let Some(dir) = realmhound_core::assets::find_assets_dir() {
+            mgr.set_assets_dir(&dir);
+        }
+        if !mgr.try_load() {
+            return;
+        }
+        let cases = [
+            (r#"{"k":"stringlist.Cube_God.new.0"}"#, 22009),
+            (r#"{"k":"stringlist.Skull_Shrine.new.0"}"#, 22003),
+            (r#"{"k":"stringlist.Grand_Sphinx.new.0"}"#, 22000),
+            (r#"{"k":"stringlist.Pentaract.new.0"}"#, 22019),
+            (r#"{"k":"stringlist.Hermit_God.new.0"}"#, 22023),
+            (r#"{"k":"stringlist.Ghost_Ship.new.0"}"#, 22042),
+            (r#"{"k":"stringlist.LOD_Rock_Dragon_Head.new.0"}"#, 21983),
+        ];
+        for (raw, expected_id) in cases {
+            if let Some(expected_name) = mgr.object_name(expected_id) {
+                let (name, boss_id) = ChatMessage::parse_boss_spawn_text(raw);
+                assert_eq!(boss_id, Some(expected_id), "{raw}");
+                assert_eq!(name, expected_name, "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn last_24h_filters_across_days_by_exact_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("chat_2026-12-13.log"),
+            "23:59:59 [PUBLIC] TwoDaysAgo: too old\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("chat_2026-12-14.log"),
+            concat!(
+                "11:59:59 [PUBLIC] BeforeCutoff: excluded\n",
+                "12:00:00 [PUBLIC] ExactCutoff: included\n",
+                "22:30:00 [PUBLIC] YesterdayNight: included\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("chat_2026-12-15.log"),
+            "08:15:00 [PUBLIC] TodayMorning: included\n",
+        )
+        .unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-15T12:00:00-03:00").unwrap();
+        let output = load_history_from_disk_at(
+            dir.path(),
+            LoadedSel::Last24Hours(now.date_naive()),
+            &ChatFilters::default(),
+            &[],
+            now,
+        );
+
+        let senders: Vec<&str> = output
+            .entries
+            .iter()
+            .map(|e| e.line.sender.as_str())
+            .collect();
+        assert_eq!(
+            senders,
+            vec!["ExactCutoff", "YesterdayNight", "TodayMorning"]
+        );
+
+        let catalog_names: Vec<&str> = output
+            .author_catalog
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert!(!catalog_names.contains(&"BeforeCutoff"));
+        assert!(!catalog_names.contains(&"TwoDaysAgo"));
+        assert!(catalog_names.contains(&"ExactCutoff"));
     }
 }

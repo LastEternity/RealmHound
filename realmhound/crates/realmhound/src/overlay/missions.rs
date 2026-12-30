@@ -1,9 +1,10 @@
 //! Missions & Daily Quests overlay body.
 //!
-//! Displays tracked or active seasonal/crucible/regular missions alongside
-//! Tinkerer daily quests. Supports both Compact Cards (progress bars + mark
-//! chips) and Ultra-Compact Icon Pills, sharing the projection helpers of the
-//! Missions, Quests, and Taskbar panels.
+//! Displays active seasonal/crucible/regular/event missions alongside Tinkerer
+//! daily quests. Supports both Compact Cards (progress bars + mark chips) and
+//! Ultra-Compact Icon Pills, projecting both modes from a single unified model
+//! so mission counts, ordering, live unlocks/completions, and quest states
+//! always stay identical across layouts.
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,12 +25,8 @@ use crate::panels::missions::{
     on_cooldown, paint_obj_icon, CurrentChar, ObjIcon,
 };
 use crate::panels::quest::{is_daily_chest_quest, quest_section_info};
-use crate::panels::taskbar::{
-    build_quest_task, build_taskbar_items, ChainGroup, CombinedTask, MissionTask, QuestTask,
-    TaskbarItem, TaskbarTask,
-};
 use crate::processing::{
-    MissionCategory, MissionEntryView, MissionView, ObjectiveKind, RewardView,
+    MissionCategory, MissionEntryView, MissionView, ObjectiveKind, ObjectiveView, RewardView,
 };
 use crate::rendering::SpriteRenderer;
 
@@ -37,9 +34,6 @@ use super::{overlay_tooltip, row_text, scrollbar_hit, HitRegions, OverlayContent
 
 /// Layout-mode toggle glyph verified in the bundled font stack.
 pub(super) const MODE_GLYPH: &str = "\u{25A4}";
-
-const MAX_MISSIONS: usize = 50;
-const MAX_QUESTS: usize = 20;
 
 /// Read-only app inputs needed to project missions and quests for the overlay.
 pub struct MissionsOverlayInput<'a> {
@@ -55,13 +49,13 @@ pub struct MissionsOverlayInput<'a> {
     pub quests_stale: bool,
     pub account_data: &'a AccountData,
     pub account_epoch: u64,
+    pub char_epoch: (u64, u64),
     pub live_char_id: Option<i32>,
     pub is_seasonal_char: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct TaskConfigKey {
-    display_mode: OverlayMissionsDisplayMode,
     show_missions: bool,
     missions_source: OverlayMissionFilterSource,
     show_claimable: bool,
@@ -79,7 +73,6 @@ struct TaskConfigKey {
 impl TaskConfigKey {
     fn from_settings(cfg: &OverlaySettings) -> Self {
         Self {
-            display_mode: cfg.missions_display_mode,
             show_missions: cfg.missions_show_missions,
             missions_source: cfg.missions_source,
             show_claimable: cfg.missions_show_claimable,
@@ -99,6 +92,7 @@ impl TaskConfigKey {
 struct ProjectionCacheKey {
     mission_gen: u64,
     account_epoch: u64,
+    char_epoch: (u64, u64),
     quests_revision: u64,
     live_char_id: Option<i32>,
     is_seasonal_char: bool,
@@ -113,12 +107,14 @@ struct ProjectionCacheKey {
 struct OverlayObjectiveBar {
     icon: ObjIcon,
     label: String,
+    pill_prefix: String,
+    pill_qualifier: String,
     have: i32,
     need: i32,
-    is_choice: bool,
+    remaining: i32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct OverlayRewardChip {
     object_id: i32,
     amount: i64,
@@ -131,14 +127,91 @@ struct OverlayMissionCard {
     desc: String,
     category: MissionCategory,
     state: MissionState,
+    one_of: bool,
     eligible: bool,
     fraction: f32,
+    fallback_icon: ObjIcon,
     objectives: Vec<OverlayObjectiveBar>,
     bxp: i64,
     item_rewards: Vec<OverlayRewardChip>,
 }
 
-#[derive(Clone)]
+impl OverlayMissionCard {
+    fn is_claimable(&self) -> bool {
+        self.state == MissionState::Claimable
+    }
+
+    fn short_cat(&self) -> &'static str {
+        match self.category {
+            MissionCategory::Regular => "REG",
+            MissionCategory::Seasonal => "SSN",
+            MissionCategory::Crucible => "CRU",
+            MissionCategory::Event => "EVT",
+        }
+    }
+
+    fn display_title(&self) -> &str {
+        if !self.name.trim().is_empty() {
+            self.name.trim()
+        } else {
+            self.desc.trim()
+        }
+    }
+
+    /// Objectives to surface in Ultra-Compact Pills mode.
+    ///
+    /// OR (`one_of`) missions always keep every option visible so no choice is
+    /// hidden; AND missions surface every still-incomplete condition so
+    /// completed prerequisites drop away as the player clears them.
+    fn pill_objectives(&self) -> Vec<&OverlayObjectiveBar> {
+        if self.one_of {
+            self.objectives.iter().collect()
+        } else {
+            let inc: Vec<&OverlayObjectiveBar> =
+                self.objectives.iter().filter(|o| o.remaining > 0).collect();
+            if inc.is_empty() {
+                self.objectives.iter().collect()
+            } else {
+                inc
+            }
+        }
+    }
+
+    fn tooltip_text(&self) -> String {
+        let mut lines = Vec::new();
+        let status = if self.is_claimable() {
+            " — Ready to claim"
+        } else if !self.eligible {
+            " — Ineligible on current character"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "[{}] {}{}",
+            self.short_cat(),
+            self.display_title(),
+            status
+        ));
+        let joiner = if self.one_of { "OR " } else { "& " };
+        for (idx, obj) in self.objectives.iter().enumerate() {
+            let lead = if self.objectives.len() > 1 && (self.one_of || idx > 0) {
+                joiner
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  {}{}: {}/{}",
+                lead, obj.label, obj.have, obj.need
+            ));
+        }
+        if self.bxp > 0 {
+            lines.push(format!("  Reward: {}", format_bxp_compact(self.bxp)));
+        }
+        lines.join("\n")
+    }
+}
+
+#[derive(Clone, Debug)]
 struct OverlayQuestMark {
     item_id: i32,
     need: u32,
@@ -146,8 +219,30 @@ struct OverlayQuestMark {
     regular_have: u32,
 }
 
-#[derive(Clone)]
+impl OverlayQuestMark {
+    fn remaining_primary(&self, primary_seasonal: bool) -> u32 {
+        let have = if primary_seasonal {
+            self.seasonal_have
+        } else {
+            self.regular_have
+        };
+        self.need.saturating_sub(have)
+    }
+
+    fn met(&self, primary_seasonal: bool, show_both_sides: bool) -> bool {
+        if show_both_sides {
+            self.seasonal_have >= self.need && self.regular_have >= self.need
+        } else if primary_seasonal {
+            self.seasonal_have >= self.need
+        } else {
+            self.regular_have >= self.need
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct OverlayQuestRow {
+    id: String,
     name: String,
     reward_item_id: Option<i32>,
     marks: Vec<OverlayQuestMark>,
@@ -157,11 +252,67 @@ struct OverlayQuestRow {
     total_need: u32,
 }
 
+impl OverlayQuestRow {
+    fn completable(&self, primary_seasonal: bool, show_both_sides: bool) -> bool {
+        if show_both_sides {
+            self.seasonal_completable || self.regular_completable
+        } else if primary_seasonal {
+            self.seasonal_completable
+        } else {
+            self.regular_completable
+        }
+    }
+
+    fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() {
+            "Daily Quest"
+        } else {
+            trimmed
+        }
+    }
+
+    fn tooltip_text(
+        &self,
+        primary_seasonal: bool,
+        show_both_sides: bool,
+        quests_stale: bool,
+    ) -> String {
+        let mut lines = Vec::new();
+        let status = if quests_stale {
+            " (Stale — visit Tinkerer)"
+        } else if self.completable(primary_seasonal, show_both_sides) {
+            " — Ready to turn in"
+        } else {
+            ""
+        };
+        lines.push(format!("{}{}", self.display_name(), status));
+        for m in &self.marks {
+            if show_both_sides {
+                lines.push(format!(
+                    "  Seasonal {}/{} | Regular {}/{}",
+                    m.seasonal_have.min(m.need),
+                    m.need,
+                    m.regular_have.min(m.need),
+                    m.need
+                ));
+            } else {
+                let have = if primary_seasonal {
+                    m.seasonal_have
+                } else {
+                    m.regular_have
+                };
+                lines.push(format!("  Marks: {}/{}", have.min(m.need), m.need));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
 #[derive(Clone, Default)]
 struct ProjectedData {
     missions: Vec<OverlayMissionCard>,
     quests: Vec<OverlayQuestRow>,
-    pills: Vec<TaskbarItem>,
     primary_seasonal: bool,
     show_both_quest_sides: bool,
     quests_stale: bool,
@@ -175,11 +326,16 @@ pub(super) struct MissionsOverlay {
 }
 
 impl MissionsOverlay {
+    pub(super) fn is_initialized(&self) -> bool {
+        self.cache_key.is_some()
+    }
+
     pub(super) fn refresh(&mut self, cfg: &OverlaySettings, input: &MissionsOverlayInput<'_>) {
         let task_cfg = TaskConfigKey::from_settings(cfg);
         let needs_reproject = self.cache_key.as_ref().is_none_or(|k| {
             k.mission_gen != input.mission_gen
                 || k.account_epoch != input.account_epoch
+                || k.char_epoch != input.char_epoch
                 || k.quests_revision != input.quests_revision
                 || k.live_char_id != input.live_char_id
                 || k.is_seasonal_char != input.is_seasonal_char
@@ -196,6 +352,7 @@ impl MissionsOverlay {
         self.cache_key = Some(ProjectionCacheKey {
             mission_gen: input.mission_gen,
             account_epoch: input.account_epoch,
+            char_epoch: input.char_epoch,
             quests_revision: input.quests_revision,
             live_char_id: input.live_char_id,
             is_seasonal_char: input.is_seasonal_char,
@@ -253,13 +410,35 @@ impl OverlayContent for MissionsContent<'_> {
                     render_compact_cards_body(ui, sprites, cfg, projected, card_bg);
                 }
                 OverlayMissionsDisplayMode::UltraCompactPills => {
-                    render_ultra_compact_pills_body(ui, sprites, projected, card_bg);
+                    render_ultra_compact_pills_body(ui, sprites, cfg, projected, card_bg);
                 }
             }
         });
         if let Some(bar) = scrollbar_hit(&output) {
             hits.add(bar);
         }
+    }
+}
+
+fn is_entry_claimable(e: &MissionEntryView) -> bool {
+    matches!(e.state, MissionState::Claimable)
+        || (e.complete && !matches!(e.state, MissionState::Claimed | MissionState::Locked))
+}
+
+fn pill_prefix_for(o: &ObjectiveView) -> String {
+    if matches!(o.kind, ObjectiveKind::Difficulty) {
+        o.target.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn pill_qualifier_for(o: &ObjectiveView) -> String {
+    match o.target.trim() {
+        "VETERAN_ENCOUNTER" => "Vet".to_string(),
+        "ADEPT_ENCOUNTER" => "Adept".to_string(),
+        "GOD" => "Gods".to_string(),
+        _ => String::new(),
     }
 }
 
@@ -292,16 +471,9 @@ fn project_overlay_data(cfg: &OverlaySettings, input: &MissionsOverlayInput<'_>)
         Vec::new()
     };
 
-    let pills = if cfg.missions_display_mode == OverlayMissionsDisplayMode::UltraCompactPills {
-        project_pills(cfg, input, counts, current_char, primary_seasonal)
-    } else {
-        Vec::new()
-    };
-
     ProjectedData {
         missions,
         quests,
-        pills,
         primary_seasonal,
         show_both_quest_sides,
         quests_stale: input.quests_stale,
@@ -315,37 +487,49 @@ fn project_missions(
     current_char: Option<CurrentChar>,
 ) -> Vec<OverlayMissionCard> {
     let entries = &input.mission_view.entries;
-    // A claimable mission doesn't count: once the tracked mission completes,
-    // its replacement (untracked) must still appear.
+    // Claimable and on-cooldown missions do not count as active tracked work, so
+    // TrackedOrActive falls back to active unlocked missions once tracked ones finish.
     let any_tracked = entries.iter().any(|e| {
         let uid = e.uid();
-        e.state != MissionState::Claimable
+        !is_entry_claimable(e)
+            && !on_cooldown(e)
+            && e.state == MissionState::InProgress
             && input.taskbar_settings.mission_tracked(uid)
             && !input.hidden_missions.contains(&uid)
     });
 
-    let use_tracked_filter = match cfg.missions_source {
-        OverlayMissionFilterSource::TrackedOnly => true,
-        OverlayMissionFilterSource::TrackedOrActive => any_tracked,
-        OverlayMissionFilterSource::AllInProgress => false,
-    };
-
     let mut cards = Vec::new();
     for e in entries {
+        if !e.defs_loaded {
+            continue;
+        }
         let uid = e.uid();
-        if input.hidden_missions.contains(&uid) {
+        if input.hidden_missions.contains(&uid) || on_cooldown(e) {
             continue;
         }
-        if use_tracked_filter
-            && !input.taskbar_settings.mission_tracked(uid)
-            && e.state != MissionState::Claimable
-        {
-            continue;
+
+        let claimable = is_entry_claimable(e);
+        let eff_state = if claimable {
+            MissionState::Claimable
+        } else {
+            e.state
+        };
+
+        match cfg.missions_source {
+            OverlayMissionFilterSource::AllInProgress => {}
+            OverlayMissionFilterSource::TrackedOnly => {
+                if !input.taskbar_settings.mission_tracked(uid) {
+                    continue;
+                }
+            }
+            OverlayMissionFilterSource::TrackedOrActive => {
+                if any_tracked && !input.taskbar_settings.mission_tracked(uid) && !claimable {
+                    continue;
+                }
+            }
         }
-        if on_cooldown(e) {
-            continue;
-        }
-        match e.state {
+
+        match eff_state {
             MissionState::InProgress => {}
             MissionState::Claimable => {
                 if !cfg.missions_show_claimable {
@@ -361,25 +545,25 @@ fn project_missions(
         }
 
         let fallback = mission_fallback_icon(e);
-        let obj_indices = select_objective_indices(e);
-        let objectives: Vec<OverlayObjectiveBar> = obj_indices
-            .into_iter()
-            .filter_map(|idx| {
-                let o = e.objectives.get(idx)?;
-                if o.need <= 0 {
-                    return None;
-                }
-                Some(OverlayObjectiveBar {
+        let objectives: Vec<OverlayObjectiveBar> = e
+            .objectives
+            .iter()
+            .filter(|o| o.need > 0)
+            .map(|o| {
+                let have = o.have.clamp(0, o.need);
+                OverlayObjectiveBar {
                     icon: obj_icon(o, &fallback),
                     label: short_objective_label(o, &e.desc),
-                    have: o.have.clamp(0, o.need),
+                    pill_prefix: pill_prefix_for(o),
+                    pill_qualifier: pill_qualifier_for(o),
+                    have,
                     need: o.need,
-                    is_choice: e.one_of && e.objectives.len() > 1,
-                })
+                    remaining: (o.need - have).max(0),
+                }
             })
             .collect();
 
-        if objectives.is_empty() && e.state != MissionState::Claimable {
+        if objectives.is_empty() && eff_state != MissionState::Claimable {
             continue;
         }
 
@@ -405,9 +589,11 @@ fn project_missions(
             name: e.name.clone(),
             desc: e.desc.clone(),
             category: e.category,
-            state: e.state,
+            state: eff_state,
+            one_of: e.one_of,
             eligible,
             fraction: completion_fraction(e),
+            fallback_icon: fallback,
             objectives,
             bxp,
             item_rewards,
@@ -415,8 +601,8 @@ fn project_missions(
     }
 
     cards.sort_by(|a, b| {
-        let a_claim = a.state == MissionState::Claimable;
-        let b_claim = b.state == MissionState::Claimable;
+        let a_claim = a.is_claimable();
+        let b_claim = b.is_claimable();
         b_claim
             .cmp(&a_claim)
             .then_with(|| b.eligible.cmp(&a.eligible))
@@ -425,17 +611,10 @@ fn project_missions(
             .then_with(|| a.uid.cmp(&b.uid))
     });
 
-    cards.truncate(MAX_MISSIONS);
     cards
 }
 
-/// Cards always list every option of an OR mission, as the game does;
-/// collapsing to the best option hid choices the player may still pick.
-fn select_objective_indices(e: &MissionEntryView) -> Vec<usize> {
-    (0..e.objectives.len()).collect()
-}
-
-fn short_objective_label(o: &crate::processing::ObjectiveView, mission_desc: &str) -> String {
+fn short_objective_label(o: &ObjectiveView, mission_desc: &str) -> String {
     if let Some(d) = &o.dungeon_name {
         if !d.is_empty() {
             return d.clone();
@@ -469,7 +648,7 @@ fn project_quests(
             continue;
         }
         let is_chest = is_daily_chest_quest(q);
-        let (_section_title, is_daily) = quest_section_info(q);
+        let (section_title, is_daily) = quest_section_info(q);
 
         let keep = match cfg.quests_source {
             OverlayQuestFilterSource::TrackedChestsOnly => {
@@ -483,7 +662,9 @@ fn project_quests(
                 }
             }
             OverlayQuestFilterSource::AllDailyChests => is_chest,
-            OverlayQuestFilterSource::AllDailyQuests => is_daily || is_chest,
+            OverlayQuestFilterSource::AllDailyQuests => {
+                is_daily || is_chest || matches!(section_title, "Event Tinkerer" | "Other")
+            }
         };
         if !keep {
             continue;
@@ -540,6 +721,7 @@ fn project_quests(
         }
 
         rows.push(OverlayQuestRow {
+            id: q.id.clone(),
             name: q.name.clone(),
             reward_item_id: q.rewards.first().copied(),
             marks,
@@ -551,107 +733,14 @@ fn project_quests(
     }
 
     rows.sort_by(|a, b| {
-        let a_ready = if show_both_sides {
-            a.seasonal_completable || a.regular_completable
-        } else if primary_seasonal {
-            a.seasonal_completable
-        } else {
-            a.regular_completable
-        };
-        let b_ready = if show_both_sides {
-            b.seasonal_completable || b.regular_completable
-        } else if primary_seasonal {
-            b.seasonal_completable
-        } else {
-            b.regular_completable
-        };
+        let a_ready = a.completable(primary_seasonal, show_both_sides);
+        let b_ready = b.completable(primary_seasonal, show_both_sides);
         let fa = a.total_have_primary as f32 / a.total_need as f32;
         let fb = b.total_have_primary as f32 / b.total_need as f32;
         b_ready.cmp(&a_ready).then_with(|| fb.total_cmp(&fa))
     });
 
-    rows.truncate(MAX_QUESTS);
     rows
-}
-
-fn project_pills(
-    cfg: &OverlaySettings,
-    input: &MissionsOverlayInput<'_>,
-    counts: &HashMap<i32, (u32, u32)>,
-    current_char: Option<CurrentChar>,
-    primary_seasonal: bool,
-) -> Vec<TaskbarItem> {
-    let any_tracked_mission = input.mission_view.entries.iter().any(|e| {
-        let uid = e.uid();
-        e.state != MissionState::Claimable
-            && input.taskbar_settings.mission_tracked(uid)
-            && !input.hidden_missions.contains(&uid)
-    });
-    let use_tracked_missions = match cfg.missions_source {
-        OverlayMissionFilterSource::TrackedOnly => true,
-        OverlayMissionFilterSource::TrackedOrActive => any_tracked_mission,
-        OverlayMissionFilterSource::AllInProgress => false,
-    };
-
-    let any_tracked_chest = input.quests.iter().any(|q| {
-        is_daily_chest_quest(q)
-            && !input.hidden_quests.contains(&q.id)
-            && input.taskbar_settings.quest_tracked(&q.id)
-    });
-
-    let quest_tasks: Vec<QuestTask> = if cfg.missions_show_quests {
-        input
-            .quests
-            .iter()
-            .filter(|q| {
-                if input.hidden_quests.contains(&q.id) {
-                    return false;
-                }
-                let is_chest = is_daily_chest_quest(q);
-                match cfg.quests_source {
-                    OverlayQuestFilterSource::TrackedChestsOnly => {
-                        is_chest && input.taskbar_settings.quest_tracked(&q.id)
-                    }
-                    OverlayQuestFilterSource::TrackedOrAllChests => {
-                        if any_tracked_chest {
-                            is_chest && input.taskbar_settings.quest_tracked(&q.id)
-                        } else {
-                            is_chest
-                        }
-                    }
-                    OverlayQuestFilterSource::AllDailyChests => is_chest,
-                    OverlayQuestFilterSource::AllDailyQuests => is_chest || quest_section_info(q).1,
-                }
-            })
-            .filter_map(|q| {
-                build_quest_task(
-                    q,
-                    |id| counts.get(&id).copied().unwrap_or((0, 0)),
-                    primary_seasonal,
-                    input.quest_mark_mode,
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    build_taskbar_items(
-        input.mission_view,
-        |uid| {
-            if !cfg.missions_show_missions || input.hidden_missions.contains(&uid) {
-                return false;
-            }
-            if use_tracked_missions {
-                input.taskbar_settings.mission_tracked(uid)
-            } else {
-                true
-            }
-        },
-        quest_tasks,
-        current_char,
-        true,
-    )
 }
 
 fn format_bxp_compact(bxp: i64) -> String {
@@ -674,6 +763,14 @@ fn format_bxp_compact(bxp: i64) -> String {
     }
 }
 
+fn empty_state_hint(cfg: &OverlaySettings, projected: &ProjectedData) -> &'static str {
+    if !projected.defs_loaded && cfg.missions_show_missions {
+        "No missions/quests loaded yet — press Refresh or visit the Tinkerer"
+    } else {
+        "No matching missions or daily quests"
+    }
+}
+
 fn render_compact_cards_body(
     ui: &mut egui::Ui,
     sprite_renderer: &mut SpriteRenderer,
@@ -685,12 +782,10 @@ fn render_compact_cards_body(
     let show_q = cfg.missions_show_quests && !projected.quests.is_empty();
 
     if !show_m && !show_q {
-        let hint = if !projected.defs_loaded && cfg.missions_show_missions {
-            "No missions/quests loaded yet — press Refresh or visit the Tinkerer"
-        } else {
-            "No matching missions or daily quests"
-        };
-        ui.label(row_text(hint, Color32::from_gray(125)));
+        ui.label(row_text(
+            empty_state_hint(cfg, projected),
+            Color32::from_gray(125),
+        ));
         return;
     }
 
@@ -733,6 +828,42 @@ fn render_compact_cards_body(
     }
 }
 
+fn elide_text_to_width(
+    ui: &egui::Ui,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), color);
+    if full.size().x <= max_w {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = ui
+        .painter()
+        .layout_no_wrap("\u{2026}".to_string(), font.clone(), color);
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let candidate: String = chars[..mid].iter().collect::<String>() + "\u{2026}";
+        let galley = ui.painter().layout_no_wrap(candidate, font.clone(), color);
+        if galley.size().x <= max_w {
+            best = galley;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
 fn render_single_mission_card(
     ui: &mut egui::Ui,
     sprite_renderer: &mut SpriteRenderer,
@@ -742,7 +873,7 @@ fn render_single_mission_card(
 ) {
     let (cr, cg, cb) = card.category.color();
     let cat_color = Color32::from_rgb(cr, cg, cb);
-    let is_claimable = card.state == MissionState::Claimable;
+    let is_claimable = card.is_claimable();
 
     let border_c = if is_claimable {
         Color32::from_rgba_unmultiplied(245, 200, 65, 185)
@@ -770,29 +901,23 @@ fn render_single_mission_card(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
 
-                    let short_cat = match card.category {
-                        MissionCategory::Regular => "REG",
-                        MissionCategory::Seasonal => "SSN",
-                        MissionCategory::Crucible => "CRU",
-                        MissionCategory::Event => "EVT",
-                    };
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(cr, cg, cb, 40))
                         .corner_radius(CornerRadius::same(2))
                         .inner_margin(Margin::symmetric(3, 0))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(short_cat).size(8.5).strong().color(cat_color));
+                            ui.label(
+                                RichText::new(card.short_cat())
+                                    .size(8.5)
+                                    .strong()
+                                    .color(cat_color),
+                            );
                         });
 
                     if cfg.missions_show_names {
-                        let title = if card.name.is_empty() {
-                            &card.desc
-                        } else {
-                            &card.name
-                        };
                         ui.add(
                             egui::Label::new(
-                                RichText::new(title)
+                                RichText::new(card.display_title())
                                     .size(10.5)
                                     .strong()
                                     .color(Color32::from_rgb(235, 240, 248)),
@@ -818,7 +943,7 @@ fn render_single_mission_card(
                                     );
                                 });
                         } else if cfg.missions_show_rewards {
-                            for chip in card.item_rewards.iter().take(2).rev() {
+                            for chip in card.item_rewards.iter().rev() {
                                 if chip.amount > 1 {
                                     ui.label(
                                         RichText::new(format!("x{}", chip.amount))
@@ -849,6 +974,7 @@ fn render_single_mission_card(
                 ui.add_space(2.0);
             }
 
+            let multi = card.objectives.len() > 1;
             for (idx, obj) in card.objectives.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(2.0);
@@ -858,7 +984,13 @@ fn render_single_mission_card(
 
                     let (icon_rect, _) =
                         ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
-                    paint_obj_icon(ui, sprite_renderer, &obj.icon, icon_rect, Color32::WHITE);
+                    paint_icon_with_fallback(
+                        ui,
+                        sprite_renderer,
+                        &obj.icon,
+                        &card.fallback_icon,
+                        icon_rect,
+                    );
 
                     let avail_w = ui.available_width().max(50.0);
                     let bar_h = 13.5;
@@ -910,18 +1042,22 @@ fn render_single_mission_card(
                     );
 
                     let max_lbl_w = (count_pos.x - bar_rect.left() - 6.0).max(16.0);
-                    let prefix = if obj.is_choice { "OR: " } else { "" };
+                    let prefix = if multi && card.one_of {
+                        "OR: "
+                    } else if multi && idx > 0 {
+                        "& "
+                    } else {
+                        ""
+                    };
                     let lbl_str = format!("{prefix}{}", obj.label);
-                    let lbl_galley = ui.painter().layout_no_wrap(
-                        lbl_str,
-                        font,
+                    let lbl_galley = elide_text_to_width(
+                        ui,
+                        &lbl_str,
+                        &font,
                         Color32::from_rgb(225, 232, 242),
+                        max_lbl_w,
                     );
-                    let clip_rect = Rect::from_min_size(
-                        bar_rect.min,
-                        egui::vec2(max_lbl_w + 4.0, bar_rect.height()),
-                    );
-                    ui.painter().with_clip_rect(clip_rect).galley(
+                    ui.painter().galley(
                         egui::pos2(
                             bar_rect.left() + 4.0,
                             bar_rect.center().y - lbl_galley.size().y * 0.5,
@@ -933,6 +1069,8 @@ fn render_single_mission_card(
                 });
             }
         });
+
+    overlay_tooltip(ui, &card_resp.response, &card.tooltip_text());
 
     let r = card_resp.response.rect;
     let stripe = Rect::from_min_max(
@@ -954,13 +1092,7 @@ fn render_single_quest_row(
     quests_stale: bool,
     card_bg: Color32,
 ) {
-    let completable = if show_both_sides {
-        qrow.seasonal_completable || qrow.regular_completable
-    } else if primary_seasonal {
-        qrow.seasonal_completable
-    } else {
-        qrow.regular_completable
-    };
+    let completable = qrow.completable(primary_seasonal, show_both_sides);
     let highlight_ready = completable && !quests_stale;
 
     let border_c = if highlight_ready {
@@ -971,7 +1103,7 @@ fn render_single_quest_row(
         Color32::from_rgba_unmultiplied(90, 110, 140, 75)
     };
 
-    egui::Frame::NONE
+    let resp = egui::Frame::NONE
         .fill(card_bg)
         .stroke(Stroke::new(1.0_f32, border_c))
         .corner_radius(CornerRadius::same(4))
@@ -1000,15 +1132,9 @@ fn render_single_quest_row(
                     }
 
                     if cfg.quests_show_names {
-                        let trimmed = qrow.name.trim();
-                        let display_name = if trimmed.is_empty() {
-                            "Daily Quest"
-                        } else {
-                            trimmed
-                        };
                         ui.add(
                             egui::Label::new(
-                                RichText::new(display_name)
+                                RichText::new(qrow.display_name())
                                     .size(10.0)
                                     .strong()
                                     .color(Color32::from_rgb(232, 238, 246)),
@@ -1044,10 +1170,10 @@ fn render_single_quest_row(
             let lead = usize::from(lead_reward.is_some());
             wrapped_flow(
                 ui,
-                ("overlay_quest_marks", &qrow.name),
+                ("overlay_quest_marks", &qrow.id),
                 lead + qrow.marks.len(),
                 egui::vec2(4.0, 2.0),
-                |ui, i| {
+                |ui, i, _| {
                     if let (Some(rew_id), 0) = (lead_reward, i) {
                         return ui
                             .horizontal(|ui| {
@@ -1079,6 +1205,12 @@ fn render_single_quest_row(
                 },
             );
         });
+
+    overlay_tooltip(
+        ui,
+        &resp.response,
+        &qrow.tooltip_text(primary_seasonal, show_both_sides, quests_stale),
+    );
 }
 
 fn render_quest_mark_chip(
@@ -1170,12 +1302,15 @@ fn render_quest_mark_chip(
         .rect
 }
 
+/// Flow-wrap variable-width items across rows up to the container's full width,
+/// passing `max_w` into each item so wide multi-condition pills can also wrap
+/// their internal segments without clipping against the viewport edge.
 fn wrapped_flow(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
     count: usize,
     gap: Vec2,
-    mut render_item: impl FnMut(&mut egui::Ui, usize) -> Rect,
+    mut render_item: impl FnMut(&mut egui::Ui, usize, f32) -> Rect,
 ) {
     if count == 0 {
         return;
@@ -1211,7 +1346,7 @@ fn wrapped_flow(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap.x;
                 for i in row {
-                    let w = render_item(ui, i).width();
+                    let w = render_item(ui, i, max_w).width();
                     if widths[i].is_none_or(|old| (old - w).abs() > 0.5) {
                         ui.ctx().data_mut(|d| d.insert_temp(base_id.with(i), w));
                         needs_repaint = true;
@@ -1220,6 +1355,78 @@ fn wrapped_flow(
             });
         }
     });
+
+    if needs_repaint {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Flow-wrap segments *inside* a single pill when the mission/quest has too
+/// many conditions to fit on one line of the overlay window. When everything
+/// fits in `max_inner_w`, renders a single tight `horizontal` row.
+fn wrapped_pill_segments(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    count: usize,
+    max_inner_w: f32,
+    mut render_seg: impl FnMut(&mut egui::Ui, usize) -> Rect,
+) {
+    if count == 0 {
+        return;
+    }
+    let gap = egui::vec2(3.0, 2.0);
+    let base_id = ui.id().with(id_salt);
+    let widths: Vec<Option<f32>> = (0..count)
+        .map(|i| ui.ctx().data(|d| d.get_temp::<f32>(base_id.with(i))))
+        .collect();
+    let mut needs_repaint = widths.iter().any(Option::is_none);
+
+    let fallback_w = 42.0;
+    let mut rows: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut row_start = 0;
+    let mut row_w = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        let w = w.unwrap_or(fallback_w);
+        if i > row_start && row_w + gap.x + w > max_inner_w {
+            rows.push(row_start..i);
+            row_start = i;
+            row_w = w;
+        } else if i == row_start {
+            row_w = w;
+        } else {
+            row_w += gap.x + w;
+        }
+    }
+    rows.push(row_start..count);
+
+    if rows.len() <= 1 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap.x;
+            for i in 0..count {
+                let w = render_seg(ui, i).width();
+                if widths[i].is_none_or(|old| (old - w).abs() > 0.5) {
+                    ui.ctx().data_mut(|d| d.insert_temp(base_id.with(i), w));
+                    needs_repaint = true;
+                }
+            }
+        });
+    } else {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = gap.y;
+            for row in rows {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap.x;
+                    for i in row {
+                        let w = render_seg(ui, i).width();
+                        if widths[i].is_none_or(|old| (old - w).abs() > 0.5) {
+                            ui.ctx().data_mut(|d| d.insert_temp(base_id.with(i), w));
+                            needs_repaint = true;
+                        }
+                    }
+                });
+            }
+        });
+    }
 
     if needs_repaint {
         ui.ctx().request_repaint();
@@ -1245,95 +1452,115 @@ fn render_section_title(ui: &mut egui::Ui, title: &str, count: usize, stale: boo
     ui.add_space(2.0);
 }
 
+fn has_drawable_icon(icon: &ObjIcon) -> bool {
+    match icon {
+        ObjIcon::Object(id) => *id > 0,
+        ObjIcon::Embedded(_) | ObjIcon::Sheet { .. } => true,
+        ObjIcon::None => false,
+    }
+}
+
+fn paint_icon_with_fallback(
+    ui: &mut egui::Ui,
+    sprite_renderer: &mut SpriteRenderer,
+    primary: &ObjIcon,
+    fallback: &ObjIcon,
+    rect: Rect,
+) -> bool {
+    if has_drawable_icon(primary) {
+        paint_obj_icon(ui, sprite_renderer, primary, rect, Color32::WHITE);
+        true
+    } else if has_drawable_icon(fallback) {
+        paint_obj_icon(ui, sprite_renderer, fallback, rect, Color32::WHITE);
+        true
+    } else {
+        sprite_renderer.draw_embedded_icon(ui, crate::rendering::EmbeddedIcon::Compass, rect);
+        false
+    }
+}
+
 fn render_ultra_compact_pills_body(
     ui: &mut egui::Ui,
     sprite_renderer: &mut SpriteRenderer,
+    cfg: &OverlaySettings,
     projected: &ProjectedData,
     card_bg: Color32,
 ) {
-    let (quest_pills, mission_pills): (Vec<&TaskbarItem>, Vec<&TaskbarItem>) = projected
-        .pills
-        .iter()
-        .partition(|item| matches!(item, TaskbarItem::Single(TaskbarTask::Quest(_))));
-    let mission_pills = &mission_pills[..mission_pills.len().min(MAX_MISSIONS)];
-    let quest_pills = &quest_pills[..quest_pills.len().min(MAX_QUESTS)];
-    let claimables: Vec<&OverlayMissionCard> = projected
-        .missions
-        .iter()
-        .filter(|c| c.state == MissionState::Claimable)
-        .collect();
+    let show_m = cfg.missions_show_missions && !projected.missions.is_empty();
+    let show_q = cfg.missions_show_quests && !projected.quests.is_empty();
 
-    if mission_pills.is_empty() && quest_pills.is_empty() && claimables.is_empty() {
-        ui.label(row_text("No active pills", Color32::from_gray(125)));
+    if !show_m && !show_q {
+        ui.label(row_text(
+            empty_state_hint(cfg, projected),
+            Color32::from_gray(125),
+        ));
         return;
     }
 
-    let n_claim = claimables.len();
-    if n_claim + mission_pills.len() > 0 {
-        render_section_title(ui, "MISSIONS", n_claim + mission_pills.len(), false);
+    if show_m {
+        render_section_title(ui, "MISSIONS", projected.missions.len(), false);
         wrapped_flow(
             ui,
             "overlay_mission_pills",
-            n_claim + mission_pills.len(),
+            projected.missions.len(),
             egui::vec2(4.0, 3.0),
-            |ui, i| {
-                if i < n_claim {
-                    render_claimable_pill(ui, sprite_renderer, claimables[i], card_bg)
+            |ui, i, row_max_w| {
+                let card = &projected.missions[i];
+                if card.is_claimable() {
+                    render_claimable_mission_pill(ui, sprite_renderer, cfg, card, card_bg)
                 } else {
-                    render_single_compact_pill(
-                        ui,
-                        sprite_renderer,
-                        mission_pills[i - n_claim],
-                        projected.quests_stale,
-                        card_bg,
-                    )
+                    render_active_mission_pill(ui, sprite_renderer, card, card_bg, row_max_w)
                 }
             },
         );
     }
 
-    if n_claim + mission_pills.len() > 0 && !quest_pills.is_empty() {
+    if show_m && show_q {
         ui.add_space(5.0);
     }
 
-    if !quest_pills.is_empty() {
+    if show_q {
         render_section_title(
             ui,
             "DAILY QUESTS",
-            quest_pills.len(),
+            projected.quests.len(),
             projected.quests_stale,
         );
         wrapped_flow(
             ui,
             "overlay_quest_pills",
-            quest_pills.len(),
+            projected.quests.len(),
             egui::vec2(4.0, 3.0),
-            |ui, i| {
-                render_single_compact_pill(
+            |ui, i, row_max_w| {
+                render_quest_pill(
                     ui,
                     sprite_renderer,
-                    quest_pills[i],
+                    cfg,
+                    &projected.quests[i],
+                    projected.primary_seasonal,
+                    projected.show_both_quest_sides,
                     projected.quests_stale,
                     card_bg,
+                    row_max_w,
                 )
             },
         );
     }
 }
 
-/// Gold pill for a completed mission that has yet to be claimed.
-fn render_claimable_pill(
+fn render_claimable_mission_pill(
     ui: &mut egui::Ui,
     sprite_renderer: &mut SpriteRenderer,
+    cfg: &OverlaySettings,
     card: &OverlayMissionCard,
     card_bg: Color32,
 ) -> Rect {
     let gold = Color32::from_rgb(245, 200, 65);
-    egui::Frame::NONE
+    let resp = egui::Frame::NONE
         .fill(card_bg)
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(245, 200, 65, 200),
+            Color32::from_rgba_unmultiplied(245, 200, 65, 205),
         ))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(4, 2))
@@ -1343,175 +1570,700 @@ fn render_claimable_pill(
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                if let Some(obj) = card.objectives.first() {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
-                    paint_obj_icon(ui, sprite_renderer, &obj.icon, rect, Color32::WHITE);
-                }
+                let primary_icon = card
+                    .objectives
+                    .first()
+                    .map(|o| &o.icon)
+                    .unwrap_or(&card.fallback_icon);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
+                paint_icon_with_fallback(
+                    ui,
+                    sprite_renderer,
+                    primary_icon,
+                    &card.fallback_icon,
+                    rect,
+                );
                 ui.label(RichText::new("CLAIM").size(10.0).strong().color(gold));
+                if cfg.missions_show_rewards {
+                    for chip in &card.item_rewards {
+                        let (r_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                        sprite_renderer.draw_outlined_sprite_in_rect_fit_tinted(
+                            ui,
+                            chip.object_id,
+                            r_rect,
+                            Color32::WHITE,
+                        );
+                    }
+                }
             });
-        })
-        .response
-        .rect
+        });
+    overlay_tooltip(ui, &resp.response, &card.tooltip_text());
+    resp.response.rect
 }
 
-fn render_single_compact_pill(
+fn render_active_mission_pill(
     ui: &mut egui::Ui,
     sprite_renderer: &mut SpriteRenderer,
-    item: &TaskbarItem,
-    quests_stale: bool,
+    card: &OverlayMissionCard,
     card_bg: Color32,
+    row_max_w: f32,
 ) -> Rect {
-    let eligible = item.eligible();
-    let border_c = match item {
-        TaskbarItem::Single(TaskbarTask::Mission(m)) => {
-            let (r, g, b) = m.entry.category.color();
-            Color32::from_rgba_unmultiplied(r, g, b, 130)
-        }
-        TaskbarItem::Single(TaskbarTask::Quest(_)) => {
-            if quests_stale {
-                Color32::from_rgba_unmultiplied(210, 75, 65, 160)
-            } else {
-                Color32::from_rgba_unmultiplied(230, 185, 65, 130)
-            }
-        }
-        TaskbarItem::Combined(_) | TaskbarItem::Chain(_) => {
-            Color32::from_rgba_unmultiplied(85, 195, 240, 145)
-        }
+    let (cr, cg, cb) = card.category.color();
+    let border_c = Color32::from_rgba_unmultiplied(cr, cg, cb, 145);
+    let objs = card.pill_objectives();
+    let is_or = card.one_of && objs.len() > 1;
+    let sep = if is_or { "|" } else { "&" };
+    let sep_color = if is_or {
+        Color32::from_rgb(165, 175, 192)
+    } else {
+        Color32::from_rgb(130, 210, 245)
     };
+    let max_inner_w = (row_max_w - 12.0).max(72.0);
 
-    egui::Frame::NONE
+    let resp = egui::Frame::NONE
         .fill(card_bg)
         .stroke(Stroke::new(1.0_f32, border_c))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(4, 2))
         .show(ui, |ui| {
-            if !eligible {
+            if !card.eligible {
                 ui.multiply_opacity(0.55);
             }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                match item {
-                    TaskbarItem::Single(TaskbarTask::Mission(m)) => {
-                        render_mission_task_inline(ui, sprite_renderer, m);
+            wrapped_pill_segments(
+                ui,
+                ("mission_pill_segs", card.uid, objs.len()),
+                objs.len(),
+                max_inner_w,
+                |ui, idx| {
+                    let obj = objs[idx];
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.5;
+                        if idx > 0 {
+                            ui.label(RichText::new(sep).size(10.0).strong().color(sep_color));
+                        }
+                        if !obj.pill_prefix.is_empty() {
+                            ui.label(
+                                RichText::new(&obj.pill_prefix)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(215, 225, 238)),
+                            );
+                        }
+                        if has_drawable_icon(&obj.icon) || has_drawable_icon(&card.fallback_icon) {
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
+                            paint_icon_with_fallback(
+                                ui,
+                                sprite_renderer,
+                                &obj.icon,
+                                &card.fallback_icon,
+                                rect,
+                            );
+                        } else if !obj.label.is_empty() {
+                            ui.label(
+                                RichText::new(&obj.label)
+                                    .size(9.5)
+                                    .color(Color32::from_rgb(215, 225, 238)),
+                            );
+                        }
+                        if !obj.pill_qualifier.is_empty() {
+                            ui.label(
+                                RichText::new(&obj.pill_qualifier)
+                                    .size(9.5)
+                                    .color(Color32::from_rgb(185, 200, 220)),
+                            );
+                        }
+                        let count_col = if is_or && obj.have > 0 {
+                            Color32::from_rgb(250, 215, 95)
+                        } else {
+                            Color32::WHITE
+                        };
+                        ui.label(
+                            RichText::new(format!("x{}", obj.remaining))
+                                .size(10.0)
+                                .strong()
+                                .color(count_col),
+                        );
+                    })
+                    .response
+                    .rect
+                },
+            );
+        });
+    overlay_tooltip(ui, &resp.response, &card.tooltip_text());
+    resp.response.rect
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_quest_pill(
+    ui: &mut egui::Ui,
+    sprite_renderer: &mut SpriteRenderer,
+    cfg: &OverlaySettings,
+    qrow: &OverlayQuestRow,
+    primary_seasonal: bool,
+    show_both_sides: bool,
+    quests_stale: bool,
+    card_bg: Color32,
+    row_max_w: f32,
+) -> Rect {
+    let completable = qrow.completable(primary_seasonal, show_both_sides);
+    let highlight_ready = completable && !quests_stale;
+
+    let border_c = if highlight_ready {
+        Color32::from_rgba_unmultiplied(70, 225, 145, 185)
+    } else if quests_stale {
+        Color32::from_rgba_unmultiplied(210, 75, 65, 160)
+    } else {
+        Color32::from_rgba_unmultiplied(230, 185, 65, 135)
+    };
+
+    let active_marks: Vec<&OverlayQuestMark> = if highlight_ready {
+        Vec::new()
+    } else {
+        let pending: Vec<&OverlayQuestMark> = qrow
+            .marks
+            .iter()
+            .filter(|m| !m.met(primary_seasonal, show_both_sides))
+            .collect();
+        if pending.is_empty() {
+            qrow.marks.iter().collect()
+        } else {
+            pending
+        }
+    };
+
+    let max_inner_w = (row_max_w - 12.0).max(72.0);
+    let show_lead_reward = cfg.quests_show_rewards && qrow.reward_item_id.is_some();
+
+    let resp = egui::Frame::NONE
+        .fill(card_bg)
+        .stroke(Stroke::new(1.0_f32, border_c))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(4, 2))
+        .show(ui, |ui| {
+            if quests_stale {
+                ui.multiply_opacity(0.60);
+            }
+            if highlight_ready {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if let Some(icon_id) = qrow
+                        .reward_item_id
+                        .or_else(|| qrow.marks.first().map(|m| m.item_id))
+                    {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
+                        sprite_renderer.draw_outlined_sprite_in_rect_fit_tinted(
+                            ui,
+                            icon_id,
+                            rect,
+                            Color32::WHITE,
+                        );
                     }
-                    TaskbarItem::Single(TaskbarTask::Quest(q)) => {
-                        render_quest_task_inline(ui, sprite_renderer, q);
+                    ui.label(
+                        RichText::new("READY")
+                            .size(10.0)
+                            .strong()
+                            .color(Color32::from_rgb(100, 245, 165)),
+                    );
+                });
+                return;
+            }
+
+            let lead = usize::from(show_lead_reward);
+            wrapped_pill_segments(
+                ui,
+                ("quest_pill_segs", &qrow.id, lead + active_marks.len()),
+                lead + active_marks.len(),
+                max_inner_w,
+                |ui, idx| {
+                    if show_lead_reward && idx == 0 {
+                        let rew_id = qrow.reward_item_id.unwrap_or(0);
+                        return ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.5;
+                                let (rect, _) =
+                                    ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
+                                sprite_renderer.draw_outlined_sprite_in_rect_fit_tinted(
+                                    ui,
+                                    rew_id,
+                                    rect,
+                                    Color32::WHITE,
+                                );
+                                ui.label(
+                                    RichText::new("\u{2190}")
+                                        .size(9.5)
+                                        .color(Color32::from_rgb(150, 160, 175)),
+                                );
+                            })
+                            .response
+                            .rect;
                     }
-                    TaskbarItem::Combined(c) => {
-                        render_combined_task_inline(ui, sprite_renderer, c);
+                    let mark_idx = idx - lead;
+                    let m = active_marks[mark_idx];
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.5;
+                        if mark_idx > 0 {
+                            ui.label(
+                                RichText::new("&")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(130, 210, 245)),
+                            );
+                        }
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
+                        sprite_renderer.draw_outlined_sprite_in_rect_fit_tinted(
+                            ui,
+                            m.item_id,
+                            rect,
+                            Color32::WHITE,
+                        );
+                        if show_both_sides {
+                            let s_rem = m.need.saturating_sub(m.seasonal_have);
+                            let r_rem = m.need.saturating_sub(m.regular_have);
+                            if s_rem > 0 {
+                                ui.label(
+                                    RichText::new(format!("S:x{s_rem}"))
+                                        .size(9.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(80, 215, 195)),
+                                );
+                            }
+                            if r_rem > 0 {
+                                ui.label(
+                                    RichText::new(format!("R:x{r_rem}"))
+                                        .size(9.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(245, 215, 110)),
+                                );
+                            }
+                        } else {
+                            let rem = m.remaining_primary(primary_seasonal);
+                            ui.label(
+                                RichText::new(format!("x{rem}"))
+                                    .size(10.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(245, 215, 110)),
+                            );
+                        }
+                    })
+                    .response
+                    .rect
+                },
+            );
+        });
+
+    overlay_tooltip(
+        ui,
+        &resp.response,
+        &qrow.tooltip_text(primary_seasonal, show_both_sides, quests_stale),
+    );
+    resp.response.rect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use realmhound_core::api::{parse_client_seasons, parse_player_missions, ProgEntry};
+
+    use crate::processing::mission_tracker::MissionTracker;
+
+    fn sample_input<'a>(
+        view: &'a MissionView,
+        gen: u64,
+        hidden_missions: &'a HashSet<i64>,
+        quests: &'a [QuestData],
+        hidden_quests: &'a HashSet<String>,
+        item_counts: Option<&'a HashMap<i32, (u32, u32)>>,
+        taskbar: &'a TaskbarSettings,
+        account_data: &'a AccountData,
+    ) -> MissionsOverlayInput<'a> {
+        MissionsOverlayInput {
+            mission_view: view,
+            mission_gen: gen,
+            hidden_missions,
+            quests,
+            quests_revision: 1,
+            hidden_quests,
+            item_counts,
+            quest_mark_mode: QuestMarkProgressMode::Seasonal,
+            taskbar_settings: taskbar,
+            quests_stale: false,
+            account_data,
+            account_epoch: 1,
+            char_epoch: (1, 1),
+            live_char_id: None,
+            is_seasonal_char: true,
+        }
+    }
+
+    #[test]
+    fn and_and_or_missions_keep_every_condition_without_truncation() {
+        let defs = r#"{
+            "seasons": [{
+                "id": 52, "name": "Test Season", "current": 1, "available": 1,
+                "missions": [
+                    {
+                        "id": 1, "name": "Four-Way AND", "participants": 2,
+                        "conds": [
+                            { "type": 3, "target": "Magic Woods", "amount": 2 },
+                            { "type": 3, "target": "Snake Pit", "amount": 2 },
+                            { "type": 3, "target": "Sprite World", "amount": 2 },
+                            { "type": 3, "target": "Undead Lair", "amount": 2 }
+                        ],
+                        "rewards": [{ "type": 1, "target": "", "amount": 1000000 }]
+                    },
+                    {
+                        "id": 2, "name": "Five-Way OR", "participants": 2,
+                        "condSpread": "11111",
+                        "conds": [
+                            { "type": 3, "target": "Davy Jones' Locker", "amount": 4 },
+                            { "type": 3, "target": "Ocean Trench", "amount": 4 },
+                            { "type": 3, "target": "Puppet Master's Encore", "amount": 4 },
+                            { "type": 3, "target": "Mountain Temple", "amount": 4 },
+                            { "type": 3, "target": "The Crawling Depths", "amount": 4 }
+                        ],
+                        "rewards": [{ "type": 1, "target": "", "amount": 2000000 }]
                     }
-                    TaskbarItem::Chain(ch) => {
-                        render_chain_group_inline(ui, sprite_renderer, ch);
+                ]
+            }]
+        }"#;
+        let mut tracker = MissionTracker::new();
+        tracker.apply_definitions(parse_client_seasons(defs).unwrap());
+        // Partial progress on option 2 of the OR mission must NOT collapse away the other 4 options.
+        tracker.apply_player_missions(parse_player_missions(
+            "<Missions><TreesUnlocked>52</TreesUnlocked>\
+             <Season id=\"52\">1,0:0:0:0,0|2,0:2:0:0:0,0</Season></Missions>",
+        ));
+
+        let view = tracker.build_view();
+        let cfg = OverlaySettings::default();
+        let hidden_m = HashSet::new();
+        let hidden_q = HashSet::new();
+        let taskbar = TaskbarSettings::default();
+        let account = AccountData::default();
+        let input = sample_input(
+            &view,
+            tracker.generation(),
+            &hidden_m,
+            &[],
+            &hidden_q,
+            None,
+            &taskbar,
+            &account,
+        );
+
+        let projected = project_overlay_data(&cfg, &input);
+        assert_eq!(projected.missions.len(), 2);
+
+        let and_card = projected
+            .missions
+            .iter()
+            .find(|c| c.name == "Four-Way AND")
+            .unwrap();
+        assert!(!and_card.one_of);
+        assert_eq!(
+            and_card.pill_objectives().len(),
+            4,
+            "all 4 AND conditions must be surfaced without (+N) truncation"
+        );
+
+        let or_card = projected
+            .missions
+            .iter()
+            .find(|c| c.name == "Five-Way OR")
+            .unwrap();
+        assert!(or_card.one_of);
+        assert_eq!(
+            or_card.pill_objectives().len(),
+            5,
+            "all 5 OR alternatives must stay visible even after partial progress"
+        );
+    }
+
+    #[test]
+    fn live_completion_and_unlock_always_update_overlay_even_with_single_pinned_mission() {
+        let defs = r#"{
+            "seasons": [{
+                "id": 55, "name": "Live Unlock Tree", "current": 1, "available": 1,
+                "missions": [
+                    {
+                        "id": 1, "name": "Root Mission", "participants": 255,
+                        "conds": [{ "type": 2, "target": "", "amount": 10 }],
+                        "rewards": [{ "type": 1, "target": "", "amount": 1000 }]
+                    },
+                    {
+                        "id": 2, "name": "Unlocked Child", "participants": 255,
+                        "parentsStr": "1",
+                        "conds": [{ "type": 3, "target": "Snake Pit", "amount": 3 }],
+                        "rewards": [{ "type": 1, "target": "", "amount": 2000 }]
+                    },
+                    {
+                        "id": 3, "name": "Side Mission", "participants": 255,
+                        "conds": [{ "type": 3, "target": "Sprite World", "amount": 5 }],
+                        "rewards": [{ "type": 1, "target": "", "amount": 1500 }]
                     }
-                }
+                ]
+            }]
+        }"#;
+        let mut tracker = MissionTracker::new();
+        tracker.apply_definitions(parse_client_seasons(defs).unwrap());
+        tracker.apply_player_missions(parse_player_missions(
+            "<Missions><TreesUnlocked>55</TreesUnlocked>\
+             <LockedMissions>;55,2</LockedMissions>\
+             <Season id=\"55\">1,5,0|2,0,0|3,1,0</Season></Missions>",
+        ));
+
+        // Even if the user turned off Taskbar `track_missions` and only pinned mission 3,
+        // default OverlaySettings (`AllInProgress`) must still show all active missions.
+        let mut taskbar = TaskbarSettings {
+            track_missions: false,
+            ..Default::default()
+        };
+        taskbar.set_mission_tracked((55i64 << 32) | 3, true);
+
+        let cfg = OverlaySettings::default();
+        let hidden_m = HashSet::new();
+        let hidden_q = HashSet::new();
+        let account = AccountData::default();
+        let mut overlay = MissionsOverlay::default();
+
+        let v1 = tracker.build_view();
+        overlay.refresh(
+            &cfg,
+            &sample_input(
+                &v1,
+                tracker.generation(),
+                &hidden_m,
+                &[],
+                &hidden_q,
+                None,
+                &taskbar,
+                &account,
+            ),
+        );
+        assert_eq!(overlay.projected.missions.len(), 2);
+        assert!(overlay
+            .projected
+            .missions
+            .iter()
+            .all(|m| !m.is_claimable() && m.name != "Unlocked Child"));
+
+        // Live packet-165 completes Root Mission (5 + 5 = 10/10): Root becomes Claimable
+        // and Unlocked Child transitions from Locked -> InProgress on the next refresh.
+        tracker.apply_prog(&ProgEntry {
+            season_id: 55,
+            mission_id: 1,
+            values: vec![5],
+        });
+        let v2 = tracker.build_view();
+        overlay.refresh(
+            &cfg,
+            &sample_input(
+                &v2,
+                tracker.generation(),
+                &hidden_m,
+                &[],
+                &hidden_q,
+                None,
+                &taskbar,
+                &account,
+            ),
+        );
+        assert_eq!(overlay.projected.missions.len(), 3);
+        let root = overlay
+            .projected
+            .missions
+            .iter()
+            .find(|m| m.name == "Root Mission")
+            .unwrap();
+        assert!(root.is_claimable());
+        assert!(overlay
+            .projected
+            .missions
+            .iter()
+            .any(|m| m.name == "Unlocked Child" && m.state == MissionState::InProgress));
+
+        // Live claim ack claims Root Mission: Root disappears and Unlocked Child remains active.
+        tracker.record_claim_request(4, 55, 1);
+        tracker.confirm_claim(4, true);
+        let v3 = tracker.build_view();
+        overlay.refresh(
+            &cfg,
+            &sample_input(
+                &v3,
+                tracker.generation(),
+                &hidden_m,
+                &[],
+                &hidden_q,
+                None,
+                &taskbar,
+                &account,
+            ),
+        );
+        assert_eq!(overlay.projected.missions.len(), 2);
+        assert!(overlay
+            .projected
+            .missions
+            .iter()
+            .all(|m| m.name != "Root Mission"));
+        assert!(overlay
+            .projected
+            .missions
+            .iter()
+            .any(|m| m.name == "Unlocked Child"));
+    }
+
+    #[test]
+    fn completable_daily_quest_stays_visible_and_marks_ready() {
+        let q = QuestData {
+            id: "chest_1".to_string(),
+            name: "Mighty Quest".to_string(),
+            description: String::new(),
+            expiration: String::new(),
+            category: 7,
+            unknown_int: 0,
+            requirements: vec![7741, 7741, 7739, 7739],
+            rewards: vec![1234],
+            completed: false,
+            item_of_choice: false,
+            repeatable: false,
+        };
+        let mut counts = HashMap::new();
+        counts.insert(7741, (2, 0));
+        counts.insert(7739, (2, 0));
+
+        let view = MissionView::default();
+        let cfg = OverlaySettings {
+            quests_source: OverlayQuestFilterSource::AllDailyQuests,
+            ..Default::default()
+        };
+        let hidden_m = HashSet::new();
+        let hidden_q = HashSet::new();
+        let taskbar = TaskbarSettings::default();
+        let account = AccountData::default();
+        let input = sample_input(
+            &view,
+            0,
+            &hidden_m,
+            std::slice::from_ref(&q),
+            &hidden_q,
+            Some(&counts),
+            &taskbar,
+            &account,
+        );
+
+        let projected = project_overlay_data(&cfg, &input);
+        assert_eq!(projected.quests.len(), 1);
+        assert!(projected.quests[0]
+            .completable(projected.primary_seasonal, projected.show_both_quest_sides));
+    }
+
+    #[test]
+    fn headless_pills_and_cards_render_and_wrap_without_overflow_or_cutoff() {
+        let defs = r#"{
+            "seasons": [{
+                "id": 52, "name": "Wrap Test", "current": 1, "available": 1,
+                "missions": [
+                    {
+                        "id": 1, "name": "Eight-Way AND", "participants": 2,
+                        "conds": [
+                            { "type": 3, "target": "D1", "amount": 2 },
+                            { "type": 3, "target": "D2", "amount": 2 },
+                            { "type": 3, "target": "D3", "amount": 2 },
+                            { "type": 3, "target": "D4", "amount": 2 },
+                            { "type": 3, "target": "D5", "amount": 2 },
+                            { "type": 3, "target": "D6", "amount": 2 },
+                            { "type": 3, "target": "D7", "amount": 2 },
+                            { "type": 3, "target": "D8", "amount": 2 }
+                        ],
+                        "rewards": [{ "type": 1, "target": "", "amount": 500000 }]
+                    },
+                    {
+                        "id": 2, "name": "Claimable One", "participants": 255,
+                        "conds": [{ "type": 2, "target": "", "amount": 10 }],
+                        "rewards": [{ "type": 1, "target": "", "amount": 100000 }]
+                    }
+                ]
+            }]
+        }"#;
+        let mut tracker = MissionTracker::new();
+        tracker.apply_definitions(parse_client_seasons(defs).unwrap());
+        tracker.apply_player_missions(parse_player_missions(
+            "<Missions><TreesUnlocked>52</TreesUnlocked>\
+             <Season id=\"52\">1,0:0:0:0:0:0:0:0,0|2,10,0</Season></Missions>",
+        ));
+        let view = tracker.build_view();
+        let q = QuestData {
+            id: "q_ready".to_string(),
+            name: "Ready Chest".to_string(),
+            description: String::new(),
+            expiration: String::new(),
+            category: 7,
+            unknown_int: 0,
+            requirements: vec![101, 101],
+            rewards: vec![202],
+            completed: false,
+            item_of_choice: false,
+            repeatable: false,
+        };
+        let mut counts = HashMap::new();
+        counts.insert(101, (2, 0));
+
+        let mut cfg = OverlaySettings {
+            missions_display_mode: OverlayMissionsDisplayMode::UltraCompactPills,
+            quests_source: OverlayQuestFilterSource::AllDailyQuests,
+            ..Default::default()
+        };
+        let hidden_m = HashSet::new();
+        let hidden_q = HashSet::new();
+        let taskbar = TaskbarSettings::default();
+        let account = AccountData::default();
+        let mut overlay = MissionsOverlay::default();
+        overlay.refresh(
+            &cfg,
+            &sample_input(
+                &view,
+                tracker.generation(),
+                &hidden_m,
+                std::slice::from_ref(&q),
+                &hidden_q,
+                Some(&counts),
+                &taskbar,
+                &account,
+            ),
+        );
+
+        let ctx = egui::Context::default();
+        let mut sprites = SpriteRenderer::new();
+        let narrow_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(220.0, 400.0),
+            )),
+            ..Default::default()
+        };
+
+        // Run 2 frames in UltraCompactPills mode so measured widths settle, then
+        // 1 frame in CompactCards mode after instant mode toggle.
+        for mode in [
+            OverlayMissionsDisplayMode::UltraCompactPills,
+            OverlayMissionsDisplayMode::UltraCompactPills,
+            OverlayMissionsDisplayMode::CompactCards,
+        ] {
+            cfg.missions_display_mode = mode;
+            let _ = ctx.run(narrow_input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut hits = HitRegions::default();
+                    let mut content = MissionsContent {
+                        overlay: &mut overlay,
+                        cfg: &mut cfg,
+                    };
+                    content.body(ui, &mut sprites, &mut hits);
+                });
             });
-        })
-        .response
-        .rect
-}
-
-fn render_mission_task_inline(
-    ui: &mut egui::Ui,
-    sprite_renderer: &mut SpriteRenderer,
-    m: &MissionTask,
-) {
-    let sep = if m.choice { "|" } else { "+" };
-    for (i, obj) in m.objs.iter().take(3).enumerate() {
-        if i > 0 {
-            ui.label(
-                RichText::new(sep)
-                    .size(10.0)
-                    .color(Color32::from_rgb(150, 160, 175)),
-            );
-        }
-        if !obj.prefix.is_empty() {
-            ui.label(
-                RichText::new(&obj.prefix)
-                    .size(10.0)
-                    .strong()
-                    .color(Color32::from_rgb(215, 225, 238)),
-            );
-        }
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
-        paint_obj_icon(ui, sprite_renderer, &obj.icon, rect, Color32::WHITE);
-        ui.label(
-            RichText::new(format!("x{}", obj.remaining))
-                .size(10.0)
-                .strong()
-                .color(Color32::WHITE),
-        );
-    }
-}
-
-fn render_quest_task_inline(
-    ui: &mut egui::Ui,
-    sprite_renderer: &mut SpriteRenderer,
-    q: &QuestTask,
-) {
-    for (i, m) in q.marks.iter().take(3).enumerate() {
-        if i > 0 {
-            ui.label(
-                RichText::new("+")
-                    .size(10.0)
-                    .color(Color32::from_rgb(150, 160, 175)),
-            );
-        }
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
-        sprite_renderer.draw_outlined_sprite_in_rect_fit_tinted(
-            ui,
-            m.mark_id,
-            rect,
-            Color32::WHITE,
-        );
-        ui.label(
-            RichText::new(format!("x{}", m.remaining))
-                .size(10.0)
-                .strong()
-                .color(Color32::from_rgb(245, 215, 110)),
-        );
-    }
-}
-
-fn render_combined_task_inline(
-    ui: &mut egui::Ui,
-    sprite_renderer: &mut SpriteRenderer,
-    c: &CombinedTask,
-) {
-    for (i, v) in c.variants.iter().take(3).enumerate() {
-        if i > 0 {
-            ui.label(
-                RichText::new("|")
-                    .size(10.0)
-                    .color(Color32::from_rgb(150, 160, 175)),
-            );
-        }
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
-        paint_obj_icon(ui, sprite_renderer, &v.portal_icon, rect, Color32::WHITE);
-        ui.label(
-            RichText::new(format!("x{}", v.dungeon_runs))
-                .size(10.0)
-                .strong()
-                .color(Color32::from_rgb(110, 230, 255)),
-        );
-    }
-}
-
-fn render_chain_group_inline(
-    ui: &mut egui::Ui,
-    sprite_renderer: &mut SpriteRenderer,
-    ch: &ChainGroup,
-) {
-    if let Some(first) = ch.members.first() {
-        match &first.task {
-            TaskbarTask::Mission(m) => render_mission_task_inline(ui, sprite_renderer, m),
-            TaskbarTask::Quest(q) => render_quest_task_inline(ui, sprite_renderer, q),
-        }
-        if ch.members.len() > 1 {
-            ui.label(
-                RichText::new(format!("(+{})", ch.members.len() - 1))
-                    .size(9.5)
-                    .color(Color32::from_rgb(140, 210, 245)),
-            );
         }
     }
 }

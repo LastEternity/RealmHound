@@ -264,6 +264,10 @@ pub struct ExaltationsPanel {
     /// Set when arrow-key navigation changes the selection, so the matrix
     /// scrolls the newly-selected class into view on the next frame.
     scroll_to_selected: bool,
+    /// Last rendered content viewport (below the header), reused by image clips.
+    clip_viewport: egui::Vec2,
+    /// Last rendered matrix viewport width, used to preserve widths in clips.
+    clip_matrix_viewport: egui::Vec2,
 }
 
 impl Default for ExaltationsPanel {
@@ -283,6 +287,8 @@ impl ExaltationsPanel {
             exalted_skin_cache: HashMap::new(),
             banner_cache: HashMap::new(),
             scroll_to_selected: false,
+            clip_viewport: egui::Vec2::ZERO,
+            clip_matrix_viewport: egui::Vec2::ZERO,
         }
     }
 
@@ -405,6 +411,7 @@ impl ExaltationsPanel {
     /// Header band: layout, display, sort and color options.
     fn render_header(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) {
         let shadcn = ctx.shadcn;
+        let image_clip = &mut *ctx.image_clip;
         shadcn.header_band(ui, shadcn.secondary_header_fill(), |ui| {
             shadcn.band_row(ui, |ui| {
                 ui.label("Layout:");
@@ -513,6 +520,14 @@ impl ExaltationsPanel {
                             "Dynamic",
                         );
                     });
+                if !ctx.account_data.characters.exaltation_stats.is_empty() {
+                    ui.separator();
+                    crate::image_clip::clip_button_labeled(
+                        ui,
+                        crate::image_clip::ClipTarget::Exaltations,
+                        image_clip,
+                    );
+                }
             });
         });
     }
@@ -865,6 +880,113 @@ impl ExaltationsPanel {
         out
     }
 
+    /// Numeric cell values for the current display mode, used by the totals.
+    /// They are the same numbers the matrix cells show, just summed.
+    fn mode_values(&self, stats: &HashMap<i32, ClassExaltation>, class_id: i32) -> [u32; 8] {
+        match self.display_mode {
+            ExaltDisplayMode::Milestones => Self::class_levels(stats, class_id).map(|v| v as u32),
+            ExaltDisplayMode::Points => Self::class_points(stats, class_id).map(|v| v as u32),
+            ExaltDisplayMode::PointsRemaining => {
+                Self::class_points(stats, class_id).map(|v| STAT_MAX_POINTS as u32 - v as u32)
+            }
+        }
+    }
+
+    /// Per-stat totals, per-class totals and the grand total for the current
+    /// display mode. `classes` is the visible column/row order, so the totals
+    /// always match what the matrix shows.
+    fn matrix_totals(
+        &self,
+        stats: &HashMap<i32, ClassExaltation>,
+        classes: &[i32],
+    ) -> ([u32; 8], Vec<u32>, u32) {
+        let mut per_stat = [0u32; 8];
+        let mut per_class = Vec::with_capacity(classes.len());
+        let mut grand = 0u32;
+        for &cid in classes {
+            let values = self.mode_values(stats, cid);
+            let class_total: u32 = values.iter().sum();
+            per_class.push(class_total);
+            grand += class_total;
+            for (total, value) in per_stat.iter_mut().zip(values) {
+                *total += value;
+            }
+        }
+        (per_stat, per_class, grand)
+    }
+
+    /// Draw a summary cell (per-class, per-stat or grand total).
+    fn total_cell(ui: &mut egui::Ui, value: u32, size: egui::Vec2, grand: bool) {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let fill = if grand {
+            Color32::from_white_alpha(20)
+        } else {
+            Color32::from_white_alpha(8)
+        };
+        ui.painter().rect_filled(rect, 2.0, fill);
+        let color = if grand {
+            exalt_colors::AMBER
+        } else {
+            Color32::WHITE
+        };
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            value.to_string(),
+            egui::FontId::proportional(16.0),
+            color,
+        );
+    }
+
+    /// Header for the summary column or row. The text is exactly `TOTAL`.
+    fn total_header(ui: &mut egui::Ui, size: egui::Vec2) {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        ui.painter()
+            .rect_filled(rect, 2.0, Color32::from_white_alpha(12));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "TOTAL",
+            egui::FontId::proportional(11.5),
+            exalt_colors::GRAYTXT,
+        );
+    }
+
+    /// Widths for the horizontal layout: `(class column width, middle scroll
+    /// area width)` after reserving the pinned stat label and TOTAL column.
+    /// Falls back to the existing minimum (and scrolling) on narrow windows.
+    fn horizontal_layout_widths(
+        avail: f32,
+        stat_label_w: f32,
+        total_w: f32,
+        n: usize,
+        side_margin: f32,
+        gap: f32,
+    ) -> (f32, f32) {
+        let n = n.max(1) as f32;
+        let middle_w = (avail - (stat_label_w + total_w + side_margin * 3.0 + gap * 2.0)).max(52.0);
+        let class_w = ((middle_w - gap * (n - 1.0) - 4.0) / n).max(52.0);
+        (class_w, middle_w)
+    }
+
+    /// Width of one stat column in the vertical layout, after reserving the
+    /// pinned class column, TOTAL column and scrollbar.
+    fn vertical_stat_width(
+        avail: f32,
+        class_w: f32,
+        total_w: f32,
+        scrollbar_w: f32,
+        gap: f32,
+    ) -> f32 {
+        ((avail - class_w - total_w - gap * 10.0 - scrollbar_w) / 8.0).clamp(30.0, 90.0)
+    }
+
     /// Milestone level (0-5) for a raw point total (15 points per milestone).
     fn points_level(points: u8) -> u8 {
         (points / 15).min(5)
@@ -939,12 +1061,18 @@ impl ExaltationsPanel {
                 // stay aligned with the scrolling body columns.
                 ui.spacing_mut().item_spacing = spacing;
                 let scrollbar_w = 18.0;
+                let total_w = 70.0_f32;
                 let avail = ui.available_width();
                 let stat_w =
-                    ((avail - class_w - spacing.x * 9.0 - scrollbar_w) / 8.0).clamp(30.0, 90.0);
+                    Self::vertical_stat_width(avail, class_w, total_w, scrollbar_w, spacing.x);
+                let (per_stat, per_class, grand) = self.matrix_totals(stats, &classes);
+                let class_values: Vec<[(u8, bool, bool, u8); 8]> = classes
+                    .iter()
+                    .map(|&cid| self.cell_values(stats, cid))
+                    .collect();
 
-                // Pinned header row: empty corner + 8 stat headers (stays put
-                // while the class rows scroll underneath).
+                // Pinned header row: empty corner + 8 stat headers + TOTAL
+                // (stays put while the class rows scroll underneath).
                 let header = ui.horizontal(|ui| {
                     let (corner, _) =
                         ui.allocate_exact_size(egui::vec2(class_w, stat_h), egui::Sense::hover());
@@ -958,6 +1086,7 @@ impl ExaltationsPanel {
                             stats,
                         );
                     }
+                    Self::total_header(ui, egui::vec2(total_w, stat_h));
                 });
                 // Full-width horizontal divider under the pinned header.
                 let y = header.response.rect.bottom() + spacing.y * 0.5;
@@ -972,8 +1101,8 @@ impl ExaltationsPanel {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = spacing;
-                        for &cid in &classes {
-                            let values = self.cell_values(stats, cid);
+                        for (idx, &cid) in classes.iter().enumerate() {
+                            let values = class_values[idx];
                             ui.horizontal(|ui| {
                                 let resp = self.class_button(
                                     ui,
@@ -1006,10 +1135,36 @@ impl ExaltationsPanel {
                                                 egui::vec2(stat_w, cell_h),
                                             );
                                         }
+                                        Self::total_cell(
+                                            ui,
+                                            per_class[idx],
+                                            egui::vec2(total_w, cell_h),
+                                            false,
+                                        );
                                     });
                                 });
                             });
                         }
+
+                        // Per-stat totals along the bottom, plus the grand total.
+                        ui.horizontal(|ui| {
+                            Self::total_header(ui, egui::vec2(class_w, class_h));
+                            ui.vertical(|ui| {
+                                let pad = (class_h - cell_h) * 0.5;
+                                ui.add_space(pad);
+                                ui.horizontal(|ui| {
+                                    for total in per_stat {
+                                        Self::total_cell(
+                                            ui,
+                                            total,
+                                            egui::vec2(stat_w, cell_h),
+                                            false,
+                                        );
+                                    }
+                                    Self::total_cell(ui, grand, egui::vec2(total_w, cell_h), true);
+                                });
+                            });
+                        });
                     });
             }
             ExaltLayout::ClassesHorizontal => {
@@ -1021,10 +1176,22 @@ impl ExaltationsPanel {
 
                 // Stretch the class columns to fill the row edge-to-edge (no
                 // horizontal scroll) when they fit; fall back to a minimum width
-                // and scroll on narrow windows.
-                let n = classes.len().max(1) as f32;
-                let scroll_avail = ui.available_width() - (stat_label_w + side_margin * 3.0);
-                let class_w = ((scroll_avail - spacing.x * (n - 1.0) - 4.0) / n).max(52.0);
+                // and scroll on narrow windows. The TOTAL column is reserved in
+                // the fit so it never needs its own scroll.
+                let total_w = 70.0_f32;
+                let (class_w, middle_w) = Self::horizontal_layout_widths(
+                    ui.available_width(),
+                    stat_label_w,
+                    total_w,
+                    classes.len(),
+                    side_margin,
+                    spacing.x,
+                );
+                let (per_stat, per_class, grand) = self.matrix_totals(stats, &classes);
+                let class_values: Vec<[(u8, bool, bool, u8); 8]> = classes
+                    .iter()
+                    .map(|&cid| self.cell_values(stats, cid))
+                    .collect();
 
                 // Hide class names on every button when the widest one no longer
                 // fits, leaving just the scaled icon and count.
@@ -1043,6 +1210,7 @@ impl ExaltationsPanel {
                 let show_names = max_name_w <= class_w - 6.0;
 
                 let mut left_rect = egui::Rect::NOTHING;
+                let mut totals_rect = egui::Rect::NOTHING;
                 ScrollArea::vertical()
                     .id_salt("exalt_matrix_v")
                     .auto_shrink([false, false])
@@ -1067,12 +1235,14 @@ impl ExaltationsPanel {
                                         stats,
                                     );
                                 }
+                                Self::total_header(ui, egui::vec2(stat_label_w, row_h));
                             });
                             left_rect = left.response.rect;
 
                             ui.add_space(side_margin);
                             ScrollArea::horizontal()
                                 .id_salt("exalt_matrix")
+                                .max_width(middle_w)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing = spacing;
@@ -1100,22 +1270,46 @@ impl ExaltationsPanel {
                                         });
                                         for i in 0..8 {
                                             ui.horizontal(|ui| {
-                                                for &cid in &classes {
-                                                    let values = self.cell_values(stats, cid);
+                                                for values in &class_values {
+                                                    let values = values[i];
                                                     Self::cell(
                                                         ui,
-                                                        values[i].0,
-                                                        values[i].1,
-                                                        values[i].2,
-                                                        values[i].3,
+                                                        values.0,
+                                                        values.1,
+                                                        values.2,
+                                                        values.3,
                                                         self.cell_colors,
                                                         egui::vec2(class_w, row_h),
                                                     );
                                                 }
                                             });
                                         }
+                                        // Per-class totals along the bottom.
+                                        ui.horizontal(|ui| {
+                                            for &total in &per_class {
+                                                Self::total_cell(
+                                                    ui,
+                                                    total,
+                                                    egui::vec2(class_w, row_h),
+                                                    false,
+                                                );
+                                            }
+                                        });
                                     });
                                 });
+                            ui.add_space(side_margin);
+                            // Pinned right column: TOTAL header, one total per
+                            // stat, then the grand total. It stays visible when
+                            // the class columns scroll horizontally.
+                            let totals = ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = spacing;
+                                Self::total_header(ui, egui::vec2(total_w, class_h));
+                                for total in per_stat {
+                                    Self::total_cell(ui, total, egui::vec2(total_w, row_h), false);
+                                }
+                                Self::total_cell(ui, grand, egui::vec2(total_w, row_h), true);
+                            });
+                            totals_rect = totals.response.rect;
                         });
 
                         // Full-height dividers flanking the stat column, each
@@ -1125,7 +1319,9 @@ impl ExaltationsPanel {
                         ui.painter()
                             .vline(left_rect.left() - side_margin, y.clone(), stroke);
                         ui.painter()
-                            .vline(left_rect.right() + side_margin, y, stroke);
+                            .vline(left_rect.right() + side_margin, y.clone(), stroke);
+                        ui.painter()
+                            .vline(totals_rect.left() - side_margin, y, stroke);
                     });
             }
         }
@@ -1133,8 +1329,295 @@ impl ExaltationsPanel {
         clicked
     }
 
+    /// Clip-mode matrix: the same layout and scale as the live matrix, but
+    /// without its inner scroll areas so one 2D scroll-and-stitch capture can
+    /// cover all classes and columns.
+    fn render_matrix_clip(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        stats: &HashMap<i32, ClassExaltation>,
+        cur: u32,
+        max: u32,
+        normal_matrix_width: f32,
+    ) {
+        let classes = self.sorted_classes(stats);
+        let selected = self.selected_class;
+        let class_h = 72.0_f32;
+        let stat_h = 56.0_f32;
+        let cell_h = 26.0_f32;
+        let spacing = egui::vec2(6.0, 6.0);
+        ui.spacing_mut().item_spacing = spacing;
+        let sprite_renderer = &mut *ctx.sprite_renderer;
+        let (per_stat, per_class, grand) = self.matrix_totals(stats, &classes);
+        let class_values: Vec<[(u8, bool, bool, u8); 8]> = classes
+            .iter()
+            .map(|&cid| self.cell_values(stats, cid))
+            .collect();
+
+        match self.layout {
+            ExaltLayout::ClassesVertical => {
+                let class_w = 64.0_f32;
+                let scrollbar_w = 18.0_f32;
+                let total_w = 70.0_f32;
+                let stat_w = Self::vertical_stat_width(
+                    normal_matrix_width,
+                    class_w,
+                    total_w,
+                    scrollbar_w,
+                    spacing.x,
+                );
+                let header = ui.horizontal(|ui| {
+                    let (corner, _) =
+                        ui.allocate_exact_size(egui::vec2(class_w, stat_h), egui::Sense::hover());
+                    Self::draw_progress_corner(ui, corner, cur, max, false);
+                    for i in 0..8 {
+                        self.stat_header(ui, sprite_renderer, i, egui::vec2(stat_w, stat_h), stats);
+                    }
+                    Self::total_header(ui, egui::vec2(total_w, stat_h));
+                });
+                let y = header.response.rect.bottom() + spacing.y * 0.5;
+                ui.painter().hline(
+                    header.response.rect.left()..=header.response.rect.right(),
+                    y,
+                    egui::Stroke::new(1.0_f32, Color32::from_white_alpha(40)),
+                );
+                for (idx, &cid) in classes.iter().enumerate() {
+                    let values = class_values[idx];
+                    ui.horizontal(|ui| {
+                        let _ = self.class_button(
+                            ui,
+                            sprite_renderer,
+                            cid,
+                            egui::vec2(class_w, class_h),
+                            selected == Some(cid),
+                            true,
+                            stats,
+                        );
+                        ui.vertical(|ui| {
+                            let pad = (class_h - cell_h) * 0.5;
+                            ui.add_space(pad);
+                            ui.horizontal(|ui| {
+                                for i in 0..8 {
+                                    Self::cell(
+                                        ui,
+                                        values[i].0,
+                                        values[i].1,
+                                        values[i].2,
+                                        values[i].3,
+                                        self.cell_colors,
+                                        egui::vec2(stat_w, cell_h),
+                                    );
+                                }
+                                Self::total_cell(
+                                    ui,
+                                    per_class[idx],
+                                    egui::vec2(total_w, cell_h),
+                                    false,
+                                );
+                            });
+                        });
+                    });
+                }
+                ui.horizontal(|ui| {
+                    Self::total_header(ui, egui::vec2(class_w, class_h));
+                    ui.vertical(|ui| {
+                        let pad = (class_h - cell_h) * 0.5;
+                        ui.add_space(pad);
+                        ui.horizontal(|ui| {
+                            for total in per_stat {
+                                Self::total_cell(ui, total, egui::vec2(stat_w, cell_h), false);
+                            }
+                            Self::total_cell(ui, grand, egui::vec2(total_w, cell_h), true);
+                        });
+                    });
+                });
+            }
+            ExaltLayout::ClassesHorizontal => {
+                let stat_label_w = 72.0_f32;
+                let row_h = cell_h.max(stat_h);
+                let side_margin = 6.0_f32;
+                let total_w = 70.0_f32;
+                let (class_w, _) = Self::horizontal_layout_widths(
+                    normal_matrix_width,
+                    stat_label_w,
+                    total_w,
+                    classes.len(),
+                    side_margin,
+                    spacing.x,
+                );
+                let name_font = egui::FontId::proportional(10.0);
+                let max_name_w = classes
+                    .iter()
+                    .map(|&cid| {
+                        let name = CharacterClass::from_id(cid as u16).name();
+                        ui.fonts_mut(|f| {
+                            f.layout_no_wrap(name.to_string(), name_font.clone(), Color32::WHITE)
+                        })
+                        .size()
+                        .x
+                    })
+                    .fold(0.0_f32, f32::max);
+                let show_names = max_name_w <= class_w - 6.0;
+
+                let mut left_rect = egui::Rect::NOTHING;
+                let mut totals_rect = egui::Rect::NOTHING;
+                let mut middle_rect = egui::Rect::NOTHING;
+                ui.horizontal_top(|ui| {
+                    ui.add_space(side_margin);
+                    let left = ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = spacing;
+                        let (corner, _) = ui.allocate_exact_size(
+                            egui::vec2(stat_label_w, class_h),
+                            egui::Sense::hover(),
+                        );
+                        Self::draw_progress_corner(ui, corner, cur, max, true);
+                        for i in 0..8 {
+                            self.stat_header(
+                                ui,
+                                sprite_renderer,
+                                i,
+                                egui::vec2(stat_label_w, row_h),
+                                stats,
+                            );
+                        }
+                        Self::total_header(ui, egui::vec2(stat_label_w, row_h));
+                    });
+                    left_rect = left.response.rect;
+
+                    ui.add_space(side_margin);
+                    let middle = ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = spacing;
+                        ui.horizontal(|ui| {
+                            for &cid in &classes {
+                                let _ = self.class_button(
+                                    ui,
+                                    sprite_renderer,
+                                    cid,
+                                    egui::vec2(class_w, class_h),
+                                    selected == Some(cid),
+                                    show_names,
+                                    stats,
+                                );
+                            }
+                        });
+                        for i in 0..8 {
+                            ui.horizontal(|ui| {
+                                for values in &class_values {
+                                    let values = values[i];
+                                    Self::cell(
+                                        ui,
+                                        values.0,
+                                        values.1,
+                                        values.2,
+                                        values.3,
+                                        self.cell_colors,
+                                        egui::vec2(class_w, row_h),
+                                    );
+                                }
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            for &total in &per_class {
+                                Self::total_cell(ui, total, egui::vec2(class_w, row_h), false);
+                            }
+                        });
+                    });
+                    middle_rect = middle.response.rect;
+
+                    ui.add_space(side_margin);
+                    let totals = ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = spacing;
+                        Self::total_header(ui, egui::vec2(total_w, class_h));
+                        for total in per_stat {
+                            Self::total_cell(ui, total, egui::vec2(total_w, row_h), false);
+                        }
+                        Self::total_cell(ui, grand, egui::vec2(total_w, row_h), true);
+                    });
+                    totals_rect = totals.response.rect;
+
+                    let stroke = egui::Stroke::new(1.0_f32, Color32::from_white_alpha(40));
+                    let y = left_rect.top()
+                        ..=middle_rect
+                            .bottom()
+                            .max(totals_rect.bottom())
+                            .max(left_rect.bottom());
+                    ui.painter()
+                        .vline(left_rect.left() - side_margin, y.clone(), stroke);
+                    ui.painter()
+                        .vline(left_rect.right() + side_margin, y.clone(), stroke);
+                    ui.painter()
+                        .vline(totals_rect.left() - side_margin, y, stroke);
+                });
+            }
+        }
+    }
+
+    fn render_clip(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        stats: &HashMap<i32, ClassExaltation>,
+        cur: u32,
+        max: u32,
+        clip: &mut crate::image_clip::ClipRenderState,
+    ) {
+        let wanted = if self.clip_viewport.x > 0.0 && self.clip_viewport.y > 0.0 {
+            self.clip_viewport
+        } else {
+            ui.available_size()
+        };
+        let matrix_w = if self.clip_matrix_viewport.x > 0.0 {
+            self.clip_matrix_viewport.x
+        } else {
+            (wanted.x - 296.0 - 12.0).max(1.0)
+        };
+        let selected = self.selected_class;
+        let mut report = clip.report;
+        crate::image_clip::show_clip_scroll_area(
+            ui,
+            &mut report,
+            wanted,
+            clip.offset,
+            true,
+            |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(296.0, wanted.y),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            if let Some(class_id) = selected {
+                                self.render_detail_content(ui, ctx, class_id, stats);
+                            }
+                        },
+                    );
+                    if self.layout == ExaltLayout::ClassesVertical {
+                        ui.separator();
+                    }
+                    self.render_matrix_clip(ui, ctx, stats, cur, max, matrix_w);
+                });
+            },
+        );
+        clip.report = report;
+    }
+
     /// Render the per-class detail page (header + in-game exalt menu).
     fn render_detail(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        class_id: i32,
+        stats: &HashMap<i32, ClassExaltation>,
+    ) {
+        ScrollArea::vertical()
+            .id_salt("exalt_detail")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.render_detail_content(ui, ctx, class_id, stats);
+            });
+    }
+
+    fn render_detail_content(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &mut PanelContext,
@@ -1150,52 +1633,42 @@ impl ExaltationsPanel {
         };
         let class_name = CharacterClass::from_id(class_id as u16).name();
 
-        ScrollArea::vertical()
-            .id_salt("exalt_detail")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                    ctx.sprite_renderer
-                        .draw_outlined_sprite_in_rect(ui, skin_id, rect);
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(class_name)
-                            .strong()
-                            .size(16.0)
-                            .color(Color32::WHITE),
-                    );
-                    if fully_exalted {
-                        ui.label(
-                            RichText::new("EXALTED")
-                                .strong()
-                                .size(16.0)
-                                .color(exalt_colors::AMBER),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(format!("{total}/40"))
-                                .size(16.0)
-                                .color(exalt_colors::BLUE),
-                        );
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.set_max_width(320.0);
-                        ExaltView::new(stats).render_menu_compact(
-                            ui,
-                            class_id,
-                            ctx.sprite_renderer,
-                        );
-                    });
-                });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+            ctx.sprite_renderer
+                .draw_outlined_sprite_in_rect(ui, skin_id, rect);
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(class_name)
+                    .strong()
+                    .size(16.0)
+                    .color(Color32::WHITE),
+            );
+            if fully_exalted {
+                ui.label(
+                    RichText::new("EXALTED")
+                        .strong()
+                        .size(16.0)
+                        .color(exalt_colors::AMBER),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("{total}/40"))
+                        .size(16.0)
+                        .color(exalt_colors::BLUE),
+                );
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(320.0);
+                ExaltView::new(stats).render_menu_compact(ui, class_id, ctx.sprite_renderer);
             });
+        });
     }
 }
 
@@ -1205,6 +1678,20 @@ impl Panel for ExaltationsPanel {
         // reference while still mutating `self` (sprite caches) during render.
         let stats = ctx.account_data.characters.exaltation_stats.clone();
         let (cur, max) = exalt_proficiency::total_progress(&stats);
+
+        if let Some(mut clip) = ctx.clip.take() {
+            if matches!(clip.target, crate::image_clip::ClipTarget::Exaltations) {
+                let sorted = self.sorted_classes(&stats);
+                if self.selected_class.is_none() {
+                    self.selected_class = sorted.first().copied();
+                }
+                if !stats.is_empty() {
+                    self.render_clip(ui, ctx, &stats, cur, max, &mut clip);
+                }
+            }
+            ctx.clip = Some(clip);
+            return Vec::new();
+        }
 
         self.render_header(ui, ctx);
 
@@ -1241,6 +1728,7 @@ impl Panel for ExaltationsPanel {
             self.scroll_to_selected = true;
         }
 
+        self.clip_viewport = ui.available_size();
         let avail_h = ui.available_height();
         ui.horizontal_top(|ui| {
             let detail_w = 296.0_f32;
@@ -1264,6 +1752,7 @@ impl Panel for ExaltationsPanel {
                 egui::vec2(ui.available_width(), avail_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    self.clip_matrix_viewport = ui.available_size();
                     if let Some(clicked) = self.render_matrix(ui, ctx, &stats, cur, max) {
                         self.selected_class = Some(clicked);
                     }
@@ -1273,5 +1762,81 @@ impl Panel for ExaltationsPanel {
 
         self.scroll_to_selected = false;
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exalt(attack: u32, defense: u32) -> ClassExaltation {
+        ClassExaltation {
+            attack,
+            defense,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn totals_follow_each_display_mode() {
+        let mut stats = HashMap::new();
+        // Rogue: ATT capped at 75, DEF 15, everything else 0. Class 1 is
+        // missing entirely and must still contribute its cells.
+        stats.insert(0, exalt(75, 15));
+        let classes = [0, 1];
+        let mut panel = ExaltationsPanel::new();
+
+        panel.display_mode = ExaltDisplayMode::Milestones;
+        let (per_stat, per_class, grand) = panel.matrix_totals(&stats, &classes);
+        assert_eq!(per_stat, [5, 2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(per_class, vec![7, 0]);
+        assert_eq!(grand, 7);
+
+        panel.display_mode = ExaltDisplayMode::Points;
+        let (per_stat, per_class, grand) = panel.matrix_totals(&stats, &classes);
+        assert_eq!(per_stat, [75, 15, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(per_class, vec![90, 0]);
+        assert_eq!(grand, 90);
+
+        panel.display_mode = ExaltDisplayMode::PointsRemaining;
+        let (per_stat, per_class, grand) = panel.matrix_totals(&stats, &classes);
+        // ATT is complete (0 remaining); DEF has 60. The missing class has 75
+        // remaining in every stat, matching what its cells show.
+        assert_eq!(per_stat, [75, 135, 150, 150, 150, 150, 150, 150]);
+        assert_eq!(per_class, vec![510, 600]);
+        assert_eq!(grand, 1_110);
+    }
+
+    #[test]
+    fn points_are_clamped_before_totalling() {
+        let mut stats = HashMap::new();
+        stats.insert(0, exalt(100, 0));
+        let mut panel = ExaltationsPanel::new();
+        panel.display_mode = ExaltDisplayMode::Points;
+        assert_eq!(panel.mode_values(&stats, 0)[0], 75);
+        panel.display_mode = ExaltDisplayMode::PointsRemaining;
+        assert_eq!(panel.mode_values(&stats, 0)[0], 0);
+    }
+
+    #[test]
+    fn horizontal_widths_reserve_the_totals_column() {
+        let (class_w, middle_w) =
+            ExaltationsPanel::horizontal_layout_widths(1920.0, 72.0, 70.0, 19, 6.0, 6.0);
+        assert!(class_w >= 52.0);
+        assert!(middle_w < 1920.0 - 72.0 - 70.0);
+        // 19 class columns and their gaps fit inside the middle scroll area.
+        assert!(class_w * 19.0 + 6.0 * 18.0 + 4.0 <= middle_w + 0.5);
+
+        // A narrow window falls back to the existing minimum and scrolls.
+        let (class_w, _) =
+            ExaltationsPanel::horizontal_layout_widths(800.0, 72.0, 70.0, 19, 6.0, 6.0);
+        assert_eq!(class_w, 52.0);
+    }
+
+    #[test]
+    fn vertical_widths_reserve_the_totals_column() {
+        let stat_w = ExaltationsPanel::vertical_stat_width(1280.0, 64.0, 70.0, 18.0, 6.0);
+        assert!((30.0..=90.0).contains(&stat_w));
+        assert!(64.0 + 8.0 * stat_w + 70.0 + 10.0 * 6.0 + 18.0 <= 1280.0 + 0.5);
     }
 }

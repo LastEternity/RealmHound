@@ -18,6 +18,7 @@
 //! - Texture handles are cached globally per egui context
 
 use crate::ui_ext::HoverTooltipExt;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::mpsc;
@@ -94,7 +95,7 @@ use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, TextureHandle, Texture
 use image::{DynamicImage, GenericImageView, ImageReader, Rgba, RgbaImage};
 use realmhound_core::assets::{get_asset_manager, RealmEyeDropData};
 
-use crate::rendering::{EmbeddedIcon, ModIconBase, ModTierIcon};
+use crate::rendering::{EmbeddedIcon, ModTierIcon};
 use crate::tab_icons::{TabIconSprite, TAB_ICON_SIZE};
 
 // Embedded overlay sprites (compiled into the binary)
@@ -125,8 +126,10 @@ pub const MOST_DAMAGE_TAKEN_GLOW: Color32 = Color32::from_rgb(255, 60, 60);
 type CharDyeCacheKey = (i32, i32, u32, u32);
 
 /// Cached dye-composited sprite (base + mask + color).
+/// The GPU slot in `raw_atlas` is allocated lazily only when an un-outlined
+/// dyed item is actually drawn; outlined/glow paths only read `image`.
 struct DyeCacheEntry {
-    texture: TextureHandle,
+    slot: Option<AtlasSlot>,
     image: RgbaImage,
     width: u32,
     height: u32,
@@ -264,68 +267,299 @@ pub(crate) fn enchant_slot_buffer(filled: &[u16], empty: u8, locked: u8) -> ([i3
     (buf, len)
 }
 
+/// Entry for multi-pass batched item slot rendering (`paint_batched_slots`),
+/// grouping shapes by texture to minimize GPU draw-call batch breaks.
+pub struct BatchedSlot {
+    pub rect: Rect,
+    pub response: egui::Response,
+    pub item_id: i32,
+    pub enchant_buf: [i32; 4],
+    pub enchant_count: usize,
+    pub size: f32,
+    pub highlight: bool,
+    pub clickable: bool,
+    pub dim: bool,
+    /// Optional totals count overlay (`Some((count, is_active))`).
+    pub totals_count: Option<(u32, bool)>,
+}
+
+/// Slot inside a [`DynamicAtlas`] page.
+#[derive(Clone, Copy)]
+struct AtlasSlot {
+    page_idx: u16,
+    uv: Rect,
+    size: [usize; 2],
+}
+
+struct DynamicAtlasPage {
+    texture: TextureHandle,
+    cursor_x: usize,
+    cursor_y: usize,
+    shelf_h: usize,
+}
+
+/// Shelf-packed runtime GPU texture atlas that uploads newly baked sprites via
+/// `TextureHandle::set_partial`, avoiding per-item OpenGL texture proliferation.
+struct DynamicAtlas {
+    name_prefix: &'static str,
+    options: TextureOptions,
+    page_size: usize,
+    /// When true, extrude a 1px edge-clamped border around each inserted image
+    /// so `LINEAR` filtering reproduces `GL_CLAMP_TO_EDGE` without bleeding
+    /// into transparent gutters.
+    extrude_edges: bool,
+    pages: Vec<DynamicAtlasPage>,
+}
+
+impl DynamicAtlas {
+    const GUTTER: usize = 1;
+
+    fn new(name_prefix: &'static str, options: TextureOptions, page_size: usize) -> Self {
+        Self {
+            name_prefix,
+            options,
+            page_size,
+            extrude_edges: false,
+            pages: Vec::new(),
+        }
+    }
+
+    fn new_extruded(name_prefix: &'static str, options: TextureOptions, page_size: usize) -> Self {
+        Self {
+            name_prefix,
+            options,
+            page_size,
+            extrude_edges: true,
+            pages: Vec::new(),
+        }
+    }
+
+    fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    fn clear(&mut self) {
+        self.pages.clear();
+    }
+
+    fn extrude_image(image: ColorImage) -> ColorImage {
+        let [w, h] = image.size;
+        let ew = w + 2;
+        let eh = h + 2;
+        let mut pixels = vec![Color32::TRANSPARENT; ew * eh];
+        if w > 0 && h > 0 {
+            for y in 0..h {
+                let src_row = &image.pixels[y * w..(y + 1) * w];
+                let dst_row = &mut pixels[(y + 1) * ew + 1..(y + 1) * ew + 1 + w];
+                dst_row.copy_from_slice(src_row);
+                pixels[(y + 1) * ew] = src_row[0];
+                pixels[(y + 1) * ew + w + 1] = src_row[w - 1];
+            }
+            // Top & bottom extruded rows (including 4 corners)
+            let top_src = pixels[ew..2 * ew].to_vec();
+            pixels[0..ew].copy_from_slice(&top_src);
+            let bot_src = pixels[h * ew..(h + 1) * ew].to_vec();
+            pixels[(h + 1) * ew..(h + 2) * ew].copy_from_slice(&bot_src);
+        }
+        ColorImage {
+            size: [ew, eh],
+            source_size: egui::vec2(ew as f32, eh as f32),
+            pixels,
+        }
+    }
+
+    fn insert(&mut self, ctx: &egui::Context, image: ColorImage) -> AtlasSlot {
+        let [orig_w, orig_h] = image.size;
+        let (upload_img, inset) = if self.extrude_edges {
+            (Self::extrude_image(image), 1usize)
+        } else {
+            (image, 0usize)
+        };
+        let [w, h] = upload_img.size;
+        let pad_w = w + Self::GUTTER;
+        let pad_h = h + Self::GUTTER;
+
+        let mut chosen: Option<(usize, usize, usize)> = None;
+        if let Some(last_idx) = self.pages.len().checked_sub(1) {
+            if let Some((x, y)) =
+                Self::try_alloc(&mut self.pages[last_idx], self.page_size, pad_w, pad_h)
+            {
+                chosen = Some((last_idx, x, y));
+            }
+        }
+
+        let (page_idx, x, y) = match chosen {
+            Some(pos) => pos,
+            None => {
+                let side = self
+                    .page_size
+                    .max(pad_w + Self::GUTTER)
+                    .max(pad_h + Self::GUTTER);
+                let idx = self.pages.len();
+                let blank = ColorImage::new([side, side], vec![Color32::TRANSPARENT; side * side]);
+                let texture = ctx.load_texture(
+                    format!("{}_p{}", self.name_prefix, idx),
+                    blank,
+                    self.options,
+                );
+                let mut page = DynamicAtlasPage {
+                    texture,
+                    cursor_x: Self::GUTTER,
+                    cursor_y: Self::GUTTER,
+                    shelf_h: 0,
+                };
+                let (x, y) = Self::try_alloc(&mut page, side, pad_w, pad_h)
+                    .expect("fresh atlas page must fit sprite");
+                self.pages.push(page);
+                (idx, x, y)
+            }
+        };
+
+        let page = &mut self.pages[page_idx];
+        let [pw, ph] = page.texture.size();
+        page.texture.set_partial([x, y], upload_img, self.options);
+
+        let uv_x = x + inset;
+        let uv_y = y + inset;
+        let uv = Rect::from_min_max(
+            Pos2::new(uv_x as f32 / pw as f32, uv_y as f32 / ph as f32),
+            Pos2::new(
+                (uv_x + orig_w) as f32 / pw as f32,
+                (uv_y + orig_h) as f32 / ph as f32,
+            ),
+        );
+        AtlasSlot {
+            page_idx: page_idx as u16,
+            uv,
+            size: [orig_w, orig_h],
+        }
+    }
+
+    fn try_alloc(
+        page: &mut DynamicAtlasPage,
+        page_size: usize,
+        pad_w: usize,
+        pad_h: usize,
+    ) -> Option<(usize, usize)> {
+        if page.cursor_x + pad_w <= page_size && page.cursor_y + pad_h <= page_size {
+            let x = page.cursor_x;
+            let y = page.cursor_y;
+            page.cursor_x += pad_w;
+            page.shelf_h = page.shelf_h.max(pad_h);
+            return Some((x, y));
+        }
+        let next_y = page.cursor_y + page.shelf_h;
+        if Self::GUTTER + pad_w <= page_size && next_y + pad_h <= page_size {
+            page.cursor_x = Self::GUTTER + pad_w;
+            page.cursor_y = next_y;
+            page.shelf_h = pad_h;
+            return Some((Self::GUTTER, next_y));
+        }
+        None
+    }
+
+    #[inline]
+    fn texture_id(&self, slot: AtlasSlot) -> egui::TextureId {
+        self.pages[slot.page_idx as usize].texture.id()
+    }
+}
+
+/// On-demand cache for raw (un-outlined) sprite regions AND NEAREST embedded
+/// overlays (shiny, enchant gems, `EmbeddedIcon`) packed into a single NEAREST
+/// `DynamicAtlas`. Sharing one atlas collapses `paint_batched_slots` Pass 4
+/// (shiny) + Pass 5 (blueprint unlock) + Pass 6 (enchant gems) into 1 draw call.
+struct RawSpriteCache {
+    atlas: DynamicAtlas,
+    slots: HashMap<(u8, i32, i32, i32, i32), AtlasSlot>,
+    embedded_icons: HashMap<EmbeddedIcon, AtlasSlot>,
+    failed_embedded: HashSet<EmbeddedIcon>,
+    shiny_slot: Option<AtlasSlot>,
+    shiny_failed: bool,
+    enchant_slots: [Option<AtlasSlot>; 4],
+    enchant_failed: [bool; 4],
+}
+
+/// On-demand cache for LINEAR-filtered embedded overlays (`ModTierIcon` and
+/// smooth enchant badges), packed into an edge-extruded LINEAR `DynamicAtlas`.
+struct LinearOverlayCache {
+    atlas: DynamicAtlas,
+    modifier_icons: HashMap<ModTierIcon, AtlasSlot>,
+    failed_modifiers: HashSet<ModTierIcon>,
+    enchant_smooth: [Option<AtlasSlot>; 4],
+    enchant_smooth_failed: [bool; 4],
+}
+
+/// Default 512x512 GPU page cap per resettable per-player character atlas pool
+/// (2 pages = 2 MiB VRAM). If a single visible frame requires more pages, the
+/// cap adapts up to [`MAX_CHAR_ATLAS_PAGES_HARD`] so active views never thrash.
+const MAX_CHAR_ATLAS_PAGES: usize = 2;
+
+/// Hard upper bound on adaptive per-player character atlas pages (16 MiB VRAM).
+const MAX_CHAR_ATLAS_PAGES_HARD: usize = 16;
+
 /// Sprite renderer for drawing item sprites in egui.
 pub struct SpriteRenderer {
-    /// Local texture cache
-    textures: HashMap<u8, TextureHandle>,
+    /// On-demand raw sprite + NEAREST overlay cache
+    raw_atlas: RefCell<RawSpriteCache>,
+    /// On-demand LINEAR overlay cache (modifier icons + smooth enchant badges)
+    linear_overlay_atlas: RefCell<LinearOverlayCache>,
     /// Atlas dimensions
     atlas_dimensions: HashMap<u8, (u32, u32)>,
-    /// Atlas images (loaded lazily)
+    /// Atlas images (CPU-side source sheets; kept resident once loaded)
     atlas_images: HashMap<u8, DynamicImage>,
+    /// In-flight on-demand background reloads keyed by atlas ID.
+    atlas_reload_rx: RefCell<HashMap<u8, mpsc::Receiver<LoadedAtlasData>>>,
+    /// Atlas IDs whose on-demand reload failed/missing, preventing retry loops.
+    atlas_reload_failed: RefCell<HashSet<u8>>,
     /// Atlas loading state
     load_state: AtlasLoadState,
     /// Receiver for loaded atlas data from background thread
     atlas_rx: Option<mpsc::Receiver<LoadedAtlasData>>,
     /// Number of atlases expected to load
     atlases_pending: usize,
-    /// Cache for generated glow textures (item_id, color, size) -> TextureHandle
-    glow_cache: HashMap<GlowCacheKey, TextureHandle>,
-    /// Cache for generated character silhouette glow textures.
-    char_glow_cache: HashMap<CharGlowCacheKey, TextureHandle>,
-    /// Cache for dye-composited sprites: item_id -> composited texture + image
+    /// Cache for generated glow textures packed into `glow_atlas`
+    glow_cache: HashMap<GlowCacheKey, AtlasSlot>,
+    /// Dynamic shelf-packed LINEAR atlas for item glow halos
+    glow_atlas: DynamicAtlas,
+    /// Cache for generated character silhouette glow textures packed into `char_glow_atlas`.
+    char_glow_cache: HashMap<CharGlowCacheKey, AtlasSlot>,
+    /// Resettable 512x512 LINEAR atlas for per-player character glow halos.
+    char_glow_atlas: DynamicAtlas,
+    /// Cache for dye-composited sprites: item_id -> composited image + lazy atlas slot
     dye_cache: HashMap<i32, DyeCacheEntry>,
-    /// Cache for character dye-composited sprites: (sprite_id, direction, tex1, tex2) -> texture + image
-    char_dye_cache: HashMap<CharDyeCacheKey, DyeCacheEntry>,
-    /// Embedded overlay texture: shiny indicator (50x50)
-    shiny_texture: Option<TextureHandle>,
-    /// Embedded overlay textures: enchant indicators by tier (16x16 each)
-    /// Index 0 = 1 enchant (Uncommon), 1 = 2 (Rare), 2 = 3 (Legendary), 3 = 4+ (Divine)
-    enchant_textures: [Option<TextureHandle>; 4],
-    /// Same enchant gems as [`Self::enchant_textures`] but loaded with LINEAR
-    /// filtering, for smooth downscaling when drawn as a small corner badge over
-    /// list-scale item icons (NEAREST looks jagged below native 16px).
-    enchant_textures_smooth: [Option<TextureHandle>; 4],
-    /// Embedded PNG icons (tab icons, stat icons, dungeon-callout icons), keyed
-    /// by [`EmbeddedIcon`]. Loaded up front in `load_overlay_sprites`.
-    embedded_icons: HashMap<EmbeddedIcon, TextureHandle>,
-    /// Tier-specific dungeon-modifier icons, keyed by [`ModTierIcon`].
-    /// Loaded up front in `load_overlay_sprites`.
-    modifier_icons: HashMap<ModTierIcon, TextureHandle>,
-    /// Baked outlined sprites: sprite with 1px black dilation outline composited
-    /// at a specific integer display scale. Keyed by (item_id, scale).
-    outlined_cache: HashMap<(i32, u32), TextureHandle>,
-    /// Baked outlined direction-aware sprites. Keyed by (sprite_id, direction, scale, tex1, tex2).
-    outlined_dir_cache: HashMap<(i32, i32, u32, u32, u32), TextureHandle>,
-    /// Baked colour-outlined direction-aware sprites (secret-stat glow border).
-    /// Keyed by (sprite_id, direction, scale, tex1, tex2, outline_rgb).
-    outlined_dir_glow_cache: HashMap<(i32, i32, u32, u32, u32, u32), TextureHandle>,
-    /// Baked outlined embedded icons (tab icons). Keyed by (icon, art width,
-    /// art height) in physical pixels; the baked outline adds 2px.
-    outlined_embedded_cache: HashMap<(EmbeddedIcon, u32, u32), TextureHandle>,
-    /// Baked outlined sheet sprites (tab icons referenced by sheet+index). Keyed by (sheet, index, scale).
-    outlined_sheet_cache: HashMap<(&'static str, i32, u32), TextureHandle>,
-    /// Baked outlined full-cell sprites: like [`Self::outlined_cache`] but the
-    /// source region is extended below the authored rect to capture art the
-    /// sprite's `position` crops off (e.g. exaltation banners). Keyed by
-    /// (item_id, scale).
-    outlined_full_cache: HashMap<(i32, u32), TextureHandle>,
-    /// Baked outlined sprites resized to fit an arbitrary target pixel size:
-    /// the native art is smoothly (Triangle) scaled to a fractional target and a
-    /// crisp 1px outline is baked at final resolution. Keyed by
-    /// (item_id, target_w_px, target_h_px). Used for full-frame portal icons
-    /// (e.g. Kogbold Steamworks) that integer scaling can't grow to match
-    /// dome-style portals in the same cell.
-    outlined_fit_cache: HashMap<(i32, u32, u32), TextureHandle>,
+    /// Negative cache of item IDs verified to have no dye mask in AssetManager.
+    non_dye_ids: HashSet<i32>,
+    /// Cache for character dye-composited sprites: (sprite_id, direction, tex1, tex2) -> image
+    char_dye_cache: HashMap<CharDyeCacheKey, RgbaImage>,
+    /// Baked outlined sprites packed into `outlined_atlas`. Keyed by (item_id, scale).
+    outlined_cache: HashMap<(i32, u32), AtlasSlot>,
+    /// Dynamic shelf-packed NEAREST atlas for baked outlined static sprites.
+    outlined_atlas: DynamicAtlas,
+    /// Resettable 512x512 NEAREST atlas for per-player directional character sprites.
+    char_outlined_atlas: DynamicAtlas,
+    /// Monotonic frame counter bumped in `poll_atlas_loading` to detect
+    /// single-frame working sets that exceed the default character atlas cap.
+    frame_seq: u64,
+    /// Adaptive page cap for `char_outlined_atlas` (starts at `MAX_CHAR_ATLAS_PAGES`).
+    char_outlined_page_cap: usize,
+    /// `frame_seq` of the last `char_outlined_atlas` reset.
+    char_outlined_reset_frame: u64,
+    /// Adaptive page cap for `char_glow_atlas` (starts at `MAX_CHAR_ATLAS_PAGES`).
+    char_glow_page_cap: usize,
+    /// `frame_seq` of the last `char_glow_atlas` reset.
+    char_glow_reset_frame: u64,
+    /// Baked outlined direction-aware sprites packed into `char_outlined_atlas`.
+    outlined_dir_cache: HashMap<(i32, i32, u32, u32, u32), AtlasSlot>,
+    /// Baked colour-outlined direction-aware sprites packed into `char_outlined_atlas`.
+    outlined_dir_glow_cache: HashMap<(i32, i32, u32, u32, u32, u32), AtlasSlot>,
+    /// Baked outlined embedded icons packed into `outlined_atlas`.
+    outlined_embedded_cache: HashMap<(EmbeddedIcon, u32, u32), AtlasSlot>,
+    /// Baked outlined sheet sprites packed into `outlined_atlas`.
+    outlined_sheet_cache: HashMap<(&'static str, i32, u32), AtlasSlot>,
+    /// Baked outlined full-cell sprites packed into `outlined_atlas`.
+    outlined_full_cache: HashMap<(i32, u32), AtlasSlot>,
+    /// Baked outlined fit-resized sprites packed into `outlined_atlas`.
+    outlined_fit_cache: HashMap<(i32, u32, u32), AtlasSlot>,
     /// Owned-item rarity breakdown: item_id -> count owned per enchant-slot
     /// rarity (index 0 = Common .. 4 = Divine). Refreshed from account data.
     owned_rarities: HashMap<i32, [u32; 5]>,
@@ -353,6 +587,9 @@ pub struct SpriteRenderer {
     /// used to trim fully-transparent padding so padded sprites render tight and
     /// centered. Keyed by the untrimmed atlas region.
     trim_cache: HashMap<(u8, i32, i32, i32, i32), (i32, i32, i32, i32)>,
+    /// Cached dense-trimmed `(w, h)` for allowlisted sprites (e.g. Plagued Nest
+    /// portal) to avoid recomputing the trim bounds on each draw.
+    dense_trim_cache: HashMap<(u8, i32, i32, i32, i32, u32), (i32, i32)>,
     /// Full `CollectionIcon` sprite sheet (streamed from the game as a single
     /// PNG), used to draw forge/tooltip category icons by frame index. Loaded
     /// in `load_overlay_sprites`; `None` if the sheet is missing.
@@ -380,22 +617,53 @@ impl SpriteRenderer {
     /// Create a new sprite renderer.
     pub fn new() -> Self {
         Self {
-            textures: HashMap::new(),
+            raw_atlas: RefCell::new(RawSpriteCache {
+                atlas: DynamicAtlas::new("raw_atlas", TextureOptions::NEAREST, 1024),
+                slots: HashMap::new(),
+                embedded_icons: HashMap::new(),
+                failed_embedded: HashSet::new(),
+                shiny_slot: None,
+                shiny_failed: false,
+                enchant_slots: [None, None, None, None],
+                enchant_failed: [false; 4],
+            }),
+            linear_overlay_atlas: RefCell::new(LinearOverlayCache {
+                atlas: DynamicAtlas::new_extruded("overlay_linear", TextureOptions::LINEAR, 512),
+                modifier_icons: HashMap::new(),
+                failed_modifiers: HashSet::new(),
+                enchant_smooth: [None, None, None, None],
+                enchant_smooth_failed: [false; 4],
+            }),
             atlas_dimensions: HashMap::new(),
             atlas_images: HashMap::new(),
+            atlas_reload_rx: RefCell::new(HashMap::new()),
+            atlas_reload_failed: RefCell::new(HashSet::new()),
             load_state: AtlasLoadState::NotStarted,
             atlas_rx: None,
             atlases_pending: 0,
             glow_cache: HashMap::new(),
+            glow_atlas: DynamicAtlas::new("glow_atlas", TextureOptions::LINEAR, 1024),
             char_glow_cache: HashMap::new(),
+            char_glow_atlas: DynamicAtlas::new_extruded(
+                "char_glow_atlas",
+                TextureOptions::LINEAR,
+                512,
+            ),
             dye_cache: HashMap::new(),
+            non_dye_ids: HashSet::new(),
             char_dye_cache: HashMap::new(),
-            shiny_texture: None,
-            enchant_textures: [None, None, None, None],
-            enchant_textures_smooth: [None, None, None, None],
-            embedded_icons: HashMap::new(),
-            modifier_icons: HashMap::new(),
             outlined_cache: HashMap::new(),
+            outlined_atlas: DynamicAtlas::new("outlined_atlas", TextureOptions::NEAREST, 1024),
+            char_outlined_atlas: DynamicAtlas::new(
+                "char_outlined_atlas",
+                TextureOptions::NEAREST,
+                512,
+            ),
+            frame_seq: 0,
+            char_outlined_page_cap: MAX_CHAR_ATLAS_PAGES,
+            char_outlined_reset_frame: 0,
+            char_glow_page_cap: MAX_CHAR_ATLAS_PAGES,
+            char_glow_reset_frame: 0,
             outlined_dir_cache: HashMap::new(),
             outlined_dir_glow_cache: HashMap::new(),
             outlined_embedded_cache: HashMap::new(),
@@ -409,6 +677,7 @@ impl SpriteRenderer {
             owned_unlocks_generation: u64::MAX,
             content_offsets: HashMap::new(),
             trim_cache: HashMap::new(),
+            dense_trim_cache: HashMap::new(),
             collection_icon_texture: None,
             collection_icon_dims: (0, 0),
             collection_icon_failed: false,
@@ -417,89 +686,20 @@ impl SpriteRenderer {
         }
     }
 
-    /// Load embedded overlay sprites (shiny and enchant indicators).
-    /// Call this once after creating the renderer, before first render.
+    /// Load the extracted `CollectionIcon.png` sheet once available.
+    ///
+    /// Embedded icons, modifier icons, shiny, and enchant overlays are decoded
+    /// lazily on first draw into `raw_atlas` / `linear_overlay_atlas`, avoiding
+    /// frame-1 decode stalls and ~200 standalone GL textures.
     pub fn load_overlay_sprites(&mut self, ctx: &egui::Context) {
-        // Load shiny overlay (50x50)
-        if self.shiny_texture.is_none() {
-            if let Ok(image) = image::load_from_memory(SHINY_SPRITE) {
-                let rgba = image.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                let color_image =
-                    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-                self.shiny_texture =
-                    Some(ctx.load_texture("shiny_overlay", color_image, TextureOptions::NEAREST));
-                tracing::debug!("Loaded embedded shiny overlay sprite ({}x{})", w, h);
-            } else {
-                tracing::warn!("Failed to decode embedded Shiny.png");
-            }
+        if self.collection_icon_texture.is_some() || self.collection_icon_failed {
+            return;
         }
 
-        // Load enchant overlays (16x16 each)
-        let enchant_sprites = [
-            (0, ENCHANT_UNCOMMON_SPRITE, "Enchants-Uncommon"),
-            (1, ENCHANT_RARE_SPRITE, "Enchants-Rare"),
-            (2, ENCHANT_LEGENDARY_SPRITE, "Enchants-Legendary"),
-            (3, ENCHANT_DIVINE_SPRITE, "Enchants-Divine"),
-        ];
-
-        for (idx, sprite_data, name) in enchant_sprites {
-            if self.enchant_textures[idx].is_none() {
-                if let Ok(image) = image::load_from_memory(sprite_data) {
-                    let rgba = image.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    let color_image =
-                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-                    self.enchant_textures[idx] = Some(ctx.load_texture(
-                        format!("enchant_overlay_{}", idx),
-                        color_image.clone(),
-                        TextureOptions::NEAREST,
-                    ));
-                    self.enchant_textures_smooth[idx] = Some(ctx.load_texture(
-                        format!("enchant_overlay_smooth_{}", idx),
-                        color_image,
-                        TextureOptions::LINEAR,
-                    ));
-                    tracing::debug!("Loaded embedded {} overlay sprite ({}x{})", name, w, h);
-                } else {
-                    tracing::warn!("Failed to decode embedded {}.png", name);
-                }
-            }
-        }
-
-        // Load all embedded PNG icons (tab icons, stat icons, dungeon-callout
-        // grade + mod-type icons) into one cache keyed by EmbeddedIcon.
-        for &icon in EmbeddedIcon::ALL {
-            if self.embedded_icons.contains_key(&icon) {
-                continue;
-            }
-            match image::load_from_memory(icon.bytes()) {
-                Ok(image) => {
-                    let rgba = image.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    let color_image =
-                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-                    let texture =
-                        ctx.load_texture(icon.texture_name(), color_image, TextureOptions::NEAREST);
-                    self.embedded_icons.insert(icon, texture);
-                    tracing::debug!("Loaded embedded icon {} ({}x{})", icon.texture_name(), w, h);
-                }
-                Err(_) => {
-                    tracing::warn!("Failed to decode embedded icon {}", icon.texture_name());
-                }
-            }
-        }
-
-        // Load all tier-specific modifier icons (37 bases x 4 tiers).
-        for &base in ModIconBase::ALL {
-            for tier in 1..=4u8 {
-                let Some(icon) = ModTierIcon::new(base, tier) else {
-                    continue;
-                };
-                if self.modifier_icons.contains_key(&icon) {
-                    continue;
-                }
-                match image::load_from_memory(icon.bytes()) {
+        if let Some(dir) = get_asset_manager().assets_dir() {
+            let path = dir.join("sprites").join("CollectionIcon.png");
+            if path.exists() {
+                match image::open(&path) {
                     Ok(image) => {
                         let rgba = image.to_rgba8();
                         let (w, h) = rgba.dimensions();
@@ -507,56 +707,183 @@ impl SpriteRenderer {
                             [w as usize, h as usize],
                             rgba.as_raw(),
                         );
-                        let texture = ctx.load_texture(
-                            format!("modifier_{:?}_{}", base, tier),
+                        self.collection_icon_texture = Some(ctx.load_texture(
+                            "collection_icon_sheet",
                             color_image,
-                            // Linear gives a clean downscale for these detailed
-                            // icons; nearest drops pixels unevenly at the
-                            // non-integer render size and looks distorted.
-                            TextureOptions::LINEAR,
-                        );
-                        self.modifier_icons.insert(icon, texture);
+                            TextureOptions::NEAREST,
+                        ));
+                        self.collection_icon_dims = (w, h);
+                        tracing::debug!("[ASSETS] Loaded CollectionIcon sheet ({}x{})", w, h);
                     }
-                    Err(_) => {
-                        tracing::warn!("Failed to decode modifier icon {:?} tier {}", base, tier);
+                    Err(e) => {
+                        tracing::warn!("[ASSETS] Failed to load CollectionIcon.png: {}", e);
+                        self.collection_icon_failed = true;
                     }
                 }
             }
         }
+    }
 
-        // Load the CollectionIcon sheet (forge/tooltip category icons) from the
-        // extracted game asset, if present. Drawn by frame index via
-        // `draw_collection_icon`. The `exists()` guard avoids per-frame work
-        // while assets are still extracting (missing file is the normal early
-        // state, not an error).
-        if self.collection_icon_texture.is_none() && !self.collection_icon_failed {
-            if let Some(dir) = get_asset_manager().assets_dir() {
-                let path = dir.join("sprites").join("CollectionIcon.png");
-                if path.exists() {
-                    match image::open(&path) {
-                        Ok(image) => {
-                            let rgba = image.to_rgba8();
-                            let (w, h) = rgba.dimensions();
-                            let color_image = ColorImage::from_rgba_unmultiplied(
-                                [w as usize, h as usize],
-                                rgba.as_raw(),
-                            );
-                            self.collection_icon_texture = Some(ctx.load_texture(
-                                "collection_icon_sheet",
-                                color_image,
-                                TextureOptions::NEAREST,
-                            ));
-                            self.collection_icon_dims = (w, h);
-                            tracing::debug!("Loaded CollectionIcon sheet ({}x{})", w, h);
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed to load CollectionIcon.png: {}", e);
-                            self.collection_icon_failed = true;
-                        }
-                    }
-                }
+    fn ensure_embedded_icon(
+        &self,
+        ctx: &egui::Context,
+        icon: EmbeddedIcon,
+    ) -> Option<(egui::TextureId, AtlasSlot)> {
+        {
+            let cache = self.raw_atlas.borrow();
+            if let Some(&slot) = cache.embedded_icons.get(&icon) {
+                return Some((cache.atlas.texture_id(slot), slot));
+            }
+            if cache.failed_embedded.contains(&icon) {
+                return None;
             }
         }
+        let Ok(image) = image::load_from_memory(icon.bytes()) else {
+            tracing::warn!(
+                "[ASSETS] Failed to decode embedded icon {}",
+                icon.texture_name()
+            );
+            self.raw_atlas.borrow_mut().failed_embedded.insert(icon);
+            return None;
+        };
+        let rgba = image.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let color_image =
+            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+        let mut cache = self.raw_atlas.borrow_mut();
+        let slot = cache.atlas.insert(ctx, color_image);
+        let tex_id = cache.atlas.texture_id(slot);
+        cache.embedded_icons.insert(icon, slot);
+        Some((tex_id, slot))
+    }
+
+    fn ensure_modifier_icon(
+        &self,
+        ctx: &egui::Context,
+        icon: ModTierIcon,
+    ) -> Option<(egui::TextureId, AtlasSlot)> {
+        {
+            let cache = self.linear_overlay_atlas.borrow();
+            if let Some(&slot) = cache.modifier_icons.get(&icon) {
+                return Some((cache.atlas.texture_id(slot), slot));
+            }
+            if cache.failed_modifiers.contains(&icon) {
+                return None;
+            }
+        }
+        let Ok(image) = image::load_from_memory(icon.bytes()) else {
+            tracing::warn!("[ASSETS] Failed to decode modifier icon {:?}", icon);
+            self.linear_overlay_atlas
+                .borrow_mut()
+                .failed_modifiers
+                .insert(icon);
+            return None;
+        };
+        let rgba = image.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let color_image =
+            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+        let mut cache = self.linear_overlay_atlas.borrow_mut();
+        let slot = cache.atlas.insert(ctx, color_image);
+        let tex_id = cache.atlas.texture_id(slot);
+        cache.modifier_icons.insert(icon, slot);
+        Some((tex_id, slot))
+    }
+
+    fn ensure_shiny_slot(&self, ctx: &egui::Context) -> Option<(egui::TextureId, AtlasSlot)> {
+        {
+            let cache = self.raw_atlas.borrow();
+            if let Some(slot) = cache.shiny_slot {
+                return Some((cache.atlas.texture_id(slot), slot));
+            }
+            if cache.shiny_failed {
+                return None;
+            }
+        }
+        let Ok(image) = image::load_from_memory(SHINY_SPRITE) else {
+            tracing::warn!("[ASSETS] Failed to decode embedded Shiny.png");
+            self.raw_atlas.borrow_mut().shiny_failed = true;
+            return None;
+        };
+        let rgba = image.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let color_image =
+            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+        let mut cache = self.raw_atlas.borrow_mut();
+        let slot = cache.atlas.insert(ctx, color_image);
+        let tex_id = cache.atlas.texture_id(slot);
+        cache.shiny_slot = Some(slot);
+        Some((tex_id, slot))
+    }
+
+    fn enchant_sprite_bytes(tier_idx: usize) -> Option<&'static [u8]> {
+        match tier_idx {
+            0 => Some(ENCHANT_UNCOMMON_SPRITE),
+            1 => Some(ENCHANT_RARE_SPRITE),
+            2 => Some(ENCHANT_LEGENDARY_SPRITE),
+            3 => Some(ENCHANT_DIVINE_SPRITE),
+            _ => None,
+        }
+    }
+
+    fn ensure_enchant_slot(
+        &self,
+        ctx: &egui::Context,
+        tier_idx: usize,
+    ) -> Option<(egui::TextureId, AtlasSlot)> {
+        let bytes = Self::enchant_sprite_bytes(tier_idx)?;
+        {
+            let cache = self.raw_atlas.borrow();
+            if let Some(slot) = cache.enchant_slots[tier_idx] {
+                return Some((cache.atlas.texture_id(slot), slot));
+            }
+            if cache.enchant_failed[tier_idx] {
+                return None;
+            }
+        }
+        let Ok(image) = image::load_from_memory(bytes) else {
+            self.raw_atlas.borrow_mut().enchant_failed[tier_idx] = true;
+            return None;
+        };
+        let rgba = image.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let color_image =
+            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+        let mut cache = self.raw_atlas.borrow_mut();
+        let slot = cache.atlas.insert(ctx, color_image);
+        let tex_id = cache.atlas.texture_id(slot);
+        cache.enchant_slots[tier_idx] = Some(slot);
+        Some((tex_id, slot))
+    }
+
+    fn ensure_enchant_smooth_slot(
+        &self,
+        ctx: &egui::Context,
+        tier_idx: usize,
+    ) -> Option<(egui::TextureId, AtlasSlot)> {
+        let bytes = Self::enchant_sprite_bytes(tier_idx)?;
+        {
+            let cache = self.linear_overlay_atlas.borrow();
+            if let Some(slot) = cache.enchant_smooth[tier_idx] {
+                return Some((cache.atlas.texture_id(slot), slot));
+            }
+            if cache.enchant_smooth_failed[tier_idx] {
+                return None;
+            }
+        }
+        let Ok(image) = image::load_from_memory(bytes) else {
+            self.linear_overlay_atlas.borrow_mut().enchant_smooth_failed[tier_idx] = true;
+            return None;
+        };
+        let rgba = image.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let color_image =
+            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+        let mut cache = self.linear_overlay_atlas.borrow_mut();
+        let slot = cache.atlas.insert(ctx, color_image);
+        let tex_id = cache.atlas.texture_id(slot);
+        cache.enchant_smooth[tier_idx] = Some(slot);
+        Some((tex_id, slot))
     }
 
     /// Start loading all atlas textures in the background.
@@ -574,60 +901,161 @@ impl SpriteRenderer {
         let (tx, rx) = mpsc::channel();
         self.atlas_rx = Some(rx);
         self.load_state = AtlasLoadState::Loading;
-        self.atlases_pending = 4; // We load 4 atlases
+        // Preload primary atlases (characters, characters_masks, mapObjects) at
+        // startup; groundTiles is loaded lazily on first use.
+        self.atlases_pending = 3;
 
-        // Spawn background thread to load all atlases
+        // Decode characters.png, characters_masks.png, and mapObjects.png in
+        // parallel.
         thread::spawn(move || {
             let atlas_names = [
-                (1u8, "groundTiles"),
                 (2u8, "characters"),
                 (3u8, "characters_masks"),
                 (4u8, "mapObjects"),
             ];
-
-            for (atlas_id, atlas_name) in atlas_names {
-                let path = assets_dir
-                    .join("sprites")
-                    .join(format!("{}.png", atlas_name));
-
-                if !path.exists() {
-                    tracing::warn!("Atlas file not found: {:?}", path);
-                    continue;
-                }
-
-                match ImageReader::open(&path) {
-                    Ok(reader) => match reader.decode() {
-                        Ok(img) => {
-                            let (width, height) = img.dimensions();
-                            tracing::info!(
-                                "Loaded sprite atlas {}: {}x{}",
-                                atlas_name,
-                                width,
-                                height
+            thread::scope(|s| {
+                for (atlas_id, atlas_name) in atlas_names {
+                    let tx = tx.clone();
+                    let path = assets_dir
+                        .join("sprites")
+                        .join(format!("{}.png", atlas_name));
+                    s.spawn(move || {
+                        if !path.exists() {
+                            tracing::warn!(
+                                "[ASSETS] Atlas file not found: {}",
+                                realmhound_core::logging::redact_path(&path)
                             );
-                            let _ = tx.send(LoadedAtlasData {
-                                atlas_id,
-                                image: img,
-                                width,
-                                height,
-                            });
+                            return;
                         }
-                        Err(e) => {
-                            tracing::warn!("Failed to decode atlas {}: {}", atlas_name, e);
+
+                        match ImageReader::open(&path) {
+                            Ok(reader) => match reader.decode() {
+                                Ok(img) => {
+                                    let (width, height) = img.dimensions();
+                                    tracing::debug!(
+                                        "[ASSETS] Loaded sprite atlas {}: {}x{}",
+                                        atlas_name,
+                                        width,
+                                        height
+                                    );
+                                    let _ = tx.send(LoadedAtlasData {
+                                        atlas_id,
+                                        image: img,
+                                        width,
+                                        height,
+                                    });
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "[ASSETS] Failed to decode atlas {}: {}",
+                                        atlas_name,
+                                        e
+                                    );
+                                }
+                            },
+                            Err(e) => {
+                                tracing::warn!(
+                                    "[ASSETS] Failed to open atlas {}: {}",
+                                    atlas_name,
+                                    e
+                                );
+                            }
                         }
-                    },
-                    Err(e) => {
-                        tracing::warn!("Failed to open atlas {}: {}", atlas_name, e);
-                    }
+                    });
                 }
-            }
+            });
         });
     }
 
-    /// Poll for loaded atlas data and create textures.
-    /// Call this every frame when load_state is Loading.
-    /// Returns true when all atlases are loaded.
-    pub fn poll_atlas_loading(&mut self, ctx: &egui::Context) -> bool {
+    fn atlas_name_for_id(atlas_id: u8) -> Option<&'static str> {
+        match atlas_id {
+            1 => Some("groundTiles"),
+            2 => Some("characters"),
+            3 => Some("characters_masks"),
+            4 => Some("mapObjects"),
+            _ => None,
+        }
+    }
+
+    /// Poll for loaded atlas data, handle lazy/on-demand reloads, and enforce
+    /// frame-boundary VRAM caps on per-player character atlas pools.
+    pub fn poll_atlas_loading(&mut self, _ctx: &egui::Context) -> bool {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+
+        // Enforce frame-boundary VRAM caps on resettable per-player character
+        // atlas pools while preserving active visible working sets: if a single
+        // frame right after a reset still exceeds the cap, raise the cap to fit
+        // that working set (up to MAX_CHAR_ATLAS_PAGES_HARD) instead of
+        // thrashing every frame.
+        if self.char_outlined_atlas.page_count() > self.char_outlined_page_cap {
+            if self.char_outlined_reset_frame != 0
+                && self.frame_seq.wrapping_sub(self.char_outlined_reset_frame) <= 1
+            {
+                self.char_outlined_page_cap = self
+                    .char_outlined_atlas
+                    .page_count()
+                    .min(MAX_CHAR_ATLAS_PAGES_HARD);
+            } else {
+                self.char_outlined_atlas.clear();
+                self.outlined_dir_cache.clear();
+                self.outlined_dir_glow_cache.clear();
+                self.char_outlined_reset_frame = self.frame_seq;
+                self.char_outlined_page_cap = MAX_CHAR_ATLAS_PAGES;
+            }
+        }
+        if self.char_glow_atlas.page_count() > self.char_glow_page_cap {
+            if self.char_glow_reset_frame != 0
+                && self.frame_seq.wrapping_sub(self.char_glow_reset_frame) <= 1
+            {
+                self.char_glow_page_cap = self
+                    .char_glow_atlas
+                    .page_count()
+                    .min(MAX_CHAR_ATLAS_PAGES_HARD);
+            } else {
+                self.char_glow_atlas.clear();
+                self.char_glow_cache.clear();
+                self.char_glow_reset_frame = self.frame_seq;
+                self.char_glow_page_cap = MAX_CHAR_ATLAS_PAGES;
+            }
+        }
+
+        // Poll all in-flight on-demand background reloads (groundTiles,
+        // characters, characters_masks, mapObjects).
+        let mut finished_reloads: Vec<u8> = Vec::new();
+        let mut failed_reloads: Vec<u8> = Vec::new();
+        let mut loaded_data: Vec<LoadedAtlasData> = Vec::new();
+        {
+            let rxs = self.atlas_reload_rx.borrow();
+            for (&atlas_id, rx) in rxs.iter() {
+                match rx.try_recv() {
+                    Ok(data) => {
+                        loaded_data.push(data);
+                        finished_reloads.push(atlas_id);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        failed_reloads.push(atlas_id);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+        }
+        if !finished_reloads.is_empty() || !failed_reloads.is_empty() {
+            let mut rxs = self.atlas_reload_rx.borrow_mut();
+            let mut failed = self.atlas_reload_failed.borrow_mut();
+            for id in finished_reloads {
+                rxs.remove(&id);
+            }
+            for id in failed_reloads {
+                rxs.remove(&id);
+                failed.insert(id);
+            }
+        }
+        for data in loaded_data {
+            self.atlas_dimensions
+                .insert(data.atlas_id, (data.width, data.height));
+            self.atlas_images.insert(data.atlas_id, data.image);
+        }
+
         if self.load_state == AtlasLoadState::Ready {
             return true;
         }
@@ -637,34 +1065,50 @@ impl SpriteRenderer {
             return false;
         }
 
-        // Process any loaded atlases from background thread
+        // Process any loaded atlases from background thread (CPU-only; GPU
+        // sprites are cropped on demand into compact DynamicAtlas pages).
+        let mut disconnected = false;
         if let Some(rx) = &self.atlas_rx {
-            while let Ok(data) = rx.try_recv() {
-                self.atlas_dimensions
-                    .insert(data.atlas_id, (data.width, data.height));
-
-                let rgba = data.image.to_rgba8();
-                let color_image = ColorImage::from_rgba_unmultiplied(
-                    [data.width as usize, data.height as usize],
-                    rgba.as_raw(),
-                );
-
-                let texture = ctx.load_texture(
-                    format!("atlas_{}", data.atlas_id),
-                    color_image,
-                    TextureOptions::NEAREST,
-                );
-
-                self.textures.insert(data.atlas_id, texture);
-                self.atlas_images.insert(data.atlas_id, data.image);
-
-                self.atlases_pending = self.atlases_pending.saturating_sub(1);
+            loop {
+                match rx.try_recv() {
+                    Ok(data) => {
+                        self.atlas_dimensions
+                            .insert(data.atlas_id, (data.width, data.height));
+                        self.atlas_images.insert(data.atlas_id, data.image);
+                        self.atlases_pending = self.atlases_pending.saturating_sub(1);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
+        if disconnected {
+            self.atlases_pending = 0;
+            self.atlas_rx = None;
+            // Mark any primary atlas that failed/was missing during initial
+            // load so `touch_or_request_atlas` won't spin-retry it, and
+            // transition to `Ready` so lazy atlases still function.
+            let mut failed = self.atlas_reload_failed.borrow_mut();
+            for primary_id in [2u8, 3u8, 4u8] {
+                if !self.atlas_images.contains_key(&primary_id) {
+                    failed.insert(primary_id);
+                }
+            }
+            drop(failed);
+            self.load_state = AtlasLoadState::Ready;
+            return true;
+        }
 
-        // Check if all atlases are loaded
-        if self.atlases_pending == 0 && self.textures.len() >= 2 {
-            // At minimum we need characters (2) and mapObjects (4) for vault items
+        // Ready once primary atlases (characters=2, characters_masks=3,
+        // mapObjects=4) are loaded and the loader thread has finished.
+        if self.atlases_pending == 0
+            && self.atlas_images.contains_key(&2)
+            && self.atlas_images.contains_key(&3)
+            && self.atlas_images.contains_key(&4)
+        {
             self.load_state = AtlasLoadState::Ready;
             self.atlas_rx = None;
             return true;
@@ -694,11 +1138,22 @@ impl SpriteRenderer {
     /// Refresh the account unlock state behind the tooltip's `OWNED` tag: the
     /// wardrobe ids (skins, emotes, pet skins) and both forge blueprint lists.
     /// Skips the rebuild when the account generation is unchanged.
+    #[cfg(test)]
     pub fn update_owned_unlocks(&mut self, account_data: &realmhound_core::vault::AccountData) {
-        if self.owned_unlocks_generation == account_data.generation {
+        self.update_owned_unlocks_with_gen(account_data, account_data.generation);
+    }
+
+    /// Same as [`Self::update_owned_unlocks`], keyed on an explicit unlocks
+    /// generation counter so dust/fame/stat ticks do not rebuild the map.
+    pub fn update_owned_unlocks_with_gen(
+        &mut self,
+        account_data: &realmhound_core::vault::AccountData,
+        unlocks_gen: u64,
+    ) {
+        if self.owned_unlocks_generation == unlocks_gen {
             return;
         }
-        self.owned_unlocks_generation = account_data.generation;
+        self.owned_unlocks_generation = unlocks_gen;
         self.owned_unlocks = OwnedUnlocks::from_account_data(account_data);
     }
 
@@ -717,10 +1172,7 @@ impl SpriteRenderer {
         }
         // A blueprint is owned when the item it unlocks is in a forge list; a
         // blueprint with no known target cannot be matched.
-        if asset_mgr
-            .get_object(item_id)
-            .is_some_and(|o| o.is_blueprint())
-        {
+        if asset_mgr.is_blueprint(item_id) {
             let (unlocked, _) = asset_mgr.blueprint_unlocked_item(item_id)?;
             return self
                 .owned_unlocks
@@ -791,9 +1243,103 @@ impl SpriteRenderer {
         get_asset_manager().enchant_name(type_id)
     }
 
-    /// Check if an atlas texture is loaded.
-    fn has_atlas(&self, atlas_id: u8) -> bool {
-        self.textures.contains_key(&atlas_id)
+    /// Spawn a one-shot background thread to load a single atlas PNG and wake
+    /// `ctx` when done.
+    fn spawn_single_atlas_load(
+        ctx: egui::Context,
+        atlas_id: u8,
+        atlas_name: &'static str,
+    ) -> Option<mpsc::Receiver<LoadedAtlasData>> {
+        let assets_dir = get_asset_manager().assets_dir()?;
+        let path = assets_dir
+            .join("sprites")
+            .join(format!("{}.png", atlas_name));
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || match ImageReader::open(&path) {
+            Ok(reader) => match reader.decode() {
+                Ok(img) => {
+                    let (width, height) = img.dimensions();
+                    let _ = tx.send(LoadedAtlasData {
+                        atlas_id,
+                        image: img,
+                        width,
+                        height,
+                    });
+                    ctx.request_repaint();
+                }
+                Err(e) => {
+                    tracing::warn!("[ASSETS] Failed to decode atlas {}: {}", atlas_name, e);
+                }
+            },
+            Err(e) => {
+                tracing::warn!("[ASSETS] Failed to open atlas {}: {}", atlas_name, e);
+            }
+        });
+        Some(rx)
+    }
+
+    /// Borrow a resident CPU atlas image.
+    #[inline]
+    fn get_atlas_image(&self, atlas_id: u8) -> Option<&DynamicImage> {
+        self.atlas_images.get(&atlas_id)
+    }
+
+    /// Return `true` if `atlas_id` is currently resident, or trigger a one-shot
+    /// background load if `load_state == Ready` and it has not been lazily
+    /// loaded yet.
+    fn touch_or_request_atlas(&self, ctx: &egui::Context, atlas_id: u8) -> bool {
+        if self.atlas_images.contains_key(&atlas_id) {
+            return true;
+        }
+        if self.load_state == AtlasLoadState::Ready
+            && !self.atlas_reload_failed.borrow().contains(&atlas_id)
+            && !self.atlas_reload_rx.borrow().contains_key(&atlas_id)
+        {
+            if let Some(name) = Self::atlas_name_for_id(atlas_id) {
+                if let Some(rx) = Self::spawn_single_atlas_load(ctx.clone(), atlas_id, name) {
+                    self.atlas_reload_rx.borrow_mut().insert(atlas_id, rx);
+                } else {
+                    self.atlas_reload_failed.borrow_mut().insert(atlas_id);
+                }
+            }
+        }
+        false
+    }
+
+    /// Crop a raw (un-outlined) sprite region from `atlas_images` and pack it
+    /// into the compact NEAREST `raw_atlas` on demand. Returns `(TextureId, uv)`.
+    fn ensure_raw_sprite(
+        &self,
+        ctx: &egui::Context,
+        atlas_id: u8,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> Option<(egui::TextureId, Rect)> {
+        let key = (atlas_id, x, y, w, h);
+        {
+            let cache = self.raw_atlas.borrow();
+            if let Some(&slot) = cache.slots.get(&key) {
+                return Some((cache.atlas.texture_id(slot), slot.uv));
+            }
+        }
+
+        if !self.touch_or_request_atlas(ctx, atlas_id) {
+            return None;
+        }
+        let atlas = self.get_atlas_image(atlas_id)?;
+
+        let cropped = Self::crop_atlas_region(atlas_id, atlas, x, y, w, h)?;
+        let color_image = ColorImage::from_rgba_unmultiplied(
+            [cropped.width() as usize, cropped.height() as usize],
+            cropped.as_raw(),
+        );
+        let mut cache = self.raw_atlas.borrow_mut();
+        let slot = cache.atlas.insert(ctx, color_image);
+        let tex_id = cache.atlas.texture_id(slot);
+        cache.slots.insert(key, slot);
+        Some((tex_id, slot.uv))
     }
 
     /// Returns cache statistics for profiling: (glow_count, dye_count, char_dye_count, estimated_bytes).
@@ -813,7 +1359,7 @@ impl SpriteRenderer {
         let char_dye_bytes: usize = self
             .char_dye_cache
             .values()
-            .map(|e| (e.width * e.height * 4) as usize)
+            .map(|img| (img.width() * img.height() * 4) as usize)
             .sum();
         let atlas_bytes: usize = self
             .atlas_images
@@ -863,41 +1409,17 @@ impl SpriteRenderer {
             return false;
         }
 
-        if !self.has_atlas(sprite_data.atlas_id) {
-            return false;
-        }
-
-        let texture = match self.textures.get(&sprite_data.atlas_id) {
-            Some(t) => t,
-            None => return false,
-        };
-
-        let (atlas_w, atlas_h) = match self.atlas_dimensions.get(&sprite_data.atlas_id) {
-            Some(&dims) => dims,
-            None => return false,
-        };
-        if Self::checked_region(
+        let (tex_id, uv) = match self.ensure_raw_sprite(
+            ui.ctx(),
+            sprite_data.atlas_id,
             sprite_data.x,
             sprite_data.y,
             sprite_data.width,
             sprite_data.height,
-            atlas_w,
-            atlas_h,
-        )
-        .is_none()
-        {
-            return false;
-        }
-
-        let uv_min = Pos2::new(
-            sprite_data.x as f32 / atlas_w as f32,
-            sprite_data.y as f32 / atlas_h as f32,
-        );
-        let uv_max = Pos2::new(
-            (sprite_data.x + sprite_data.width) as f32 / atlas_w as f32,
-            (sprite_data.y + sprite_data.height) as f32 / atlas_h as f32,
-        );
-        let uv = Rect::from_min_max(uv_min, uv_max);
+        ) {
+            Some(pair) => pair,
+            None => return false,
+        };
 
         // Pixel-perfect scaling
         let dpi_scale = ui.ctx().pixels_per_point();
@@ -915,7 +1437,7 @@ impl SpriteRenderer {
         let scaled_h = (sprite_h * physical_scale) / dpi_scale;
         let draw_rect = Rect::from_center_size(rect.center(), egui::vec2(scaled_w, scaled_h));
 
-        ui.painter().image(texture.id(), draw_rect, uv, tint);
+        ui.painter().image(tex_id, draw_rect, uv, tint);
         true
     }
 
@@ -984,7 +1506,8 @@ impl SpriteRenderer {
     /// integer-scales its native pixels and centers them in the cell) instead
     /// of stretching to fill the whole rect.
     fn embedded_scaled_rect(&self, ui: &egui::Ui, icon: EmbeddedIcon, rect: Rect) -> Option<Rect> {
-        let size = self.embedded_icons.get(&icon)?.size();
+        let (_, slot) = self.ensure_embedded_icon(ui.ctx(), icon)?;
+        let size = slot.size;
         let (sprite_w, sprite_h) = (size[0] as f32, size[1] as f32);
         if sprite_w < 1.0 || sprite_h < 1.0 {
             return None;
@@ -1008,7 +1531,8 @@ impl SpriteRenderer {
     /// Compute a fractionally scaled, centered rect that fits an embedded icon
     /// inside `rect` while preserving its aspect ratio.
     fn embedded_filled_rect(&self, ui: &egui::Ui, icon: EmbeddedIcon, rect: Rect) -> Option<Rect> {
-        let size = self.embedded_icons.get(&icon)?.size();
+        let (_, slot) = self.ensure_embedded_icon(ui.ctx(), icon)?;
+        let size = slot.size;
         let dpi_scale = ui.ctx().pixels_per_point();
         let sprite_w = size[0] as f32 / dpi_scale;
         let sprite_h = size[1] as f32 / dpi_scale;
@@ -1024,13 +1548,11 @@ impl SpriteRenderer {
 
     /// Draw an embedded icon (from PNG assets compiled into the binary).
     pub fn draw_embedded_icon(&self, ui: &egui::Ui, icon: EmbeddedIcon, rect: Rect) -> bool {
-        let Some(texture) = self.embedded_icons.get(&icon) else {
+        let Some((tex_id, slot)) = self.ensure_embedded_icon(ui.ctx(), icon) else {
             return false;
         };
 
-        // Draw at full rect size with nearest-neighbor filtering (already set in texture options)
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+        ui.painter().image(tex_id, rect, slot.uv, Color32::WHITE);
         true
     }
 
@@ -1067,22 +1589,20 @@ impl SpriteRenderer {
         rect: Rect,
         tint: Color32,
     ) -> bool {
-        let Some(texture) = self.embedded_icons.get(&icon) else {
+        let Some((tex_id, slot)) = self.ensure_embedded_icon(ui.ctx(), icon) else {
             return false;
         };
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        ui.painter().image(texture.id(), rect, uv, tint);
+        ui.painter().image(tex_id, rect, slot.uv, tint);
         true
     }
 
     /// Draw a tier-specific dungeon-modifier icon into `rect`. Returns false if
-    /// the icon hasn't been loaded yet.
+    /// the icon fails to decode.
     pub fn draw_modifier_icon(&self, ui: &egui::Ui, icon: ModTierIcon, rect: Rect) -> bool {
-        let Some(texture) = self.modifier_icons.get(&icon) else {
+        let Some((tex_id, slot)) = self.ensure_modifier_icon(ui.ctx(), icon) else {
             return false;
         };
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+        ui.painter().image(tex_id, rect, slot.uv, Color32::WHITE);
         true
     }
     /// Apply tab-header display settings. Call on startup and whenever the
@@ -1320,10 +1840,21 @@ impl SpriteRenderer {
             let draw_rect = self.embedded_scaled_rect(ui, icon, rect).unwrap_or(rect);
             return self.draw_embedded_icon_tinted(ui, icon, draw_rect, tint);
         }
-        // Ensure dye texture is ready (no-op for non-dye items)
+        // Ensure dye image is ready (no-op for non-dye items)
         self.ensure_dye_cache(ui.ctx(), item_id);
-        // Use dye-composited texture if available
-        if let Some(entry) = self.dye_cache.get(&item_id) {
+        // Use dye-composited texture if available (packed lazily into raw_atlas)
+        if let Some(entry) = self.dye_cache.get_mut(&item_id) {
+            let (tex_id, uv) = {
+                let mut cache = self.raw_atlas.borrow_mut();
+                let slot = *entry.slot.get_or_insert_with(|| {
+                    let color_image = ColorImage::from_rgba_unmultiplied(
+                        [entry.width as usize, entry.height as usize],
+                        entry.image.as_raw(),
+                    );
+                    cache.atlas.insert(ui.ctx(), color_image)
+                });
+                (cache.atlas.texture_id(slot), slot.uv)
+            };
             let dpi_scale = ui.ctx().pixels_per_point();
             let sprite_w = entry.width as f32;
             let sprite_h = entry.height as f32;
@@ -1337,9 +1868,11 @@ impl SpriteRenderer {
             };
             let scaled_w = (sprite_w * physical_scale) / dpi_scale;
             let scaled_h = (sprite_h * physical_scale) / dpi_scale;
-            let draw_rect = Rect::from_center_size(rect.center(), egui::vec2(scaled_w, scaled_h));
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter().image(entry.texture.id(), draw_rect, uv, tint);
+            let draw_rect = Self::snap_rect_to_physical_pixels(
+                ui,
+                Rect::from_center_size(rect.center(), egui::vec2(scaled_w, scaled_h)),
+            );
+            ui.painter().image(tex_id, draw_rect, uv, tint);
             return true;
         }
 
@@ -1357,57 +1890,48 @@ impl SpriteRenderer {
             return false;
         }
 
-        // Check if atlas is loaded
-        if !self.has_atlas(sprite_data.atlas_id) {
-            //tracing::debug!("Atlas {} not loaded for id={}", sprite_data.atlas_id, item_id);
-            return false;
-        }
+        // Fast path: if already trimmed & cached in `raw_atlas`, draw directly
+        // without touching CPU `atlas_images` (atlases stay resident once loaded).
+        let cached_trim = self
+            .trim_cache
+            .get(&(
+                sprite_data.atlas_id,
+                sprite_data.x,
+                sprite_data.y,
+                sprite_data.width,
+                sprite_data.height,
+            ))
+            .copied();
 
-        // Trim fully-transparent padding so the visible art centers in `rect`
-        // and scales to fill it (fixes padded sheets rendering small/off-center).
-        let Some((sprite_x, sprite_y, sprite_pw, sprite_ph)) = self.trimmed_region(
+        let (sprite_x, sprite_y, sprite_pw, sprite_ph) = if let Some(t) = cached_trim {
+            t
+        } else {
+            if !self.touch_or_request_atlas(ui.ctx(), sprite_data.atlas_id) {
+                return false;
+            }
+            let Some(t) = self.trimmed_region(
+                sprite_data.atlas_id,
+                sprite_data.x,
+                sprite_data.y,
+                sprite_data.width,
+                sprite_data.height,
+            ) else {
+                return false;
+            };
+            t
+        };
+
+        let (tex_id, uv) = match self.ensure_raw_sprite(
+            ui.ctx(),
             sprite_data.atlas_id,
-            sprite_data.x,
-            sprite_data.y,
-            sprite_data.width,
-            sprite_data.height,
-        ) else {
-            return false;
-        };
-
-        let texture = match self.textures.get(&sprite_data.atlas_id) {
-            Some(t) => t,
+            sprite_x,
+            sprite_y,
+            sprite_pw,
+            sprite_ph,
+        ) {
+            Some(pair) => pair,
             None => return false,
         };
-
-        let (atlas_w, atlas_h) = match self.atlas_dimensions.get(&sprite_data.atlas_id) {
-            Some(&dims) => dims,
-            None => return false,
-        };
-        if Self::checked_region(
-            sprite_data.x,
-            sprite_data.y,
-            sprite_data.width,
-            sprite_data.height,
-            atlas_w,
-            atlas_h,
-        )
-        .is_none()
-        {
-            return false;
-        }
-
-        // Calculate UV coordinates
-        let uv_min = Pos2::new(
-            sprite_x as f32 / atlas_w as f32,
-            sprite_y as f32 / atlas_h as f32,
-        );
-        let uv_max = Pos2::new(
-            (sprite_x + sprite_pw) as f32 / atlas_w as f32,
-            (sprite_y + sprite_ph) as f32 / atlas_h as f32,
-        );
-
-        let uv = Rect::from_min_max(uv_min, uv_max);
 
         // Pixel-perfect scaling accounting for DPI
         // We need physical pixels to be an integer multiple of sprite size
@@ -1430,11 +1954,15 @@ impl SpriteRenderer {
         let scaled_w = (sprite_w * physical_scale) / dpi_scale;
         let scaled_h = (sprite_h * physical_scale) / dpi_scale;
 
-        // Center the scaled sprite in the rect
+        // Center the scaled sprite in the rect, then snap to the physical pixel
+        // grid so NEAREST sampling never drops/duplicates an edge row.
         let center = rect.center();
-        let draw_rect = Rect::from_center_size(center, egui::vec2(scaled_w, scaled_h));
+        let draw_rect = Self::snap_rect_to_physical_pixels(
+            ui,
+            Rect::from_center_size(center, egui::vec2(scaled_w, scaled_h)),
+        );
 
-        ui.painter().image(texture.id(), draw_rect, uv, tint);
+        ui.painter().image(tex_id, draw_rect, uv, tint);
 
         true
     }
@@ -1486,9 +2014,8 @@ impl SpriteRenderer {
         rect: Rect,
         tint: Color32,
     ) -> bool {
-        let tex = match self.enchant_textures.get(tier_idx).and_then(|t| t.as_ref()) {
-            Some(t) => t,
-            None => return false,
+        let Some((tex_id, slot)) = self.ensure_enchant_slot(ui.ctx(), tier_idx) else {
+            return false;
         };
         // Enchant sprites are 16x16; use pixel-perfect integer scaling.
         let dpi_scale = ui.ctx().pixels_per_point();
@@ -1497,8 +2024,7 @@ impl SpriteRenderer {
         let physical_scale = (physical_rect / sprite_native).floor().max(1.0);
         let size = (sprite_native * physical_scale) / dpi_scale;
         let draw_rect = Rect::from_center_size(rect.center(), egui::vec2(size, size));
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        ui.painter().image(tex.id(), draw_rect, uv, tint);
+        ui.painter().image(tex_id, draw_rect, slot.uv, tint);
         true
     }
 
@@ -1512,16 +2038,10 @@ impl SpriteRenderer {
         tier_idx: usize,
         rect: Rect,
     ) -> bool {
-        let tex = match self
-            .enchant_textures_smooth
-            .get(tier_idx)
-            .and_then(|t| t.as_ref())
-        {
-            Some(t) => t,
-            None => return false,
+        let Some((tex_id, slot)) = self.ensure_enchant_smooth_slot(ui.ctx(), tier_idx) else {
+            return false;
         };
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+        ui.painter().image(tex_id, rect, slot.uv, Color32::WHITE);
         true
     }
     /// Uses the same technique as enchanted items: draws 8 offset black copies then
@@ -1551,11 +2071,14 @@ impl SpriteRenderer {
 
         if self.ensure_outlined_cache(ui.ctx(), item_id, scale) {
             let offset = self.content_offset_display(item_id, ui, scale);
-            let texture = self.outlined_cache.get(&(item_id, scale)).unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, offset);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(texture.id(), draw_rect, uv, Color32::WHITE);
+            let slot = self.outlined_cache[&(item_id, scale)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, offset);
+            ui.painter().image(
+                self.outlined_atlas.texture_id(slot),
+                draw_rect,
+                slot.uv,
+                Color32::WHITE,
+            );
             count_draw_call();
             count_outlined_sprite();
             return true;
@@ -1564,29 +2087,37 @@ impl SpriteRenderer {
         false
     }
 
+    /// Draw the full shiny sparkle icon scaled to fill `rect`. Used where the
+    /// sparkle is a standalone icon (like the Shiny filter button) rather than
+    /// a corner overlay on an item slot.
+    pub fn draw_shiny_icon_in_rect(&self, ui: &egui::Ui, rect: Rect, tint: Color32) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let Some((tex_id, slot)) = self.ensure_shiny_slot(ui.ctx()) else {
+            return;
+        };
+        ui.painter().image(tex_id, rect, slot.uv, tint);
+    }
+
     /// Draws the shiny sparkle overlay in the top-left corner of `rect`,
     /// sized to 1/4 of the rect (matching the "All Items" item-slot rendering).
     /// Pass the full slot rect (not the inset art rect) so the sparkle has the
     /// same top/left margin as the loot tiles and isn't clipped. `tint` allows
     /// darkening the sparkle for unobtained collection items.
     pub fn draw_shiny_overlay_in_rect(&self, ui: &egui::Ui, rect: Rect, tint: Color32) {
-        let Some(shiny_tex) = &self.shiny_texture else {
-            return;
-        };
         if !ui.is_rect_visible(rect) {
             return;
         }
+        let Some((tex_id, slot)) = self.ensure_shiny_slot(ui.ctx()) else {
+            return;
+        };
         let dpi_scale = ui.ctx().pixels_per_point();
         let target_physical = (rect.width() / 4.0 * dpi_scale).round();
         let overlay_size = target_physical / dpi_scale;
         let shiny_rect =
             Rect::from_min_size(rect.left_top(), Vec2::new(overlay_size, overlay_size));
-        ui.painter().image(
-            shiny_tex.id(),
-            shiny_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            tint,
-        );
+        ui.painter().image(tex_id, shiny_rect, slot.uv, tint);
     }
 
     /// Like [`Self::draw_outlined_sprite_in_rect`] but scales by the sprite's
@@ -1612,11 +2143,14 @@ impl SpriteRenderer {
 
         if self.ensure_outlined_cache(ui.ctx(), item_id, scale) {
             let offset = self.content_offset_display(item_id, ui, scale);
-            let texture = self.outlined_cache.get(&(item_id, scale)).unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, offset);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(texture.id(), draw_rect, uv, Color32::WHITE);
+            let slot = self.outlined_cache[&(item_id, scale)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, offset);
+            ui.painter().image(
+                self.outlined_atlas.texture_id(slot),
+                draw_rect,
+                slot.uv,
+                Color32::WHITE,
+            );
             count_draw_call();
             count_outlined_sprite();
             return true;
@@ -1648,10 +2182,14 @@ impl SpriteRenderer {
 
         if self.ensure_outlined_cache(ui.ctx(), item_id, scale) {
             let offset = self.content_offset_display(item_id, ui, scale);
-            let texture = self.outlined_cache.get(&(item_id, scale)).unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, offset);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter().image(texture.id(), draw_rect, uv, tint);
+            let slot = self.outlined_cache[&(item_id, scale)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, offset);
+            ui.painter().image(
+                self.outlined_atlas.texture_id(slot),
+                draw_rect,
+                slot.uv,
+                tint,
+            );
             count_draw_call();
             count_outlined_sprite();
             return true;
@@ -1687,19 +2225,22 @@ impl SpriteRenderer {
         }
 
         if self.ensure_outlined_cache(ui.ctx(), item_id, scale) {
-            let texture = self.outlined_cache.get(&(item_id, scale)).unwrap();
+            let slot = self.outlined_cache[&(item_id, scale)];
             let dpi_scale = ui.ctx().pixels_per_point();
-            let tex_w = texture.size()[0] as f32 / dpi_scale;
-            let tex_h = texture.size()[1] as f32 / dpi_scale;
+            let tex_w = slot.size[0] as f32 / dpi_scale;
+            let tex_h = slot.size[1] as f32 / dpi_scale;
             if tex_w <= 0.0 || tex_h <= 0.0 {
                 return false;
             }
             let factor = (rect.width() / tex_w).min(rect.height() / tex_h);
             let draw_rect =
                 Rect::from_center_size(rect.center(), egui::vec2(tex_w * factor, tex_h * factor));
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(texture.id(), draw_rect, uv, Color32::WHITE);
+            ui.painter().image(
+                self.outlined_atlas.texture_id(slot),
+                draw_rect,
+                slot.uv,
+                Color32::WHITE,
+            );
             count_draw_call();
             count_outlined_sprite();
             return true;
@@ -1741,9 +2282,14 @@ impl SpriteRenderer {
         }
         let box_w = sprite.width.max(1).min(aw - sprite.x);
         let box_h = cell_h.max(sprite.height).min(ah - sprite.y);
-        let Some((tx, ty, tw, th)) =
-            self.trimmed_region(sprite.atlas_id, sprite.x, sprite.y, box_w, box_h)
-        else {
+        let Some((tx, ty, tw, th)) = self.trimmed_region_or_request(
+            ui.ctx(),
+            sprite.atlas_id,
+            sprite.x,
+            sprite.y,
+            box_w,
+            box_h,
+        ) else {
             return false;
         };
         if tw < 4 || th < 4 {
@@ -1765,11 +2311,14 @@ impl SpriteRenderer {
             tw,
             th,
         ) {
-            let texture = self.outlined_full_cache.get(&(item_id, scale)).unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, egui::Vec2::ZERO);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(texture.id(), draw_rect, uv, Color32::WHITE);
+            let slot = self.outlined_full_cache[&(item_id, scale)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, egui::Vec2::ZERO);
+            ui.painter().image(
+                self.outlined_atlas.texture_id(slot),
+                draw_rect,
+                slot.uv,
+                Color32::WHITE,
+            );
             count_draw_call();
             count_outlined_sprite();
             return true;
@@ -1794,7 +2343,10 @@ impl SpriteRenderer {
         if self.outlined_full_cache.contains_key(&key) {
             return true;
         }
-        let atlas = match self.atlas_images.get(&atlas_id) {
+        if !self.touch_or_request_atlas(ctx, atlas_id) {
+            return false;
+        }
+        let atlas = match self.get_atlas_image(atlas_id) {
             Some(a) => a,
             None => return false,
         };
@@ -1816,12 +2368,8 @@ impl SpriteRenderer {
             [baked.width() as usize, baked.height() as usize],
             baked.as_raw(),
         );
-        let texture = ctx.load_texture(
-            format!("outlined_full_{}_{}x", item_id, scale),
-            color_image,
-            TextureOptions::NEAREST,
-        );
-        self.outlined_full_cache.insert(key, texture);
+        let slot = self.outlined_atlas.insert(ctx, color_image);
+        self.outlined_full_cache.insert(key, slot);
         true
     }
 
@@ -1856,7 +2404,8 @@ impl SpriteRenderer {
             return 0;
         }
         let (sprite_w, sprite_h) = if fill_trimmed {
-            let Some((_, _, tw, th)) = self.trimmed_region(
+            let Some((_, _, tw, th)) = self.trimmed_region_or_request(
+                ui.ctx(),
                 sprite_data.atlas_id,
                 sprite_data.x,
                 sprite_data.y,
@@ -1866,19 +2415,17 @@ impl SpriteRenderer {
                 return 0;
             };
             if dense_trim_for_scale(item_id) {
-                // Ignore thin protrusions (sparse edge rows/cols) when picking the
-                // integer scale, so the main body scales up instead of a few stray
-                // pixels capping it. Plagued Nest's portal has two 2px "feet" at
-                // the bottom corners that otherwise widen its opaque box and drop
-                // it a scale step below the visually identical The Nest portal.
-                let (dw, dh) = self.dense_trim_wh(
+                let Some((dw, dh)) = self.dense_trim_wh(
+                    Some(ui.ctx()),
                     sprite_data.atlas_id,
                     sprite_data.x,
                     sprite_data.y,
                     sprite_data.width,
                     sprite_data.height,
                     1,
-                );
+                ) else {
+                    return 0;
+                };
                 (dw.max(1) as f32, dh.max(1) as f32)
             } else {
                 (tw as f32, th as f32)
@@ -1898,29 +2445,33 @@ impl SpriteRenderer {
         scale.max(1)
     }
 
-    /// Center a baked texture in `rect` at 1:1 pixel mapping (the texture is
-    /// already at the correct display size, just needs centering and DPI conversion).
-    /// `offset` shifts the draw position (display points) so item content, rather
-    /// than the raw sprite frame, centers in the cell.
-    fn centered_rect_for_texture(
+    /// Center a baked sprite of pixel dimensions `size` in `rect` at 1:1
+    /// physical pixel mapping. `offset` shifts the draw position (display
+    /// points) so item content centers in the cell.
+    fn centered_rect_for_size(
         ui: &egui::Ui,
-        texture: &TextureHandle,
+        size: [usize; 2],
         rect: Rect,
         offset: egui::Vec2,
     ) -> Rect {
         let dpi_scale = ui.ctx().pixels_per_point();
-        let tex_w = texture.size()[0] as f32 / dpi_scale;
-        let tex_h = texture.size()[1] as f32 / dpi_scale;
+        let tex_w = size[0] as f32 / dpi_scale;
+        let tex_h = size[1] as f32 / dpi_scale;
         let draw = Rect::from_center_size(rect.center() + offset, egui::vec2(tex_w, tex_h));
         // Snap the top-left to the physical pixel grid. The texture is baked at
         // an integer scale (1 texel = 1 physical pixel), so an unaligned origin
         // makes NEAREST sampling drop/duplicate edge rows, producing an uneven
         // outline. Aligning to whole physical pixels keeps the border a crisp 1px.
+        Self::snap_rect_to_physical_pixels(ui, draw)
+    }
+
+    fn snap_rect_to_physical_pixels(ui: &egui::Ui, rect: Rect) -> Rect {
+        let dpi_scale = ui.ctx().pixels_per_point();
         let snapped_min = Pos2::new(
-            (draw.min.x * dpi_scale).round() / dpi_scale,
-            (draw.min.y * dpi_scale).round() / dpi_scale,
+            (rect.min.x * dpi_scale).round() / dpi_scale,
+            (rect.min.y * dpi_scale).round() / dpi_scale,
         );
-        Rect::from_min_size(snapped_min, draw.size())
+        Rect::from_min_size(snapped_min, rect.size())
     }
 
     fn checked_region(
@@ -1960,11 +2511,33 @@ impl SpriteRenderer {
                 height,
                 atlas_width = atlas.width(),
                 atlas_height = atlas.height(),
-                "Skipping invalid sprite atlas region"
+                "[ASSETS] Skipping invalid sprite atlas region"
             );
             return None;
         };
         Some(atlas.crop_imm(x, y, width, height).to_rgba8())
+    }
+
+    /// Opaque bounding box `(x, y, w, h)` of a valid sprite region within the
+    /// atlas, trimmed to its non-transparent pixels. Triggers an async load if
+    /// the required CPU atlas has not been lazily loaded yet.
+    fn trimmed_region_or_request(
+        &mut self,
+        ctx: &egui::Context,
+        atlas_id: u8,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let key = (atlas_id, x, y, width, height);
+        if let Some(&r) = self.trim_cache.get(&key) {
+            return Some(r);
+        }
+        if !self.touch_or_request_atlas(ctx, atlas_id) {
+            return None;
+        }
+        self.trimmed_region(atlas_id, x, y, width, height)
     }
 
     /// Opaque bounding box `(x, y, w, h)` of a valid sprite region within the
@@ -1982,7 +2555,7 @@ impl SpriteRenderer {
             return Some(r);
         }
         let full = (x, y, width, height);
-        let atlas = match self.atlas_images.get(&atlas_id) {
+        let atlas = match self.get_atlas_image(atlas_id) {
             Some(a) => a,
             None => return None,
         };
@@ -1997,7 +2570,7 @@ impl SpriteRenderer {
                 height,
                 atlas_width = atlas.width(),
                 atlas_height = atlas.height(),
-                "Skipping invalid sprite atlas region"
+                "[ASSETS] Skipping invalid sprite atlas region"
             );
             return None;
         };
@@ -2023,26 +2596,30 @@ impl SpriteRenderer {
         Some(trimmed)
     }
 
-    /// Opaque bounding box `(width, height)` ignoring thin protrusions: edge
-    /// rows/columns whose opaque-pixel count is `<= min_count` are treated as
-    /// non-content and skipped inward. Used to pick a display scale from a
-    /// sprite's main body rather than a few stray pixels (e.g. the Plagued Nest
-    /// portal's corner "feet"). Not cached -- called only for a tiny allowlist.
+    /// Opaque bounding box `(width, height)` ignoring thin protrusions (cached
+    /// to avoid rescanning resident atlas pixels on each draw).
     fn dense_trim_wh(
-        &self,
+        &mut self,
+        ctx: Option<&egui::Context>,
         atlas_id: u8,
         x: i32,
         y: i32,
         width: i32,
         height: i32,
         min_count: u32,
-    ) -> (i32, i32) {
-        let atlas = match self.atlas_images.get(&atlas_id) {
-            Some(a) => a,
-            None => return (width, height),
-        };
+    ) -> Option<(i32, i32)> {
+        let key = (atlas_id, x, y, width, height, min_count);
+        if let Some(&wh) = self.dense_trim_cache.get(&key) {
+            return Some(wh);
+        }
+        if let Some(ctx) = ctx {
+            if !self.touch_or_request_atlas(ctx, atlas_id) {
+                return None;
+            }
+        }
+        let atlas = self.get_atlas_image(atlas_id)?;
         if Self::checked_region(x, y, width, height, atlas.width(), atlas.height()).is_none() {
-            return (width, height);
+            return Some((width, height));
         }
         let (w, h) = (width as usize, height as usize);
         let mut cols = vec![0u32; w];
@@ -2060,10 +2637,12 @@ impl SpriteRenderer {
             let last = v.iter().rposition(|&c| c > min_count)?;
             Some((first, last))
         };
-        match (span(&cols), span(&rows)) {
+        let wh = match (span(&cols), span(&rows)) {
             (Some((cl, cr)), Some((rt, rb))) => ((cr - cl + 1) as i32, (rb - rt + 1) as i32),
             _ => (width, height),
-        }
+        };
+        self.dense_trim_cache.insert(key, wh);
+        Some(wh)
     }
 
     /// True when the sprite's native (trimmed) art is larger than `rect` in
@@ -2077,7 +2656,7 @@ impl SpriteRenderer {
             None => return false,
         };
         let Some((_, _, tw, th)) =
-            self.trimmed_region(sd.atlas_id, sd.x, sd.y, sd.width, sd.height)
+            self.trimmed_region_or_request(ui.ctx(), sd.atlas_id, sd.x, sd.y, sd.width, sd.height)
         else {
             return false;
         };
@@ -2151,7 +2730,7 @@ impl SpriteRenderer {
         if w < 4 || h < 4 {
             return None;
         }
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         Self::checked_region(
             sprite_data.x,
             sprite_data.y,
@@ -2225,10 +2804,14 @@ impl SpriteRenderer {
 
         if self.ensure_outlined_cache(ui.ctx(), item_id, scale) {
             let offset = self.content_offset_display(item_id, ui, scale);
-            let texture = self.outlined_cache.get(&(item_id, scale)).unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, offset);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter().image(texture.id(), draw_rect, uv, tint);
+            let slot = self.outlined_cache[&(item_id, scale)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, offset);
+            ui.painter().image(
+                self.outlined_atlas.texture_id(slot),
+                draw_rect,
+                slot.uv,
+                tint,
+            );
             count_draw_call();
             count_outlined_sprite();
             return true;
@@ -2262,11 +2845,19 @@ impl SpriteRenderer {
 
         self.ensure_dye_cache(ui.ctx(), item_id);
 
-        let native = match self.extract_sprite_image(item_id) {
-            Some(img) => img,
-            None => return false,
+        // Derive native dimensions from dye_cache or sprite metadata first so
+        // cache hits in `outlined_fit_cache` render without CPU atlas access.
+        let (nw, nh, sprite_atlas_id) = if let Some(entry) = self.dye_cache.get(&item_id) {
+            (entry.width as f32, entry.height as f32, None)
+        } else {
+            let Some(sd) = get_asset_manager().get_object_sprite(item_id) else {
+                return false;
+            };
+            if sd.width < 4 || sd.height < 4 {
+                return false;
+            }
+            (sd.width as f32, sd.height as f32, Some(sd.atlas_id))
         };
-        let (nw, nh) = (native.width() as f32, native.height() as f32);
         if nw < 1.0 || nh < 1.0 {
             return false;
         }
@@ -2289,6 +2880,12 @@ impl SpriteRenderer {
             {
                 return false;
             }
+            let Some(native) = self.extract_sprite_image(item_id) else {
+                if let Some(atlas_id) = sprite_atlas_id {
+                    self.touch_or_request_atlas(ui.ctx(), atlas_id);
+                }
+                return false;
+            };
             let resized =
                 image::imageops::resize(&native, tw, th, image::imageops::FilterType::Triangle);
             let baked = Self::bake_outline(&resized);
@@ -2296,18 +2893,18 @@ impl SpriteRenderer {
                 [baked.width() as usize, baked.height() as usize],
                 baked.as_raw(),
             );
-            let texture = ui.ctx().load_texture(
-                format!("outlined_fit_{}_{}x{}", item_id, tw, th),
-                color_image,
-                TextureOptions::NEAREST,
-            );
-            self.outlined_fit_cache.insert(key, texture);
+            let slot = self.outlined_atlas.insert(ui.ctx(), color_image);
+            self.outlined_fit_cache.insert(key, slot);
         }
 
-        let texture = self.outlined_fit_cache.get(&key).unwrap();
-        let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, egui::Vec2::ZERO);
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        ui.painter().image(texture.id(), draw_rect, uv, tint);
+        let slot = self.outlined_fit_cache[&key];
+        let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, egui::Vec2::ZERO);
+        ui.painter().image(
+            self.outlined_atlas.texture_id(slot),
+            draw_rect,
+            slot.uv,
+            tint,
+        );
         count_draw_call();
         count_outlined_sprite();
         true
@@ -2353,13 +2950,10 @@ impl SpriteRenderer {
         icon: EmbeddedIcon,
         rect: Rect,
     ) -> bool {
-        let (nw, nh) = match self.embedded_icons.get(&icon) {
-            Some(t) => {
-                let s = t.size();
-                (s[0] as f32, s[1] as f32)
-            }
-            None => return false,
+        let Some((_, embedded_slot)) = self.ensure_embedded_icon(ui.ctx(), icon) else {
+            return false;
         };
+        let (nw, nh) = (embedded_slot.size[0] as f32, embedded_slot.size[1] as f32);
         // Bake the art at its final physical size, then outline it, so the
         // outline is exactly 1 physical pixel instead of being stretched with
         // the art.
@@ -2371,11 +2965,14 @@ impl SpriteRenderer {
         let tw = ((nw * raw).round() as u32).max(1);
         let th = ((nh * raw).round() as u32).max(1);
         if self.ensure_outlined_embedded_cache(ui.ctx(), icon, tw, th) {
-            let texture = self.outlined_embedded_cache.get(&(icon, tw, th)).unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, egui::Vec2::ZERO);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(texture.id(), draw_rect, uv, Color32::WHITE);
+            let slot = self.outlined_embedded_cache[&(icon, tw, th)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, egui::Vec2::ZERO);
+            ui.painter().image(
+                self.outlined_atlas.texture_id(slot),
+                draw_rect,
+                slot.uv,
+                Color32::WHITE,
+            );
             count_draw_call();
             count_outlined_sprite();
             return true;
@@ -2392,13 +2989,10 @@ impl SpriteRenderer {
         rect: Rect,
         tint: Color32,
     ) -> bool {
-        let (nw, nh) = match self.embedded_icons.get(&icon) {
-            Some(t) => {
-                let s = t.size();
-                (s[0] as f32, s[1] as f32)
-            }
-            None => return false,
+        let Some((_, embedded_slot)) = self.ensure_embedded_icon(ui.ctx(), icon) else {
+            return false;
         };
+        let (nw, nh) = (embedded_slot.size[0] as f32, embedded_slot.size[1] as f32);
         // Match the atlas outlined path (`compute_sprite_scale_ex`): floor the
         // raw scale rather than rounding, so legacy portal PNGs render the same
         // size as modern portal sprites in the same cell instead of a step larger.
@@ -2417,10 +3011,14 @@ impl SpriteRenderer {
         let tw = nw as u32 * scale;
         let th = nh as u32 * scale;
         if self.ensure_outlined_embedded_cache(ui.ctx(), icon, tw, th) {
-            let texture = self.outlined_embedded_cache.get(&(icon, tw, th)).unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, egui::Vec2::ZERO);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter().image(texture.id(), draw_rect, uv, tint);
+            let slot = self.outlined_embedded_cache[&(icon, tw, th)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, egui::Vec2::ZERO);
+            ui.painter().image(
+                self.outlined_atlas.texture_id(slot),
+                draw_rect,
+                slot.uv,
+                tint,
+            );
             count_draw_call();
             count_outlined_sprite();
             return true;
@@ -2458,17 +3056,8 @@ impl SpriteRenderer {
             [out.width() as usize, out.height() as usize],
             out.as_raw(),
         );
-        let texture = ctx.load_texture(
-            format!(
-                "outlined_embedded_{}_{}x{}",
-                icon.texture_name(),
-                width,
-                height
-            ),
-            color_image,
-            TextureOptions::NEAREST,
-        );
-        self.outlined_embedded_cache.insert(key, texture);
+        let slot = self.outlined_atlas.insert(ctx, color_image);
+        self.outlined_embedded_cache.insert(key, slot);
         true
     }
 
@@ -2497,14 +3086,14 @@ impl SpriteRenderer {
             return false;
         }
         if self.ensure_outlined_sheet_cache(ui.ctx(), sheet_name, index, scale) {
-            let texture = self
-                .outlined_sheet_cache
-                .get(&(sheet_name, index, scale))
-                .unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, egui::Vec2::ZERO);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(texture.id(), draw_rect, uv, Color32::WHITE);
+            let slot = self.outlined_sheet_cache[&(sheet_name, index, scale)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, egui::Vec2::ZERO);
+            ui.painter().image(
+                self.outlined_atlas.texture_id(slot),
+                draw_rect,
+                slot.uv,
+                Color32::WHITE,
+            );
             count_draw_call();
             count_outlined_sprite();
             return true;
@@ -2530,7 +3119,10 @@ impl SpriteRenderer {
         if sprite_data.width < 4 || sprite_data.height < 4 {
             return false;
         }
-        let atlas = match self.atlas_images.get(&sprite_data.atlas_id) {
+        if !self.touch_or_request_atlas(ctx, sprite_data.atlas_id) {
+            return false;
+        }
+        let atlas = match self.get_atlas_image(sprite_data.atlas_id) {
             Some(a) => a,
             None => return false,
         };
@@ -2556,12 +3148,8 @@ impl SpriteRenderer {
             [out.width() as usize, out.height() as usize],
             out.as_raw(),
         );
-        let texture = ctx.load_texture(
-            format!("outlined_sheet_{}_{}_{}x", sheet_name, index, scale),
-            color_image,
-            TextureOptions::NEAREST,
-        );
-        self.outlined_sheet_cache.insert(key, texture);
+        let slot = self.outlined_atlas.insert(ctx, color_image);
+        self.outlined_sheet_cache.insert(key, slot);
         true
     }
 
@@ -2686,7 +3274,7 @@ impl SpriteRenderer {
             return None;
         }
 
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
 
         Self::crop_atlas_region(
             sprite_data.atlas_id,
@@ -2735,26 +3323,40 @@ impl SpriteRenderer {
             return true;
         }
 
-        // Don't cache if item has dye data but dye cache isn't populated yet
-        // (atlas may still be loading — we'd bake an undyed sprite permanently)
-        if !self.dye_cache.contains_key(&item_id)
-            && get_asset_manager().get_item_dye_info(item_id).is_some()
-        {
-            return false;
+        // Don't cache if item has dye data but dye cache isn't populated yet.
+        // For textile-pattern dyes, also require the base, mask, and pattern
+        // atlases to be resident so `composite_textile_dye` doesn't fall back
+        // to double-upscaling the pre-upscaled `dye_cache` image.
+        if let Some(dye_info) = get_asset_manager().get_item_dye_info(item_id) {
+            if !self.dye_cache.contains_key(&item_id) {
+                return false;
+            }
+            if let realmhound_core::assets::DyeStyle::TextilePattern(pat) = dye_info.style {
+                let mut ready = true;
+                if let Some(sd) = get_asset_manager().get_object_sprite(item_id) {
+                    ready &= self.touch_or_request_atlas(ctx, sd.atlas_id);
+                }
+                ready &= self.touch_or_request_atlas(ctx, dye_info.mask_sprite.atlas_id);
+                ready &= self.touch_or_request_atlas(ctx, pat.atlas_id);
+                if !ready {
+                    return false;
+                }
+            }
         }
 
         if let Some(image) = self.generate_outlined_image(item_id, scale) {
+            // Populate content_offsets from the resident CPU atlas when baking.
+            let _ = self.content_center_offset(item_id);
             let (w, h) = (image.width(), image.height());
             let color_image =
                 ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw());
-            let texture = ctx.load_texture(
-                format!("outlined_{}_{}x", item_id, scale),
-                color_image,
-                TextureOptions::NEAREST,
-            );
-            self.outlined_cache.insert(key, texture);
+            let slot = self.outlined_atlas.insert(ctx, color_image);
+            self.outlined_cache.insert(key, slot);
             true
         } else {
+            if let Some(sd) = get_asset_manager().get_object_sprite(item_id) {
+                self.touch_or_request_atlas(ctx, sd.atlas_id);
+            }
             false
         }
     }
@@ -2769,8 +3371,8 @@ impl SpriteRenderer {
         tex2: u32,
     ) -> Option<RgbaImage> {
         let key: CharDyeCacheKey = (sprite_id, direction, tex1, tex2);
-        if let Some(entry) = self.char_dye_cache.get(&key) {
-            return Some(entry.image.clone());
+        if let Some(image) = self.char_dye_cache.get(&key) {
+            return Some(image.clone());
         }
 
         let sprite_data =
@@ -2778,7 +3380,7 @@ impl SpriteRenderer {
         if sprite_data.width < 4 || sprite_data.height < 4 {
             return None;
         }
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         Self::crop_atlas_region(
             sprite_data.atlas_id,
             atlas,
@@ -2859,14 +3461,15 @@ impl SpriteRenderer {
             let (w, h) = (image.width(), image.height());
             let color_image =
                 ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw());
-            let texture = ctx.load_texture(
-                format!("outlined_dir_{}_{}_{}x", sprite_id, direction, scale),
-                color_image,
-                TextureOptions::NEAREST,
-            );
-            self.outlined_dir_cache.insert(key, texture);
+            let slot = self.char_outlined_atlas.insert(ctx, color_image);
+            self.outlined_dir_cache.insert(key, slot);
             true
         } else {
+            if let Some(sd) =
+                get_asset_manager().get_object_sprite_with_direction(sprite_id, direction)
+            {
+                self.touch_or_request_atlas(ctx, sd.atlas_id);
+            }
             false
         }
     }
@@ -2908,17 +3511,15 @@ impl SpriteRenderer {
             let (w, h) = (image.width(), image.height());
             let color_image =
                 ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw());
-            let texture = ctx.load_texture(
-                format!(
-                    "outlined_dir_glow_{}_{}_{}x_{:06X}",
-                    sprite_id, direction, scale, rgb
-                ),
-                color_image,
-                TextureOptions::NEAREST,
-            );
-            self.outlined_dir_glow_cache.insert(key, texture);
+            let slot = self.char_outlined_atlas.insert(ctx, color_image);
+            self.outlined_dir_glow_cache.insert(key, slot);
             true
         } else {
+            if let Some(sd) =
+                get_asset_manager().get_object_sprite_with_direction(sprite_id, direction)
+            {
+                self.touch_or_request_atlas(ctx, sd.atlas_id);
+            }
             false
         }
     }
@@ -2937,7 +3538,7 @@ impl SpriteRenderer {
 
         // Extract base sprite from atlas
         let sprite_data = mgr.get_object_sprite(item_id)?;
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         let base = Self::crop_atlas_region(
             sprite_data.atlas_id,
             atlas,
@@ -2948,7 +3549,7 @@ impl SpriteRenderer {
         )?;
 
         // Extract mask sprite from atlas
-        let mask_atlas = self.atlas_images.get(&dye_info.mask_sprite.atlas_id)?;
+        let mask_atlas = self.get_atlas_image(dye_info.mask_sprite.atlas_id)?;
         let mask = Self::crop_atlas_region(
             dye_info.mask_sprite.atlas_id,
             mask_atlas,
@@ -3016,7 +3617,7 @@ impl SpriteRenderer {
         };
 
         let sprite_data = mgr.get_object_sprite(item_id)?;
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         let base = Self::crop_atlas_region(
             sprite_data.atlas_id,
             atlas,
@@ -3026,7 +3627,7 @@ impl SpriteRenderer {
             sprite_data.height,
         )?;
 
-        let mask_atlas = self.atlas_images.get(&dye_info.mask_sprite.atlas_id)?;
+        let mask_atlas = self.get_atlas_image(dye_info.mask_sprite.atlas_id)?;
         let mask = Self::crop_atlas_region(
             dye_info.mask_sprite.atlas_id,
             mask_atlas,
@@ -3036,7 +3637,7 @@ impl SpriteRenderer {
             dye_info.mask_sprite.height,
         )?;
 
-        let pat_atlas = self.atlas_images.get(&pat_sprite.atlas_id)?;
+        let pat_atlas = self.get_atlas_image(pat_sprite.atlas_id)?;
         let pattern = Self::crop_atlas_region(
             pat_sprite.atlas_id,
             pat_atlas,
@@ -3079,26 +3680,48 @@ impl SpriteRenderer {
         Some(canvas)
     }
 
-    /// Ensure the dye cache contains a composited texture for this item
-    /// (if it has dye data).  Returns `true` if a dyed texture is available.
+    /// Ensure the dye cache contains a composited CPU image for this item
+    /// (if it has dye data). Returns `true` if a dyed image is available.
+    ///
+    /// GPU texture packing into `raw_atlas` is deferred until un-outlined
+    /// drawing actually needs it, avoiding unused GL textures for outlined
+    /// items. Negative caching (`non_dye_ids`) checks `get_item_dye_info`
+    /// directly so an unloaded CPU atlas can never poison the negative cache.
     fn ensure_dye_cache(&mut self, ctx: &egui::Context, item_id: i32) -> bool {
         if self.dye_cache.contains_key(&item_id) {
             return true;
         }
+        if self.non_dye_ids.contains(&item_id) {
+            return false;
+        }
+
+        let mgr = get_asset_manager();
+        let Some(dye_info) = mgr.get_item_dye_info(item_id) else {
+            if mgr.is_loaded() {
+                self.non_dye_ids.insert(item_id);
+            }
+            return false;
+        };
+
+        // Ensure all required CPU atlases are resident (or trigger async reload).
+        let mut ready = true;
+        if let Some(sd) = mgr.get_object_sprite(item_id) {
+            ready &= self.touch_or_request_atlas(ctx, sd.atlas_id);
+        }
+        ready &= self.touch_or_request_atlas(ctx, dye_info.mask_sprite.atlas_id);
+        if let realmhound_core::assets::DyeStyle::TextilePattern(pat) = dye_info.style {
+            ready &= self.touch_or_request_atlas(ctx, pat.atlas_id);
+        }
+        if !ready {
+            return false;
+        }
 
         if let Some(image) = self.generate_dyed_image(item_id) {
             let (w, h) = (image.width(), image.height());
-            let color_image =
-                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw());
-            let texture = ctx.load_texture(
-                format!("dye_{}", item_id),
-                color_image,
-                TextureOptions::NEAREST,
-            );
             self.dye_cache.insert(
                 item_id,
                 DyeCacheEntry {
-                    texture,
+                    slot: None,
                     image,
                     width: w,
                     height: h,
@@ -3132,7 +3755,7 @@ impl SpriteRenderer {
 
         // Get the base character sprite
         let sprite_data = mgr.get_object_sprite_with_direction(sprite_id, direction)?;
-        let atlas = self.atlas_images.get(&sprite_data.atlas_id)?;
+        let atlas = self.get_atlas_image(sprite_data.atlas_id)?;
         let base = Self::crop_atlas_region(
             sprite_data.atlas_id,
             atlas,
@@ -3143,7 +3766,7 @@ impl SpriteRenderer {
         )?;
 
         // Get the mask from characters_masks atlas (atlas 3)
-        let mask_atlas = self.atlas_images.get(&dye_info.mask_sprite.atlas_id)?;
+        let mask_atlas = self.get_atlas_image(dye_info.mask_sprite.atlas_id)?;
         let mask = Self::crop_atlas_region(
             dye_info.mask_sprite.atlas_id,
             mask_atlas,
@@ -3178,7 +3801,7 @@ impl SpriteRenderer {
             // Load textile pattern tiles if needed
             let clothing_pattern =
                 if let Some(DyeStyle::TextilePattern(ref pat)) = dye_info.clothing {
-                    let pat_atlas = self.atlas_images.get(&pat.atlas_id)?;
+                    let pat_atlas = self.get_atlas_image(pat.atlas_id)?;
                     Self::crop_atlas_region(
                         pat.atlas_id,
                         pat_atlas,
@@ -3192,7 +3815,7 @@ impl SpriteRenderer {
                 };
             let accessory_pattern =
                 if let Some(DyeStyle::TextilePattern(ref pat)) = dye_info.accessory {
-                    let pat_atlas = self.atlas_images.get(&pat.atlas_id)?;
+                    let pat_atlas = self.get_atlas_image(pat.atlas_id)?;
                     Self::crop_atlas_region(
                         pat.atlas_id,
                         pat_atlas,
@@ -3344,27 +3967,30 @@ impl SpriteRenderer {
             return true;
         }
 
+        let mgr = get_asset_manager();
+        let Some(dye_info) = mgr.get_character_dye_info(sprite_id, direction, tex1, tex2) else {
+            return false;
+        };
+
+        let mut ready = self.touch_or_request_atlas(ctx, 3);
+        if let Some(sd) = mgr.get_object_sprite_with_direction(sprite_id, direction) {
+            ready &= self.touch_or_request_atlas(ctx, sd.atlas_id);
+        }
+        if let Some(realmhound_core::assets::DyeStyle::TextilePattern(pat)) = dye_info.clothing {
+            ready &= self.touch_or_request_atlas(ctx, pat.atlas_id);
+        }
+        if let Some(realmhound_core::assets::DyeStyle::TextilePattern(pat)) = dye_info.accessory {
+            ready &= self.touch_or_request_atlas(ctx, pat.atlas_id);
+        }
+        if !ready {
+            return false;
+        }
+
         if let Some(image) = self.generate_character_dyed_image(sprite_id, direction, tex1, tex2) {
-            let (w, h) = (image.width(), image.height());
-            let color_image =
-                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw());
-            let texture = ctx.load_texture(
-                format!(
-                    "char_dye_{}_{}_{:08x}_{:08x}",
-                    sprite_id, direction, tex1, tex2
-                ),
-                color_image,
-                TextureOptions::NEAREST,
-            );
-            self.char_dye_cache.insert(
-                key,
-                DyeCacheEntry {
-                    texture,
-                    image,
-                    width: w,
-                    height: h,
-                },
-            );
+            if self.char_dye_cache.len() >= 1024 {
+                self.char_dye_cache.clear();
+            }
+            self.char_dye_cache.insert(key, image);
             true
         } else {
             false
@@ -3403,6 +4029,9 @@ impl SpriteRenderer {
         tex2: u32,
         overlay: Option<Color32>,
     ) -> bool {
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
         // Ensure char dye cache if dyes are set
         if tex1 != 0 || tex2 != 0 {
             self.ensure_char_dye_cache(ui.ctx(), sprite_id, direction, tex1, tex2);
@@ -3431,16 +4060,13 @@ impl SpriteRenderer {
         let scale = scale.max(1);
 
         if self.ensure_outlined_dir_cache(ui.ctx(), sprite_id, direction, scale, tex1, tex2) {
-            let texture = self
-                .outlined_dir_cache
-                .get(&(sprite_id, direction, scale, tex1, tex2))
-                .unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, egui::Vec2::ZERO);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            let slot = self.outlined_dir_cache[&(sprite_id, direction, scale, tex1, tex2)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, egui::Vec2::ZERO);
+            let tex_id = self.char_outlined_atlas.texture_id(slot);
             ui.painter()
-                .image(texture.id(), draw_rect, uv, Color32::WHITE);
+                .image(tex_id, draw_rect, slot.uv, Color32::WHITE);
             if let Some(tint) = overlay {
-                ui.painter().image(texture.id(), draw_rect, uv, tint);
+                ui.painter().image(tex_id, draw_rect, slot.uv, tint);
             }
             count_draw_call();
             count_outlined_sprite();
@@ -3466,6 +4092,9 @@ impl SpriteRenderer {
         glow_size: u8,
         overlay: Option<Color32>,
     ) -> bool {
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
         if tex1 != 0 || tex2 != 0 {
             self.ensure_char_dye_cache(ui.ctx(), sprite_id, direction, tex1, tex2);
         }
@@ -3500,30 +4129,27 @@ impl SpriteRenderer {
             glow_size,
             target_size,
         );
-        if !self.char_glow_cache.contains_key(&key) {
+        let dye_ready = (tex1 == 0 && tex2 == 0)
+            || self
+                .char_dye_cache
+                .contains_key(&(sprite_id, direction, tex1, tex2));
+        if dye_ready && !self.char_glow_cache.contains_key(&key) {
             if let Some(src) =
                 self.extract_directional_sprite_image(sprite_id, direction, tex1, tex2)
             {
-                let name = format!(
-                    "charglow_{}_{}_{:08X}_{}_{}",
-                    sprite_id, direction, key.4, glow_size, target_size
-                );
-                if let Some(tex) = Self::build_glow_texture(
-                    ui.ctx(),
-                    &src,
-                    glow_color,
-                    glow_size,
-                    target_size,
-                    &name,
-                    60.0,
-                ) {
-                    self.char_glow_cache.insert(key, tex);
+                if let Some(color_image) =
+                    Self::build_glow_image(&src, glow_color, glow_size, target_size, 60.0)
+                {
+                    let slot = self.char_glow_atlas.insert(ui.ctx(), color_image);
+                    self.char_glow_cache.insert(key, slot);
                 }
+            } else {
+                self.touch_or_request_atlas(ui.ctx(), sprite_data.atlas_id);
             }
         }
 
         // Draw the glow behind, sized to the sprite's centered draw rect.
-        if let Some(texture) = self.char_glow_cache.get(&key) {
+        if let Some(&slot) = self.char_glow_cache.get(&key) {
             let scale = if raw_scale >= 1.0 {
                 raw_scale.floor()
             } else {
@@ -3535,9 +4161,9 @@ impl SpriteRenderer {
             let padding = glow_size as f32;
             let expanded = sprite_rect.expand(padding);
             ui.painter().image(
-                texture.id(),
+                self.char_glow_atlas.texture_id(slot),
                 expanded,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                slot.uv,
                 Color32::WHITE,
             );
         }
@@ -3563,6 +4189,9 @@ impl SpriteRenderer {
         overlay: Option<Color32>,
         outline: Color32,
     ) -> bool {
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
         if tex1 != 0 || tex2 != 0 {
             self.ensure_char_dye_cache(ui.ctx(), sprite_id, direction, tex1, tex2);
         }
@@ -3600,16 +4229,14 @@ impl SpriteRenderer {
         ) {
             let rgb =
                 ((outline.r() as u32) << 16) | ((outline.g() as u32) << 8) | (outline.b() as u32);
-            let texture = self
-                .outlined_dir_glow_cache
-                .get(&(sprite_id, direction, scale, tex1, tex2, rgb))
-                .unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, texture, rect, egui::Vec2::ZERO);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            let slot =
+                self.outlined_dir_glow_cache[&(sprite_id, direction, scale, tex1, tex2, rgb)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, egui::Vec2::ZERO);
+            let tex_id = self.char_outlined_atlas.texture_id(slot);
             ui.painter()
-                .image(texture.id(), draw_rect, uv, Color32::WHITE);
+                .image(tex_id, draw_rect, slot.uv, Color32::WHITE);
             if let Some(tint) = overlay {
-                ui.painter().image(texture.id(), draw_rect, uv, tint);
+                ui.painter().image(tex_id, draw_rect, slot.uv, tint);
             }
             count_draw_call();
             count_outlined_sprite();
@@ -3632,136 +4259,99 @@ impl SpriteRenderer {
     ///
     /// Note: Generates ONLY the glow effect (no outline, no sprite).
     /// Outline is drawn separately at render time for thin lines.
-    fn generate_glow_texture(
+    fn generate_glow_image(
         &self,
-        ctx: &egui::Context,
         item_id: i32,
         glow_color: Color32,
         glow_size: u8,
         target_size: u32,
-    ) -> Option<TextureHandle> {
+    ) -> Option<ColorImage> {
         let sprite = self.extract_sprite_image(item_id)?;
-        let name = format!(
-            "glow_{}_{:08X}_{}_{}",
-            item_id,
-            ((glow_color.r() as u32) << 16)
-                | ((glow_color.g() as u32) << 8)
-                | (glow_color.b() as u32),
-            glow_size,
-            target_size
-        );
-        Self::build_glow_texture(
-            ctx,
-            &sprite,
-            glow_color,
-            glow_size,
-            target_size,
-            &name,
-            60.0,
-        )
+        Self::build_glow_image(&sprite, glow_color, glow_size, target_size, 60.0)
     }
 
-    /// Build a silhouette glow texture from an arbitrary sprite image. Shared by
-    /// the item-glow and character-glow paths (an edge-spread outline). Generates ONLY the glow halo.
-    fn build_glow_texture(
-        ctx: &egui::Context,
+    /// Fast exact silhouette glow image builder (byte-for-byte identical to the
+    /// Euclidean distance spread, using a compact alpha mask and precomputed disk
+    /// offsets instead of 4 full RgbaImages and per-pixel sqrt).
+    fn build_glow_image(
         sprite: &RgbaImage,
         glow_color: Color32,
         glow_size: u8,
         target_size: u32,
-        name: &str,
         peak_alpha: f32,
-    ) -> Option<TextureHandle> {
+    ) -> Option<ColorImage> {
         let (native_w, native_h) = (sprite.width(), sprite.height());
-        if native_w < 4 || native_h < 4 {
+        if native_w < 4 || native_h < 4 || glow_size == 0 {
             return None;
         }
 
-        // Scale sprite to target size using nearest-neighbor (pixel-perfect)
         let scale = target_size as f32 / native_w.max(native_h) as f32;
-        let scaled_w = (native_w as f32 * scale).round() as u32;
-        let scaled_h = (native_h as f32 * scale).round() as u32;
+        let scaled_w = (native_w as f32 * scale).round() as usize;
+        let scaled_h = (native_h as f32 * scale).round() as usize;
+        if scaled_w == 0 || scaled_h == 0 {
+            return None;
+        }
 
-        let scaled_sprite = image::imageops::resize(
-            sprite,
-            scaled_w,
-            scaled_h,
-            image::imageops::FilterType::Nearest,
-        );
-
-        // Add padding for glow (in display pixels)
-        let padding = glow_size as u32;
+        let padding = glow_size as usize;
         let w = scaled_w + padding * 2;
         let h = scaled_h + padding * 2;
 
-        // Step 1: Create base image with scaled sprite centered
-        let mut base = RgbaImage::new(w, h);
+        // Step 1: Nearest-neighbor alpha mask of the padded sprite (1 byte/pixel).
+        let src_raw = sprite.as_raw();
+        let src_w = native_w as usize;
+        let src_h = native_h as usize;
+        let mut base_alpha = vec![0u8; w * h];
+        let x_ratio = src_w as f32 / scaled_w as f32;
+        let y_ratio = src_h as f32 / scaled_h as f32;
         for y in 0..scaled_h {
+            let sy = (((y as f32 + 0.5) * y_ratio) as usize).min(src_h - 1);
+            let dst_row = (y + padding) * w + padding;
+            let src_row = sy * src_w;
             for x in 0..scaled_w {
-                let pixel = scaled_sprite.get_pixel(x, y);
-                base.put_pixel(x + padding, y + padding, *pixel);
+                let sx = (((x as f32 + 0.5) * x_ratio) as usize).min(src_w - 1);
+                base_alpha[dst_row + x] = src_raw[(src_row + sx) * 4 + 3];
             }
         }
 
-        // Step 2: Detect edges (where sprite meets transparency)
-        let mut edges = RgbaImage::new(w, h);
-        for y in 1..(h - 1) {
-            for x in 1..(w - 1) {
-                let alpha = base.get_pixel(x, y)[3];
-
-                if alpha == 0 {
-                    // Check if any neighbor has alpha (is edge)
-                    let neighbors = [
-                        base.get_pixel(x + 1, y)[3],
-                        base.get_pixel(x - 1, y)[3],
-                        base.get_pixel(x, y + 1)[3],
-                        base.get_pixel(x, y - 1)[3],
-                    ];
-
-                    if neighbors.iter().any(|&a| a > 0) {
-                        edges.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+        // Step 2: Precompute exact Euclidean disk offsets & alpha falloff once.
+        let glow_size_i = glow_size as i32;
+        let max_dist_sq = glow_size_i * glow_size_i;
+        let max_dist = glow_size as f32;
+        let mut disk: Vec<(i32, i32, u8)> = Vec::new();
+        for dy in -glow_size_i..=glow_size_i {
+            for dx in -glow_size_i..=glow_size_i {
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq <= max_dist_sq {
+                    let dist = (dist_sq as f32).sqrt();
+                    let a = ((1.0 - dist / max_dist) * peak_alpha) as u8;
+                    if a > 0 {
+                        disk.push((dx, dy, a));
                     }
                 }
             }
         }
 
-        // Step 3: Create glow around the edges
-        let mut glow = RgbaImage::new(w, h);
-        let glow_r = glow_color.r();
-        let glow_g = glow_color.g();
-        let glow_b = glow_color.b();
-        let glow_size_i = glow_size as i32;
-
-        for y in 0..h {
-            for x in 0..w {
-                let edge_pixel = edges.get_pixel(x, y);
-                if edge_pixel[3] > 0 {
-                    // This is an edge pixel - spread glow from here
-                    for dy in -glow_size_i..=glow_size_i {
-                        for dx in -glow_size_i..=glow_size_i {
-                            let nx = x as i32 + dx;
-                            let ny = y as i32 + dy;
-
-                            if nx >= 0 && ny >= 0 && (nx as u32) < w && (ny as u32) < h {
-                                let dist_sq = dx * dx + dy * dy;
-                                let max_dist_sq = glow_size_i * glow_size_i;
-
-                                if dist_sq <= max_dist_sq {
-                                    // Smooth alpha falloff based on distance
-                                    let dist = (dist_sq as f32).sqrt();
-                                    let max_dist = glow_size as f32;
-                                    let glow_alpha = ((1.0 - dist / max_dist) * peak_alpha) as u8;
-
-                                    let nx = nx as u32;
-                                    let ny = ny as u32;
-                                    let existing = glow.get_pixel(nx, ny);
-                                    let combined_alpha = existing[3].max(glow_alpha);
-                                    glow.put_pixel(
-                                        nx,
-                                        ny,
-                                        Rgba([glow_r, glow_g, glow_b, combined_alpha]),
-                                    );
-                                }
+        // Step 3: Detect transparent pixels adjacent to opaque pixels and spread glow.
+        let mut glow_alpha = vec![0u8; w * h];
+        for y in 1..(h - 1) {
+            let row = y * w;
+            for x in 1..(w - 1) {
+                let idx = row + x;
+                if base_alpha[idx] == 0
+                    && (base_alpha[idx + 1] > 0
+                        || base_alpha[idx - 1] > 0
+                        || base_alpha[idx + w] > 0
+                        || base_alpha[idx - w] > 0)
+                {
+                    let xi = x as i32;
+                    let yi = y as i32;
+                    for &(dx, dy, a) in &disk {
+                        let nx = xi + dx;
+                        let ny = yi + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                            let nidx = ny as usize * w + nx as usize;
+                            if a > glow_alpha[nidx] {
+                                glow_alpha[nidx] = a;
                             }
                         }
                     }
@@ -3769,22 +4359,25 @@ impl SpriteRenderer {
             }
         }
 
-        // Step 4: Mask glow where sprite has alpha (glow only outside sprite)
-        for y in 0..h {
-            for x in 0..w {
-                if base.get_pixel(x, y)[3] > 0 {
-                    glow.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+        // Step 4: Mask out interior sprite pixels and build RGBA ColorImage directly.
+        let glow_r = glow_color.r();
+        let glow_g = glow_color.g();
+        let glow_b = glow_color.b();
+        let mut pixels = vec![Color32::TRANSPARENT; w * h];
+        for i in 0..(w * h) {
+            if base_alpha[i] == 0 {
+                let a = glow_alpha[i];
+                if a > 0 {
+                    pixels[i] = Color32::from_rgba_unmultiplied(glow_r, glow_g, glow_b, a);
                 }
             }
         }
 
-        // Convert to egui texture
-        let color_image =
-            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], glow.as_raw());
-
-        let texture = ctx.load_texture(name, color_image, TextureOptions::LINEAR);
-
-        Some(texture)
+        Some(ColorImage {
+            size: [w, h],
+            source_size: egui::vec2(w as f32, h as f32),
+            pixels,
+        })
     }
 
     /// Draw a glowed sprite in the given rect.
@@ -3807,10 +4400,6 @@ impl SpriteRenderer {
             Some(data) => data,
             None => return false,
         };
-
-        if !self.has_atlas(sprite_data.atlas_id) {
-            return false;
-        }
 
         // Pixel-perfect scaling accounting for DPI
         let dpi_scale = ui.ctx().pixels_per_point();
@@ -3842,39 +4431,46 @@ impl SpriteRenderer {
         );
 
         if !self.glow_cache.contains_key(&key) {
-            if let Some(texture) =
-                self.generate_glow_texture(ctx, item_id, glow_color, glow_size, target_size)
+            if let Some(color_image) =
+                self.generate_glow_image(item_id, glow_color, glow_size, target_size)
             {
-                self.glow_cache.insert(key, texture);
+                let slot = self.glow_atlas.insert(ctx, color_image);
+                self.glow_cache.insert(key, slot);
+            } else {
+                self.touch_or_request_atlas(ctx, sprite_data.atlas_id);
             }
         }
 
-        // 1. Draw glow texture
-        if let Some(texture) = self.glow_cache.get(&key) {
+        // 1. Draw glow texture from dynamic glow atlas
+        if let Some(&slot) = self.glow_cache.get(&key) {
             let padding = glow_size as f32;
             let expanded_rect = sprite_rect.expand(padding);
             ui.painter().image(
-                texture.id(),
+                self.glow_atlas.texture_id(slot),
                 expanded_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                slot.uv,
                 Color32::WHITE,
             );
         }
 
-        // 2+3. Draw baked outlined sprite (ensures dye cache internally)
+        // 2+3. Draw baked outlined sprite (ensures dye cache & reload internally)
         self.ensure_dye_cache(ctx, item_id);
         let scale = physical_scale as u32;
         if scale > 0 && self.ensure_outlined_cache(ctx, item_id, scale) {
-            let outlined_tex = self.outlined_cache.get(&(item_id, scale)).unwrap();
-            let draw_rect = Self::centered_rect_for_texture(ui, outlined_tex, rect, content_off);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(outlined_tex.id(), draw_rect, uv, Color32::WHITE);
+            let slot = self.outlined_cache[&(item_id, scale)];
+            let draw_rect = Self::centered_rect_for_size(ui, slot.size, rect, content_off);
+            ui.painter().image(
+                self.outlined_atlas.texture_id(slot),
+                draw_rect,
+                slot.uv,
+                Color32::WHITE,
+            );
             count_draw_call();
             count_outlined_sprite();
+            return true;
         }
 
-        true
+        self.glow_cache.contains_key(&key)
     }
 
     /// Render an item tile (fixed 38px) with name resolution, shiny detection,
@@ -3976,33 +4572,12 @@ impl SpriteRenderer {
         highlight: bool,
         clickable: bool,
     ) -> egui::Response {
-        let display_name = match raw_name {
-            Some(name)
-                if !name.starts_with("Unknown (")
-                    && !(name.starts_with('{') && name.ends_with('}')) =>
-            {
-                name.to_string()
-            }
-            _ => self.item_name(item_id).unwrap_or_else(|| {
-                raw_name
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| format!("Item 0x{:04X}", item_id))
-            }),
+        let sense = if clickable {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
         };
-        let (item_name, stack_count) = Self::extract_stack_from_name(&display_name);
-        let is_shiny = self.is_shiny(item_id);
-
-        self.render_item_slot_ex(
-            ui,
-            item_id,
-            &item_name,
-            enchant_ids,
-            is_shiny,
-            38.0,
-            stack_count,
-            highlight,
-            clickable,
-        )
+        self.render_item_tile_lazy(ui, item_id, raw_name, enchant_ids, 38.0, sense, highlight)
     }
     /// Same as `render_item_tile` but responds to clicks.
     pub fn render_item_tile_clickable(
@@ -4024,6 +4599,33 @@ impl SpriteRenderer {
         enchant_ids: &[i32],
         size: f32,
     ) -> egui::Response {
+        self.render_item_tile_lazy(
+            ui,
+            item_id,
+            raw_name,
+            enchant_ids,
+            size,
+            egui::Sense::click(),
+            false,
+        )
+    }
+
+    /// Allocate the slot rect first and skip all AssetManager / String work when
+    /// the slot is outside the current clip rect.
+    fn render_item_tile_lazy(
+        &mut self,
+        ui: &mut egui::Ui,
+        item_id: i32,
+        raw_name: Option<&str>,
+        enchant_ids: &[i32],
+        size: f32,
+        sense: egui::Sense,
+        highlight: bool,
+    ) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), sense);
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
         let display_name = match raw_name {
             Some(name)
                 if !name.starts_with("Unknown (")
@@ -4039,17 +4641,19 @@ impl SpriteRenderer {
         };
         let (item_name, stack_count) = Self::extract_stack_from_name(&display_name);
         let is_shiny = self.is_shiny(item_id);
-
-        self.render_item_slot_with_sense(
+        self.paint_item_slot_at(
             ui,
+            rect,
+            response,
             item_id,
             &item_name,
             enchant_ids,
             is_shiny,
             size,
             stack_count,
-            egui::Sense::click(),
-            false,
+            sense,
+            true,
+            highlight,
         )
     }
 
@@ -4202,10 +4806,40 @@ impl SpriteRenderer {
         show_tooltip: bool,
         highlight: bool,
     ) -> egui::Response {
-        let enchant_count = enchant_ids.len();
-
         // Allocate space for the item
         let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), sense);
+        self.paint_item_slot_at(
+            ui,
+            rect,
+            response,
+            item_id,
+            item_name,
+            enchant_ids,
+            is_shiny,
+            size,
+            stack_count,
+            sense,
+            show_tooltip,
+            highlight,
+        )
+    }
+
+    fn paint_item_slot_at(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        response: egui::Response,
+        item_id: i32,
+        item_name: &str,
+        enchant_ids: &[i32],
+        is_shiny: bool,
+        size: f32,
+        stack_count: u8,
+        sense: egui::Sense,
+        show_tooltip: bool,
+        highlight: bool,
+    ) -> egui::Response {
+        let enchant_count = enchant_ids.len();
 
         if ui.is_rect_visible(rect) {
             let ui_visuals = ui.visuals();
@@ -4269,7 +4903,7 @@ impl SpriteRenderer {
 
             // Draw shiny overlay in top-left corner (1/4 of slot size, pixel-perfect)
             if is_shiny {
-                if let Some(shiny_tex) = &self.shiny_texture {
+                if let Some((tex_id, slot)) = self.ensure_shiny_slot(ui.ctx()) {
                     // Pixel-perfect scaling: shiny sprite is 50x50, target is 1/4 slot size
                     let dpi_scale = ui.ctx().pixels_per_point();
                     let target_logical = size / 4.0;
@@ -4280,12 +4914,7 @@ impl SpriteRenderer {
 
                     let shiny_rect =
                         Rect::from_min_size(rect.left_top(), Vec2::new(overlay_size, overlay_size));
-                    painter.image(
-                        shiny_tex.id(),
-                        shiny_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    painter.image(tex_id, shiny_rect, slot.uv, Color32::WHITE);
                 }
             }
 
@@ -4296,7 +4925,7 @@ impl SpriteRenderer {
             if enchant_count > 0 {
                 // Select texture based on enchant count: 1=Uncommon, 2=Rare, 3=Legendary, 4+=Divine
                 let tex_idx = (enchant_count.min(4) - 1) as usize;
-                if let Some(enchant_tex) = &self.enchant_textures[tex_idx] {
+                if let Some((tex_id, slot)) = self.ensure_enchant_slot(ui.ctx(), tex_idx) {
                     // Pixel-perfect scaling: enchant sprites are 16x16.
                     // To avoid uneven pixel mapping, the physical size must be
                     // an exact integer multiple of 16 (1x=16px, 2x=32px, etc.).
@@ -4311,12 +4940,7 @@ impl SpriteRenderer {
                         Pos2::new(rect.right() - overlay_size, rect.bottom() - overlay_size),
                         Vec2::new(overlay_size, overlay_size),
                     );
-                    painter.image(
-                        enchant_tex.id(),
-                        enchant_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    painter.image(tex_id, enchant_rect, slot.uv, Color32::WHITE);
                 }
             }
 
@@ -4363,8 +4987,8 @@ impl SpriteRenderer {
             }
         }
 
-        // Tooltip - pass rect for unique ID generation
-        if show_tooltip {
+        // Tooltip - keep alive while pointer is over slot or popup itself
+        if show_tooltip && (response.contains_pointer() || response.is_tooltip_open()) {
             // Append "(Click to filter)" hint for clickable items
             let tooltip_item_name = if sense.senses_click() {
                 format!("{}\n(Click to filter)", item_name)
@@ -4387,6 +5011,281 @@ impl SpriteRenderer {
         }
 
         response
+    }
+
+    /// Paint a batch of already-allocated item slots in texture-grouped passes
+    /// (backgrounds -> glow atlas -> outlined atlas -> shiny -> blueprints ->
+    /// enchant gems by tier -> text/borders/dim -> hovered tooltip) to minimize
+    /// GPU texture switches while preserving identical visuals.
+    pub fn paint_batched_slots(&mut self, ui: &egui::Ui, slots: &[BatchedSlot]) {
+        if slots.is_empty() {
+            return;
+        }
+        let ui_visuals = ui.visuals();
+        let painter = ui.painter();
+        let ctx = ui.ctx().clone();
+        let dpi_scale = ctx.pixels_per_point();
+        let normal_fill = crate::ui_colors::slot_fill(ui_visuals);
+        let normal_stroke = egui::Stroke::new(1.0_f32, crate::ui_colors::slot_stroke(ui_visuals));
+        let highlight_fill = Color32::from_rgb(255, 214, 0);
+        let highlight_stroke = egui::Stroke::new(1.5_f32, Color32::from_rgb(255, 176, 0));
+
+        // Pass 1: Slot backgrounds & borders.
+        for s in slots {
+            if s.highlight {
+                painter.rect_filled(s.rect, 4.0, highlight_fill);
+                painter.rect_stroke(s.rect, 4.0, highlight_stroke, egui::StrokeKind::Outside);
+            } else {
+                painter.rect_filled(s.rect, 4.0, normal_fill);
+                painter.rect_stroke(s.rect, 4.0, normal_stroke, egui::StrokeKind::Outside);
+            }
+        }
+
+        // Pass 2: Enchant glow halos (shared `glow_atlas`).
+        for s in slots {
+            if s.enchant_count == 0 {
+                continue;
+            }
+            self.ensure_dye_cache(&ctx, s.item_id);
+            let inner_rect = s.rect.shrink(3.0);
+            let Some(sprite_data) = get_asset_manager().get_object_sprite(s.item_id) else {
+                continue;
+            };
+            let sprite_w = sprite_data.width as f32;
+            let sprite_h = sprite_data.height as f32;
+            let raw_scale = (inner_rect.width() * dpi_scale / sprite_w)
+                .min(inner_rect.height() * dpi_scale / sprite_h);
+            let physical_scale = if raw_scale >= 1.0 {
+                raw_scale.floor()
+            } else {
+                raw_scale
+            };
+            let scaled_w = (sprite_w * physical_scale) / dpi_scale;
+            let scaled_h = (sprite_h * physical_scale) / dpi_scale;
+            let content_off = self.content_offset_display(s.item_id, ui, physical_scale as u32);
+            let sprite_rect = Rect::from_center_size(
+                inner_rect.center() + content_off,
+                egui::vec2(scaled_w, scaled_h),
+            );
+            let glow_color = Self::enchant_glow_color(s.enchant_count);
+            let glow_size = 7u8;
+            let target_size = (sprite_w * physical_scale) as u32;
+            let key: GlowCacheKey = (
+                s.item_id,
+                ((glow_color.r() as u32) << 16)
+                    | ((glow_color.g() as u32) << 8)
+                    | (glow_color.b() as u32),
+                glow_size,
+                target_size,
+            );
+            if !self.glow_cache.contains_key(&key) {
+                if let Some(color_image) =
+                    self.generate_glow_image(s.item_id, glow_color, glow_size, target_size)
+                {
+                    let slot = self.glow_atlas.insert(&ctx, color_image);
+                    self.glow_cache.insert(key, slot);
+                } else {
+                    self.touch_or_request_atlas(&ctx, sprite_data.atlas_id);
+                }
+            }
+            if let Some(&slot) = self.glow_cache.get(&key) {
+                painter.image(
+                    self.glow_atlas.texture_id(slot),
+                    sprite_rect.expand(glow_size as f32),
+                    slot.uv,
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        // Pass 3: Baked outlined sprites (shared `outlined_atlas`).
+        let mut drawn = vec![false; slots.len()];
+        for (idx, s) in slots.iter().enumerate() {
+            let inner_rect = s.rect.shrink(3.0);
+            self.ensure_dye_cache(&ctx, s.item_id);
+            drawn[idx] = self.draw_outlined_sprite_in_rect_native(ui, s.item_id, inner_rect);
+        }
+
+        // Pass 4: Shiny overlays (packed into `raw_atlas`).
+        if slots.iter().any(|s| self.is_shiny(s.item_id)) {
+            if let Some((tex_id, slot)) = self.ensure_shiny_slot(&ctx) {
+                for s in slots {
+                    if self.is_shiny(s.item_id) {
+                        let overlay_size = ((s.size / 4.0) * dpi_scale).round() / dpi_scale;
+                        let shiny_rect = Rect::from_min_size(
+                            s.rect.left_top(),
+                            Vec2::new(overlay_size, overlay_size),
+                        );
+                        painter.image(tex_id, shiny_rect, slot.uv, Color32::WHITE);
+                    }
+                }
+            }
+        }
+
+        // Pass 5: Blueprint overlays (shared `raw_atlas`).
+        for s in slots {
+            self.draw_blueprint_unlock_overlay(ui, s.item_id, s.rect);
+        }
+
+        // Pass 6: Enchant corner gems (packed into `raw_atlas`, sharing the same
+        // TextureId as Pass 4 & Pass 5).
+        for tier_idx in 0..4usize {
+            if !slots
+                .iter()
+                .any(|s| s.enchant_count > 0 && (s.enchant_count.min(4) - 1) == tier_idx)
+            {
+                continue;
+            }
+            let Some((tex_id, slot)) = self.ensure_enchant_slot(&ctx, tier_idx) else {
+                continue;
+            };
+            for s in slots {
+                if s.enchant_count == 0 || (s.enchant_count.min(4) - 1) != tier_idx {
+                    continue;
+                }
+                let physical_scale = ((s.size / 3.0) * dpi_scale / 16.0).round().max(1.0);
+                let overlay_size = (16.0 * physical_scale) / dpi_scale;
+                let enchant_rect = Rect::from_min_size(
+                    Pos2::new(
+                        s.rect.right() - overlay_size,
+                        s.rect.bottom() - overlay_size,
+                    ),
+                    Vec2::new(overlay_size, overlay_size),
+                );
+                painter.image(tex_id, enchant_rect, slot.uv, Color32::WHITE);
+            }
+        }
+
+        // Pass 7: Text (fallback IDs, stack counts, totals xN), dim overlays, active/hover borders.
+        let mut tooltip_idx: Option<usize> = None;
+        for (idx, s) in slots.iter().enumerate() {
+            if !drawn[idx] {
+                painter.text(
+                    s.rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:X}", s.item_id),
+                    egui::FontId::proportional(if s.size > 30.0 {
+                        10.0
+                    } else if s.size > 24.0 {
+                        8.0
+                    } else {
+                        6.0
+                    }),
+                    Color32::WHITE,
+                );
+            }
+
+            // Stackable suffix count (consistent with `render_item_slot_inner_impl` / Pass 8).
+            let (_, stack_num) = get_asset_manager().get_stack_info(s.item_id);
+            if stack_num > 1 {
+                let scale = s.size / 28.0;
+                let count_text = format!("{}", stack_num);
+                let font = egui::FontId::proportional(11.0 * scale.min(1.2));
+                let text_pos = egui::pos2(s.rect.right() - 3.0, s.rect.bottom() - 3.0);
+                let galley = painter.layout_no_wrap(count_text, font, Color32::PLACEHOLDER);
+                let base_pos =
+                    egui::pos2(text_pos.x - galley.size().x, text_pos.y - galley.size().y);
+                for dx in -1i32..=1 {
+                    for dy in -1i32..=1 {
+                        if dx != 0 || dy != 0 {
+                            painter.galley(
+                                egui::pos2(base_pos.x + dx as f32, base_pos.y + dy as f32),
+                                galley.clone(),
+                                Color32::BLACK,
+                            );
+                        }
+                    }
+                }
+                painter.galley(base_pos, galley, Color32::WHITE);
+            }
+
+            if s.dim {
+                painter.rect_filled(s.rect, 4.0, crate::ui_colors::DIM_OVERLAY);
+            }
+
+            if s.response.contains_pointer() || s.response.is_tooltip_open() {
+                tooltip_idx = Some(idx);
+            }
+
+            if s.response.hovered() && s.clickable {
+                painter.rect_stroke(
+                    s.rect,
+                    4.0,
+                    egui::Stroke::new(2.0_f32, Color32::from_rgb(100, 150, 200)),
+                    egui::StrokeKind::Outside,
+                );
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            // Draw totals active border and xN count on top of hover border
+            // (matches original `render_totals_cell` paint order).
+            if let Some((count, is_active)) = s.totals_count {
+                if is_active {
+                    painter.rect_stroke(
+                        s.rect,
+                        2.0,
+                        egui::Stroke::new(2.0_f32, Color32::from_rgb(120, 140, 255)),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                let count_text = format!("x{}", count);
+                let font = egui::FontId::proportional(12.0);
+                let text_pos = egui::pos2(s.rect.right() - 1.0, s.rect.bottom() - 1.0);
+                let text_color = if is_active {
+                    Color32::from_rgb(120, 140, 255)
+                } else {
+                    Color32::WHITE
+                };
+                let galley = painter.layout_no_wrap(count_text, font, Color32::PLACEHOLDER);
+                let base_pos =
+                    egui::pos2(text_pos.x - galley.size().x, text_pos.y - galley.size().y);
+                for &(dx, dy) in &[
+                    (1.0_f32, 0.0_f32),
+                    (-1.0, 0.0),
+                    (0.0, 1.0),
+                    (0.0, -1.0),
+                    (1.0, 1.0),
+                    (-1.0, -1.0),
+                    (1.0, -1.0),
+                    (-1.0, 1.0),
+                ] {
+                    painter.galley(
+                        egui::pos2(base_pos.x + dx, base_pos.y + dy),
+                        galley.clone(),
+                        Color32::BLACK,
+                    );
+                }
+                painter.galley(base_pos, galley, text_color);
+            }
+        }
+
+        // Pass 8: Tooltip only for the active hovered/open slot (if any).
+        if let Some(idx) = tooltip_idx {
+            let s = &slots[idx];
+            let display_name = self
+                .item_name(s.item_id)
+                .unwrap_or_else(|| format!("Item 0x{:04X}", s.item_id));
+            let (item_name, stack_count) = Self::extract_stack_from_name(&display_name);
+            let is_shiny = self.is_shiny(s.item_id);
+            let tooltip_name = if s.clickable {
+                format!("{}\n(Click to filter)", item_name)
+            } else {
+                item_name
+            };
+            self.render_item_tooltip(
+                ui,
+                s.rect,
+                s.response.clone(),
+                s.item_id,
+                &tooltip_name,
+                &s.enchant_buf[..s.enchant_count],
+                is_shiny,
+                stack_count,
+                true,
+                &[],
+                "",
+            );
+        }
     }
 
     /// Render an item sprite at `size` px with the enchant rarity gem overlaid,
@@ -4584,19 +5483,27 @@ impl SpriteRenderer {
             )
         };
         let label = egui::RichText::new("Shiny").small().color(text_color);
+        let shiny = self.ensure_shiny_slot(ui.ctx());
+        let height = shadcn.control_height();
         let resp = ui
             .scope(|ui| {
                 ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-                let btn = if let Some(tex) = &self.shiny_texture {
+                let btn = if let Some((tex_id, slot)) = shiny {
                     let img = egui::Image::new(egui::load::SizedTexture::new(
-                        tex.id(),
+                        tex_id,
                         egui::vec2(14.0, 14.0),
-                    ));
+                    ))
+                    .uv(slot.uv);
                     egui::Button::image_and_text(img, label)
                 } else {
                     egui::Button::new(label)
                 };
-                ui.add(btn.fill(fill).stroke(stroke).corner_radius(4.0))
+                ui.add(
+                    btn.fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(4.0)
+                        .min_size(egui::vec2(0.0, height)),
+                )
             })
             .inner
             .hover_tip(tooltip);
@@ -4617,6 +5524,9 @@ impl SpriteRenderer {
         item_name: &str,
         rarities: &[(u8, &str, bool)],
     ) {
+        if !response.wants_hover_tip() {
+            return;
+        }
         let is_shiny = self.is_shiny(item_id);
         let rect = response.rect;
         let rarities: Vec<(u8, &str, bool, Option<u32>)> = rarities
@@ -4683,24 +5593,26 @@ impl SpriteRenderer {
             })
             .inner;
 
-        let rarities: Vec<(u8, &str, bool, Option<u32>)> = rarity_counts
-            .iter()
-            .map(|&(slots, name, count)| (slots, name, true, Some(count)))
-            .collect();
-        let rect = response.rect;
-        self.render_item_tooltip(
-            ui,
-            rect,
-            response.clone(),
-            item_id,
-            &item_name,
-            &[],
-            is_shiny,
-            stack_count,
-            true,
-            &rarities,
-            "Rarities tracked",
-        );
+        if response.wants_hover_tip() {
+            let rarities: Vec<(u8, &str, bool, Option<u32>)> = rarity_counts
+                .iter()
+                .map(|&(slots, name, count)| (slots, name, true, Some(count)))
+                .collect();
+            let rect = response.rect;
+            self.render_item_tooltip(
+                ui,
+                rect,
+                response.clone(),
+                item_id,
+                &item_name,
+                &[],
+                is_shiny,
+                stack_count,
+                true,
+                &rarities,
+                "Rarities tracked",
+            );
+        }
 
         response
     }
@@ -5288,44 +6200,23 @@ impl SpriteRenderer {
             None => return false,
         };
 
-        let texture = match self.textures.get(&sprite_data.atlas_id) {
-            Some(t) => t,
-            None => return false,
-        };
-
-        let (atlas_w, atlas_h) = match self.atlas_dimensions.get(&sprite_data.atlas_id) {
-            Some(&dims) => dims,
-            None => return false,
-        };
-        if Self::checked_region(
+        let (tex_id, uv) = match self.ensure_raw_sprite(
+            ui.ctx(),
+            sprite_data.atlas_id,
             sprite_data.x,
             sprite_data.y,
             sprite_data.width,
             sprite_data.height,
-            atlas_w,
-            atlas_h,
-        )
-        .is_none()
-        {
-            return false;
-        }
-
-        // Calculate UV coordinates
-        let uv_min = Pos2::new(
-            sprite_data.x as f32 / atlas_w as f32,
-            sprite_data.y as f32 / atlas_h as f32,
-        );
-        let uv_max = Pos2::new(
-            (sprite_data.x + sprite_data.width) as f32 / atlas_w as f32,
-            (sprite_data.y + sprite_data.height) as f32 / atlas_h as f32,
-        );
+        ) {
+            Some(pair) => pair,
+            None => return false,
+        };
 
         // Allocate space and draw
         let (rect, _response) = ui.allocate_exact_size(Vec2::new(size, size), egui::Sense::hover());
 
         if ui.is_rect_visible(rect) {
-            let uv = Rect::from_min_max(uv_min, uv_max);
-            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+            ui.painter().image(tex_id, rect, uv, Color32::WHITE);
         }
 
         true
@@ -5342,81 +6233,66 @@ impl SpriteRenderer {
             Some(s) => s,
             None => return false,
         };
-        let texture = match self.textures.get(&sprite_data.atlas_id) {
-            Some(t) => t,
-            None => return false,
-        };
-        let (atlas_w, atlas_h) = match self.atlas_dimensions.get(&sprite_data.atlas_id) {
-            Some(&dims) => dims,
-            None => return false,
-        };
-        if Self::checked_region(
+        let (tex_id, uv) = match self.ensure_raw_sprite(
+            ui.ctx(),
+            sprite_data.atlas_id,
             sprite_data.x,
             sprite_data.y,
             sprite_data.width,
             sprite_data.height,
-            atlas_w,
-            atlas_h,
-        )
-        .is_none()
-        {
-            return false;
-        }
-        let uv_min = Pos2::new(
-            sprite_data.x as f32 / atlas_w as f32,
-            sprite_data.y as f32 / atlas_h as f32,
-        );
-        let uv_max = Pos2::new(
-            (sprite_data.x + sprite_data.width) as f32 / atlas_w as f32,
-            (sprite_data.y + sprite_data.height) as f32 / atlas_h as f32,
-        );
-        let uv = Rect::from_min_max(uv_min, uv_max);
-        ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+        ) {
+            Some(pair) => pair,
+            None => return false,
+        };
+        ui.painter().image(tex_id, rect, uv, Color32::WHITE);
         true
     }
 
-    /// Draw any sprite from atlas data at a given size. Read-only (no caching).
+    /// Draw any sprite from atlas data at a given size.
     fn draw_sprite_from_atlas(
         &mut self,
         ui: &mut egui::Ui,
         sprite_data: &realmhound_core::assets::SpriteData,
         size: f32,
     ) -> bool {
-        // Trim transparent padding and preserve aspect so padded sheets (e.g.
-        // 32x32 boss sprites) render tight and aligned with the adjacent text.
-        let Some((tx, ty, tw, th)) = self.trimmed_region(
+        // Fast path: if already trimmed & cached in `raw_atlas`, draw directly
+        // without touching CPU `atlas_images` (atlases stay resident once loaded).
+        let (tx, ty, tw, th) = if let Some(&cached) = self.trim_cache.get(&(
             sprite_data.atlas_id,
             sprite_data.x,
             sprite_data.y,
             sprite_data.width,
             sprite_data.height,
-        ) else {
-            return false;
+        )) {
+            cached
+        } else {
+            if !self.touch_or_request_atlas(ui.ctx(), sprite_data.atlas_id) {
+                return false;
+            }
+            let Some(t) = self.trimmed_region(
+                sprite_data.atlas_id,
+                sprite_data.x,
+                sprite_data.y,
+                sprite_data.width,
+                sprite_data.height,
+            ) else {
+                return false;
+            };
+            t
         };
 
-        let texture = match self.textures.get(&sprite_data.atlas_id) {
-            Some(t) => t,
-            None => return false,
-        };
-
-        let (atlas_w, atlas_h) = match self.atlas_dimensions.get(&sprite_data.atlas_id) {
-            Some(&dims) => dims,
-            None => return false,
-        };
-
-        let uv_min = Pos2::new(tx as f32 / atlas_w as f32, ty as f32 / atlas_h as f32);
-        let uv_max = Pos2::new(
-            (tx + tw) as f32 / atlas_w as f32,
-            (ty + th) as f32 / atlas_h as f32,
-        );
+        let (tex_id, uv) =
+            match self.ensure_raw_sprite(ui.ctx(), sprite_data.atlas_id, tx, ty, tw, th) {
+                Some(pair) => pair,
+                None => return false,
+            };
 
         let (w, h) = (tw.max(1) as f32, th.max(1) as f32);
         let fit = size / w.max(h);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w * fit, h * fit), egui::Sense::hover());
 
         if ui.is_rect_visible(rect) {
-            let uv = Rect::from_min_max(uv_min, uv_max);
-            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+            ui.painter().image(tex_id, rect, uv, Color32::WHITE);
         }
 
         true
@@ -5673,7 +6549,7 @@ mod tests {
         let mut account_data = realmhound_core::vault::AccountData::default();
         let mut pet = realmhound_core::vault::CachedPet::default();
         pet.skin = 19140;
-        account_data.characters.regular_pets.insert(7, pet);
+        account_data.characters_mut().regular_pets.insert(7, pet);
 
         let mut renderer = SpriteRenderer::new();
         renderer.update_owned_unlocks(&account_data);
@@ -5683,9 +6559,9 @@ mod tests {
     #[test]
     fn owned_unlocks_rebuild_from_account_data() {
         let mut account_data = realmhound_core::vault::AccountData::default();
-        account_data.owned_wardrobe_ids = vec![64979];
-        account_data.unlocked_blueprints_regular = vec![8386];
-        account_data.unlocked_blueprints_seasonal = vec![8386, 306];
+        account_data.owned_wardrobe_ids = std::sync::Arc::new(vec![64979]);
+        account_data.unlocked_blueprints_regular = std::sync::Arc::new(vec![8386]);
+        account_data.unlocked_blueprints_seasonal = std::sync::Arc::new(vec![8386, 306]);
         let mut renderer = SpriteRenderer::new();
         renderer.update_owned_unlocks(&account_data);
         assert_eq!(renderer.owned_tag(64979), Some(false));
@@ -5714,14 +6590,18 @@ mod tests {
                 filled: Vec::new(),
                 empty: 1,
                 locked: 0,
+                ..Default::default()
             },
         );
         let mut account_data = AccountData::default();
-        account_data.characters.characters.push(CachedCharacter {
-            char_id: 1,
-            equipment: vec![item],
-            ..Default::default()
-        });
+        account_data
+            .characters_mut()
+            .characters
+            .push(CachedCharacter {
+                char_id: 1,
+                equipment: vec![item],
+                ..Default::default()
+            });
 
         let mut renderer = SpriteRenderer::new();
         let account_gen = account_data.generation;
@@ -5731,7 +6611,9 @@ mod tests {
         // A live inventory update removes the item but only advances the
         // character-view generation; the account generation is unchanged. The
         // map must still rebuild or the count stays stuck.
-        account_data.characters.characters[0].equipment.clear();
+        account_data.characters_mut().characters[0]
+            .equipment
+            .clear();
         renderer.update_owned_rarities(&account_data, (account_gen, 2, 1));
         assert_eq!(renderer.owned_rarities.get(&1228).map_or(0, |c| c[1]), 0);
     }
@@ -5753,7 +6635,97 @@ mod tests {
     #[test]
     fn test_sprite_renderer_new() {
         let renderer = SpriteRenderer::new();
-        assert!(renderer.textures.is_empty());
+        assert!(renderer.atlas_images.is_empty());
+        assert!(renderer.raw_atlas.borrow().slots.is_empty());
+    }
+
+    #[test]
+    fn dynamic_atlas_extrude_clamps_border_and_insets_uv() {
+        let ctx = egui::Context::default();
+        let mut atlas = DynamicAtlas::new_extruded("test_ext", TextureOptions::LINEAR, 64);
+        let c00 = Color32::from_rgb(10, 20, 30);
+        let c10 = Color32::from_rgb(40, 50, 60);
+        let c01 = Color32::from_rgb(70, 80, 90);
+        let c11 = Color32::from_rgb(100, 110, 120);
+        let img = ColorImage {
+            size: [2, 2],
+            source_size: egui::vec2(2.0, 2.0),
+            pixels: vec![c00, c10, c01, c11],
+        };
+        let extruded = DynamicAtlas::extrude_image(img.clone());
+        assert_eq!(extruded.size, [4, 4]);
+        // Corners duplicate nearest corner pixel
+        assert_eq!(extruded.pixels[0], c00);
+        assert_eq!(extruded.pixels[3], c10);
+        assert_eq!(extruded.pixels[12], c01);
+        assert_eq!(extruded.pixels[15], c11);
+        // Inner 2x2 is preserved verbatim
+        assert_eq!(extruded.pixels[5], c00);
+        assert_eq!(extruded.pixels[6], c10);
+        assert_eq!(extruded.pixels[9], c01);
+        assert_eq!(extruded.pixels[10], c11);
+
+        let slot = atlas.insert(&ctx, img);
+        assert_eq!(slot.size, [2, 2]);
+        // GUTTER=1 + inset=1 => inner starts at x=2, y=2 on a 64x64 page
+        assert!((slot.uv.min.x - 2.0 / 64.0).abs() < 1e-6);
+        assert!((slot.uv.min.y - 2.0 / 64.0).abs() < 1e-6);
+        assert!((slot.uv.max.x - 4.0 / 64.0).abs() < 1e-6);
+        assert!((slot.uv.max.y - 4.0 / 64.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn char_atlas_pool_resets_at_frame_boundary_above_page_cap() {
+        let ctx = egui::Context::default();
+        let mut renderer = SpriteRenderer::new();
+        renderer.load_state = AtlasLoadState::Ready;
+        // Insert 3 large images (400x400 each) into the 512x512 char_outlined_atlas
+        // to force 3 pages (> MAX_CHAR_ATLAS_PAGES = 2).
+        for i in 0..3i32 {
+            let img = ColorImage::new([400, 400], vec![Color32::WHITE; 400 * 400]);
+            let slot = renderer.char_outlined_atlas.insert(&ctx, img);
+            renderer.outlined_dir_cache.insert((i, 0, 1, 0, 0), slot);
+        }
+        assert_eq!(renderer.char_outlined_atlas.page_count(), 3);
+        assert_eq!(renderer.outlined_dir_cache.len(), 3);
+
+        assert!(renderer.poll_atlas_loading(&ctx));
+        assert_eq!(renderer.char_outlined_atlas.page_count(), 0);
+        assert!(renderer.outlined_dir_cache.is_empty());
+    }
+
+    #[test]
+    fn char_atlas_pool_preserves_oversized_visible_working_set_without_thrashing() {
+        let ctx = egui::Context::default();
+        let mut renderer = SpriteRenderer::new();
+        renderer.load_state = AtlasLoadState::Ready;
+
+        // Frame 1: visible working set needs 5 pages (> default cap of 2).
+        for i in 0..5i32 {
+            let img = ColorImage::new([400, 400], vec![Color32::WHITE; 400 * 400]);
+            let slot = renderer.char_outlined_atlas.insert(&ctx, img);
+            renderer.outlined_dir_cache.insert((i, 0, 1, 0, 0), slot);
+        }
+        assert_eq!(renderer.char_outlined_atlas.page_count(), 5);
+
+        // Frame 2 boundary: resets once to test whether the working set fits.
+        assert!(renderer.poll_atlas_loading(&ctx));
+        assert_eq!(renderer.char_outlined_atlas.page_count(), 0);
+
+        // Frame 2 draw: active view rebuilds the 5 pages.
+        for i in 0..5i32 {
+            let img = ColorImage::new([400, 400], vec![Color32::WHITE; 400 * 400]);
+            let slot = renderer.char_outlined_atlas.insert(&ctx, img);
+            renderer.outlined_dir_cache.insert((i, 0, 1, 0, 0), slot);
+        }
+        assert_eq!(renderer.char_outlined_atlas.page_count(), 5);
+
+        // Frame 3+ boundaries: adaptive cap expands to 5, so ZERO thrashing!
+        for _ in 0..5 {
+            assert!(renderer.poll_atlas_loading(&ctx));
+            assert_eq!(renderer.char_outlined_atlas.page_count(), 5);
+            assert_eq!(renderer.outlined_dir_cache.len(), 5);
+        }
     }
 
     #[test]
@@ -5795,5 +6767,108 @@ mod tests {
             SpriteRenderer::checked_region(8190, 0, i32::MAX, 8, 8192, 4096),
             None
         );
+    }
+
+    #[test]
+    fn fast_glow_matches_reference_byte_for_byte() {
+        // Synthetic 8x8 cross sprite with transparent corners.
+        let mut sprite = RgbaImage::new(8, 8);
+        for y in 2..6 {
+            for x in 1..7 {
+                sprite.put_pixel(x, y, Rgba([200, 100, 50, 255]));
+            }
+        }
+        for y in 1..7 {
+            for x in 3..5 {
+                sprite.put_pixel(x, y, Rgba([200, 100, 50, 255]));
+            }
+        }
+
+        let glow_color = Color32::from_rgb(255, 200, 50);
+        let glow_size = 7u8;
+        let target_size = 32u32;
+        let peak_alpha = 60.0f32;
+
+        // Reference implementation
+        let scaled_sprite =
+            image::imageops::resize(&sprite, 32, 32, image::imageops::FilterType::Nearest);
+        let padding = glow_size as u32;
+        let w = 32 + padding * 2;
+        let h = 32 + padding * 2;
+        let mut base = RgbaImage::new(w, h);
+        for y in 0..32 {
+            for x in 0..32 {
+                base.put_pixel(x + padding, y + padding, *scaled_sprite.get_pixel(x, y));
+            }
+        }
+        let mut edges = RgbaImage::new(w, h);
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                if base.get_pixel(x, y)[3] == 0
+                    && [
+                        base.get_pixel(x + 1, y)[3],
+                        base.get_pixel(x - 1, y)[3],
+                        base.get_pixel(x, y + 1)[3],
+                        base.get_pixel(x, y - 1)[3],
+                    ]
+                    .iter()
+                    .any(|&a| a > 0)
+                {
+                    edges.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+                }
+            }
+        }
+        let mut glow = RgbaImage::new(w, h);
+        let gsi = glow_size as i32;
+        for y in 0..h {
+            for x in 0..w {
+                if edges.get_pixel(x, y)[3] > 0 {
+                    for dy in -gsi..=gsi {
+                        for dx in -gsi..=gsi {
+                            let nx = x as i32 + dx;
+                            let ny = y as i32 + dy;
+                            if nx >= 0 && ny >= 0 && (nx as u32) < w && (ny as u32) < h {
+                                let dist_sq = dx * dx + dy * dy;
+                                if dist_sq <= gsi * gsi {
+                                    let a = ((1.0 - (dist_sq as f32).sqrt() / glow_size as f32)
+                                        * peak_alpha)
+                                        as u8;
+                                    let ex = glow.get_pixel(nx as u32, ny as u32)[3];
+                                    glow.put_pixel(
+                                        nx as u32,
+                                        ny as u32,
+                                        Rgba([
+                                            glow_color.r(),
+                                            glow_color.g(),
+                                            glow_color.b(),
+                                            ex.max(a),
+                                        ]),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                if base.get_pixel(x, y)[3] > 0 {
+                    glow.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                }
+            }
+        }
+        let expected = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], glow.as_raw());
+        let actual = SpriteRenderer::build_glow_image(
+            &sprite,
+            glow_color,
+            glow_size,
+            target_size,
+            peak_alpha,
+        )
+        .unwrap();
+
+        assert_eq!(actual.size, expected.size);
+        assert_eq!(actual.pixels, expected.pixels);
     }
 }

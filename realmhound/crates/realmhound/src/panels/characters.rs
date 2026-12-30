@@ -13,6 +13,7 @@ use realmhound_core::{
         AccountData, CharacterStats, ClassExaltation, RotmgApiClient,
     },
     assets::get_dungeon_portal_map,
+    loot::{ItemsFoundCounters, LootBagType, LootDatabase},
     stats::{
         biome_first_tier_bonus, biome_kill_bonus, biome_tier_breakdown, collection_bonus,
         dead_fame_total, dungeon_awards_fame, dungeon_completion_bonus, dungeon_first_tier_bonus,
@@ -22,7 +23,6 @@ use realmhound_core::{
     },
     vault::{CachedCharacter, CharacterCache},
 };
-use std::collections::HashMap;
 use std::sync::mpsc;
 use std::thread;
 
@@ -51,6 +51,33 @@ const FAME_PLUS_GUTTER: f32 = 11.0;
 /// badge, or the loot readout -- grows into. Vertical padding stays
 /// [`CARD_PADDING`], so the card's height does not change with it.
 const CARD_FRAME_PADDING_X: i8 = (CARD_PADDING as i8) + 4;
+
+/// Initial outer width of a full character card before the first rendered
+/// frame measures the actual card rect (4-slot rows inherit `CARD_SPACING` on
+/// top of `SLOT_SPACING`, adding `3 * CARD_SPACING` to `CARD_CONTENT_WIDTH`).
+const DEFAULT_CARD_OUTER_WIDTH: f32 =
+    CARD_CONTENT_WIDTH + 3.0 * CARD_SPACING + (CARD_FRAME_PADDING_X as f32) * 2.0;
+
+/// Top-right `...` menu button geometry on full character cards.
+const CARD_MENU_BUTTON_SIZE: egui::Vec2 = egui::vec2(22.0, 20.0);
+const CARD_MENU_BUTTON_INSET: f32 = 3.0;
+
+/// Fixed width of a character card's context menu.
+const CONTEXT_MENU_WIDTH: f32 = 180.0;
+
+/// How the character card context menu was opened. Both right-click and the
+/// card's `...` button open with the menu's top-left corner at the cursor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CharacterContextMenuAnchor {
+    Pointer(egui::Pos2),
+    Button(egui::Pos2),
+}
+
+fn character_context_menu_pos(anchor: CharacterContextMenuAnchor) -> egui::Pos2 {
+    match anchor {
+        CharacterContextMenuAnchor::Pointer(pos) | CharacterContextMenuAnchor::Button(pos) => pos,
+    }
+}
 
 /// Biome display names, in the order shown in the BIOME ENEMY KILLS column.
 /// Used to size the MISC STATS label cell so its value column lines up with
@@ -332,8 +359,9 @@ impl DungeonSort {
     }
 }
 
-/// Data for the Current-Character widget-bar chip and its Attributes tooltip.
-pub struct CurrentCharWidget {
+/// Lightweight data for rendering the closed Current-Character widget-bar chip
+/// with zero `CachedCharacter` cloning and no `derived_stats` / `PCStats` work.
+pub struct CurrentCharChip<'a> {
     /// Sprite id to draw (skin id when skinned, else class id).
     pub sprite_id: i32,
     /// Clothing dye texture (StatType::Texture1) for the dyed sprite.
@@ -341,7 +369,23 @@ pub struct CurrentCharWidget {
     /// Accessory dye texture (StatType::Texture2) for the dyed sprite.
     pub tex2: u32,
     /// Display label (custom label, else class name).
-    pub label: String,
+    pub label: std::borrow::Cow<'a, str>,
+    pub seasonal: bool,
+    pub crucible: bool,
+    pub blood_ritual: bool,
+}
+
+/// Memoized hover-popup data for the Current-Character widget.
+struct CurrentCharHoverMemo {
+    /// Keyed on `(char_id, char_view_gen, is_live, loot_boost_active, accel_sec)`
+    /// where `accel_sec` is `Some(now_unix_sec)` only while an account dust
+    /// potion is active, so its countdown ticks live without stalling.
+    key: (i32, u64, bool, bool, Option<i64>),
+    widget: std::sync::Arc<CurrentCharWidget>,
+}
+
+/// Data for the Current-Character widget-bar hover Attributes tooltip.
+pub struct CurrentCharWidget {
     /// Derived Attributes / DPS / regen readout.
     pub derived: realmhound_core::stats::derived::DerivedStats,
     /// Per-stat maxed flags `[HP, MP, ATT, DEF, SPD, DEX, VIT, WIS]`.
@@ -368,7 +412,8 @@ const STATS_BLOCK_DUNGEONS_0: usize = 3;
 const STATS_BLOCK_DUNGEONS_1: usize = 4;
 const STATS_BLOCK_BIOMES: usize = 5;
 const STATS_BLOCK_STATISTICS: usize = 6;
-const STATS_BLOCK_COUNT: usize = 7;
+const STATS_BLOCK_ITEMS: usize = 7;
+const STATS_BLOCK_COUNT: usize = 8;
 
 /// Stable indices of the Character-Stats categories shown in the "Show
 /// categories" dropdown. DUNGEONS covers both dungeon half-blocks.
@@ -378,7 +423,8 @@ const CAT_COLLECTIONS: usize = 2;
 const CAT_DUNGEONS: usize = 3;
 const CAT_BIOMES: usize = 4;
 const CAT_STATISTICS: usize = 5;
-const CAT_COUNT: usize = 6;
+const CAT_ITEMS: usize = 6;
+const CAT_COUNT: usize = 7;
 
 /// Category label for each visibility toggle, indexed by `CAT_*`.
 const CATEGORY_LABELS: [&str; CAT_COUNT] = [
@@ -388,6 +434,7 @@ const CATEGORY_LABELS: [&str; CAT_COUNT] = [
     "DUNGEONS",
     "BIOME ENEMY KILLS",
     "STATISTICS",
+    "ITEMS FOUND",
 ];
 
 /// Map a stats block (STATS_BLOCK_*) to the category (CAT_*) that controls its
@@ -399,14 +446,17 @@ fn block_category(block: usize) -> usize {
         STATS_BLOCK_COLLECTIONS => CAT_COLLECTIONS,
         STATS_BLOCK_DUNGEONS_0 | STATS_BLOCK_DUNGEONS_1 => CAT_DUNGEONS,
         STATS_BLOCK_BIOMES => CAT_BIOMES,
+        STATS_BLOCK_ITEMS => CAT_ITEMS,
         _ => CAT_STATISTICS,
     }
 }
 
 /// Characters panel state.
 pub struct CharactersPanel {
-    /// Character cache (loaded from disk, updated from API/NEWTICK)
-    cache: CharacterCache,
+    /// Shared canonical account data (zero-copy `Arc::clone` from snapshot).
+    account_data: std::sync::Arc<realmhound_core::vault::AccountData>,
+    /// Memoized Current-Character hover popup payload (computed lazily on hover).
+    hover_memo: Option<CurrentCharHoverMemo>,
     /// Current fetch state
     fetch_state: CharactersFetchState,
     /// Receiver for API results (returns AccountData which includes characters and exaltation stats)
@@ -450,8 +500,12 @@ pub struct CharactersPanel {
     dragging_char_id: Option<i32>,
     /// Index where drop would occur (for visual indicator)
     drop_target_index: Option<usize>,
-    /// Position where context menu was opened (for showing at click location)
-    context_menu_pos: Option<egui::Pos2>,
+    /// Measured row height for clip-rect virtualized character card rows.
+    last_card_row_height: f32,
+    /// Measured outer card width for clip-rect virtualized column calculation.
+    last_card_width: f32,
+    /// Where the open context menu is anchored (cursor or `...` button).
+    context_menu_anchor: Option<CharacterContextMenuAnchor>,
     /// Character ID whose context menu is open (None = no menu)
     context_menu_char_id: Option<i32>,
     /// Pending action to return from render
@@ -462,8 +516,6 @@ pub struct CharactersPanel {
     cached_seasonal_count: usize,
     /// Cached count of deceased characters (graveyard)
     cached_dead_count: usize,
-    /// Exaltation stats per class (class_type -> ClassExaltation)
-    exaltation_stats: HashMap<i32, ClassExaltation>,
     /// Flag indicating cache was modified and needs to be synced to AccountData
     needs_save: bool,
     /// UI-origin edits (label/remove/move) to route to the processor.
@@ -516,37 +568,47 @@ pub struct CharactersPanel {
     /// columns ("Show stats breakdown" toggle). Off by default -- only the
     /// bright Total column shows and the card shrinks to that width.
     stats_show_breakdown: bool,
+    /// Cached ITEMS FOUND counters, refreshed when the stats character or the
+    /// loot reader's data version changes.
+    items_found_cache: Option<ItemsFoundCache>,
+    loot_db_path: std::path::PathBuf,
+    items_found_slot: crate::async_slot::AsyncSlot<(i32, i64, Result<ItemsFoundCounters, String>)>,
+    items_found_requested: Option<(i32, i64)>,
+}
+
+#[derive(Clone, Copy)]
+struct ItemsFoundCache {
+    char_id: i32,
+    data_version: i64,
+    counters: ItemsFoundCounters,
 }
 
 impl CharactersPanel {
-    /// Create a new characters panel with an existing character cache.
-    ///
-    /// The cache is provided by AccountData to ensure single source of truth.
-    pub fn with_cache(cache: CharacterCache) -> Self {
-        tracing::info!(
+    /// Create a new characters panel sharing the canonical `Arc<AccountData>`.
+    pub fn with_account_data(
+        account_data: std::sync::Arc<realmhound_core::vault::AccountData>,
+    ) -> Self {
+        let cache = &account_data.characters;
+        tracing::debug!(
             "[CHARACTERS] Initialized with {} cached characters, {} exaltation classes",
             cache.characters.len(),
             cache.exaltation_stats.len()
         );
 
-        // Compute initial tab counts
         let cached_regular_count = cache.characters.iter().filter(|c| !c.seasonal).count();
         let cached_seasonal_count = cache.characters.iter().filter(|c| c.seasonal).count();
         let cached_dead_count = cache.dead_characters.len();
 
-        // Load exaltation stats from cache
-        let exaltation_stats = cache.exaltation_stats.clone();
+        let loot_boost_by_char = cache
+            .characters
+            .iter()
+            .filter_map(|c| c.loot_boost_secs.map(|secs| (c.char_id, secs)))
+            .collect();
 
         Self {
-            // Seeded as the first field because the cache is moved into the struct a
-            // few fields below: this reads it before the move, so the last known value
-            // shows on launch, before the game has mentioned the boost again.
-            loot_boost_by_char: cache
-                .characters
-                .iter()
-                .filter_map(|c| c.loot_boost_secs.map(|secs| (c.char_id, secs)))
-                .collect(),
-            cache,
+            loot_boost_by_char,
+            account_data,
+            hover_memo: None,
             fetch_state: CharactersFetchState::Idle,
             api_result_rx: None,
             live_char_id: None,
@@ -563,13 +625,14 @@ impl CharactersPanel {
             stats_modal_opened_frame: 0,
             dragging_char_id: None,
             drop_target_index: None,
-            context_menu_pos: None,
+            last_card_row_height: 260.0,
+            last_card_width: DEFAULT_CARD_OUTER_WIDTH,
+            context_menu_anchor: None,
             context_menu_char_id: None,
             pending_action: None,
             cached_regular_count,
             cached_seasonal_count,
             cached_dead_count,
-            exaltation_stats,
             needs_save: false,
             pending_edits: Vec::new(),
             dungeon_sort: DungeonSort::default(),
@@ -588,13 +651,29 @@ impl CharactersPanel {
             // content widths are measured.
             stats_block_widths: [280.0; STATS_BLOCK_COUNT],
             // Default column layout: col0 ATTRIBUTES+MISC, col1 COLLECTIONS,
-            // col2/col3 the two DUNGEONS halves, col4 BIOMES+STATISTICS.
-            stats_block_column: [0, 0, 1, 2, 3, 4, 4],
+            // col2/col3 the two DUNGEONS halves, col4 BIOMES+STATISTICS+
+            // ITEMS FOUND.
+            stats_block_column: [0, 0, 1, 2, 3, 4, 4, 4],
             category_visible: [true; CAT_COUNT],
-            stats_block_order: [0, 1, 2, 3, 4, 5, 6],
+            stats_block_order: [0, 1, 2, 3, 4, 5, 6, 7],
             stats_dragging_block: None,
             stats_show_breakdown: false,
+            items_found_cache: None,
+            loot_db_path: std::path::PathBuf::new(),
+            items_found_slot: crate::async_slot::AsyncSlot::new(),
+            items_found_requested: None,
         }
+    }
+
+    /// Bind the loot database path used by background ITEMS FOUND queries.
+    pub fn set_loot_database_path(&mut self, path: std::path::PathBuf) {
+        self.loot_db_path = path;
+    }
+
+    /// Block until any background ITEMS FOUND reader thread exits and releases
+    /// its SQLite handle (required before Windows account deletion).
+    pub fn drain_background_readers(&mut self) {
+        self.items_found_slot.drain();
     }
 
     /// Apply persisted toolbar settings after construction.
@@ -611,10 +690,24 @@ impl CharactersPanel {
         self.show_belt = settings.show_belt;
 
         // Stats-page layout: restore only when the persisted vectors match the
-        // current block/category counts (guards against schema drift).
+        // current block/category counts. Older 7-block / 6-category layouts are
+        // upgraded by inserting ITEMS FOUND directly under STATISTICS.
         if let Some(order) = &settings.stats_block_order {
             if order.len() == STATS_BLOCK_COUNT && order.iter().all(|&i| i < STATS_BLOCK_COUNT) {
                 for (dst, &src) in self.stats_block_order.iter_mut().zip(order.iter()) {
+                    *dst = src;
+                }
+            } else if order.len() + 1 == STATS_BLOCK_COUNT
+                && order.iter().all(|&i| i < STATS_BLOCK_COUNT - 1)
+            {
+                let mut upgraded: Vec<usize> = order.clone();
+                let insert_at = upgraded
+                    .iter()
+                    .position(|&b| b == STATS_BLOCK_STATISTICS)
+                    .map(|p| p + 1)
+                    .unwrap_or(upgraded.len());
+                upgraded.insert(insert_at, STATS_BLOCK_ITEMS);
+                for (dst, &src) in self.stats_block_order.iter_mut().zip(upgraded.iter()) {
                     *dst = src;
                 }
             }
@@ -624,6 +717,12 @@ impl CharactersPanel {
                 for (dst, &src) in self.stats_block_column.iter_mut().zip(cols.iter()) {
                     *dst = src;
                 }
+            } else if cols.len() + 1 == STATS_BLOCK_COUNT {
+                let mut upgraded = cols.clone();
+                upgraded.push(cols.get(STATS_BLOCK_STATISTICS).copied().unwrap_or(0));
+                for (dst, &src) in self.stats_block_column.iter_mut().zip(upgraded.iter()) {
+                    *dst = src;
+                }
             }
         }
         if let Some(vis) = &settings.stats_category_visible {
@@ -631,6 +730,11 @@ impl CharactersPanel {
                 for (dst, &src) in self.category_visible.iter_mut().zip(vis.iter()) {
                     *dst = src;
                 }
+            } else if vis.len() + 1 == CAT_COUNT {
+                for (dst, &src) in self.category_visible.iter_mut().zip(vis.iter()) {
+                    *dst = src;
+                }
+                self.category_visible[CAT_ITEMS] = true;
             }
         }
         if let Some(key) = &settings.stats_dungeon_sort {
@@ -754,25 +858,88 @@ impl CharactersPanel {
         Some(secs.saturating_sub(elapsed))
     }
 
-    /// Build the Current-Character widget data for `char_id`: the (dyed) sprite
-    /// id + dye textures, a display label, the derived Attributes readout, and
-    /// the live loot-boost / crucible context for its Bonuses section. Returns
-    /// `None` when the character isn't in the cache.
-    pub fn current_char_widget(&self, char_id: i32, is_live: bool) -> Option<CurrentCharWidget> {
-        let char = self.cache.find_any_character(char_id)?.clone();
-        let derived = derived_stats::compute(&char, &self.cache);
+    /// Create a new characters panel from a standalone `CharacterCache`.
+    pub fn with_cache(cache: CharacterCache) -> Self {
+        let mut acct = realmhound_core::vault::AccountData::new();
+        acct.characters = std::sync::Arc::new(cache);
+        Self::with_account_data(std::sync::Arc::new(acct))
+    }
+
+    /// Lightweight data for rendering the closed Current-Character widget chip
+    /// without cloning `CachedCharacter` or computing `derived_stats`/`PCStats`.
+    pub fn current_char_chip(&self, char_id: i32) -> Option<CurrentCharChip<'_>> {
+        let cache = &self.account_data.characters;
+        let char = cache.find_any_character(char_id)?;
         let sprite_id = if char.skin > 0 {
             char.skin
         } else {
             char.class_id as i32
         };
-        let label = self
-            .cache
+        let label = match cache.get_label(char_id) {
+            Some(s) => std::borrow::Cow::Owned(truncate_label(s.to_string())),
+            None => std::borrow::Cow::Borrowed(char.class_name()),
+        };
+        Some(CurrentCharChip {
+            sprite_id,
+            tex1: char.tex1,
+            tex2: char.tex2,
+            label,
+            seasonal: char.seasonal,
+            crucible: char.crucible_active,
+            blood_ritual: cache.blood_ritual_for_char(char.char_id).is_some(),
+        })
+    }
+
+    /// Lazily compute (and memoize) the full Attributes hover payload for the
+    /// Current-Character widget. Only called while the hover popup is open.
+    pub fn current_char_hover(
+        &mut self,
+        char_id: i32,
+        is_live: bool,
+        char_view_gen: u64,
+    ) -> Option<std::sync::Arc<CurrentCharWidget>> {
+        let loot_boost_active = self.loot_boost_by_char.get(&char_id).copied().unwrap_or(0) > 0;
+        let accel_sec = (!self.account_data.characters.account_accelerators.is_empty())
+            .then(|| chrono::Utc::now().timestamp());
+        let key = (
+            char_id,
+            char_view_gen,
+            is_live,
+            loot_boost_active,
+            accel_sec,
+        );
+        if let Some(memo) = &self.hover_memo {
+            if memo.key == key {
+                return Some(std::sync::Arc::clone(&memo.widget));
+            }
+        }
+        let widget = std::sync::Arc::new(self.current_char_widget(char_id, is_live)?);
+        self.hover_memo = Some(CurrentCharHoverMemo {
+            key,
+            widget: std::sync::Arc::clone(&widget),
+        });
+        Some(widget)
+    }
+
+    /// Build the Current-Character widget data for `char_id`: the (dyed) sprite
+    /// id + dye textures, a display label, the derived Attributes readout, and
+    /// the live loot-boost / crucible context for its Bonuses section. Returns
+    /// `None` when the character isn't in the cache.
+    pub fn current_char_widget(&self, char_id: i32, is_live: bool) -> Option<CurrentCharWidget> {
+        let cache = &self.account_data.characters;
+        let char = cache.find_any_character(char_id)?.clone();
+        let derived = derived_stats::compute(&char, cache);
+        let sprite_id = if char.skin > 0 {
+            char.skin
+        } else {
+            char.class_id as i32
+        };
+        let label = cache
             .get_label(char_id)
             .map(|s| truncate_label(s.to_string()))
             .unwrap_or_else(|| char.class_name().to_string());
         let loot_boost_active = self.loot_boost_by_char.get(&char_id).copied().unwrap_or(0) > 0;
-        let bonus = derived_stats::build_context(&char, &self.cache, loot_boost_active, is_live);
+        let bonus = derived_stats::build_context(&char, cache, loot_boost_active, is_live);
         let class_name = char.class_name();
         let stats = decode_pcstats(&char.pc_stats_raw);
         let fame_on_death: Option<i64> = if char.is_dead && char.death_fame > 0 {
@@ -819,10 +986,6 @@ impl CharactersPanel {
             fame_on_death,
         };
         Some(CurrentCharWidget {
-            sprite_id,
-            tex1: char.tex1,
-            tex2: char.tex2,
-            label,
             derived,
             maxed: char.maxed_flags(),
             bonus,
@@ -844,12 +1007,14 @@ impl CharactersPanel {
         self.stats_show_breakdown
     }
 
-    /// Resync this mirror panel from the processor-owned canonical cache.
-    ///
-    /// Replaces the display cache, live-character highlight, and exaltation
-    /// stats from the snapshot, then recomputes tab counts. Does not mark the
-    /// cache dirty (the processor owns persistence).
-    pub fn sync_from(&mut self, cache: &CharacterCache, live_char_id: Option<i32>) {
+    /// Resync this mirror panel from the processor-owned canonical `Arc<AccountData>`
+    /// (zero-copy pointer swap). Does not mark the cache dirty (the processor
+    /// owns persistence).
+    pub fn sync_from_account(
+        &mut self,
+        account_data: std::sync::Arc<realmhound_core::vault::AccountData>,
+        live_char_id: Option<i32>,
+    ) {
         // Commit the outgoing character's displayed countdown before the live id
         // changes. Otherwise `loot_boost_remaining` stops subtracting elapsed time
         // and the card snaps back to the server's last report (600 -> 570 -> 600).
@@ -860,19 +1025,20 @@ impl CharactersPanel {
             self.loot_boost_at
                 .insert(previous, std::time::Instant::now());
         }
-        self.cache = cache.clone();
-        self.exaltation_stats = cache.exaltation_stats.clone();
+        self.account_data = account_data;
         self.live_char_id = live_char_id;
-        self.cached_regular_count = self.cache.characters.iter().filter(|c| !c.seasonal).count();
-        self.cached_seasonal_count = self.cache.characters.iter().filter(|c| c.seasonal).count();
-        self.cached_dead_count = self.cache.dead_characters.len();
+        let cache = &self.account_data.characters;
+        self.cached_regular_count = cache.characters.iter().filter(|c| !c.seasonal).count();
+        self.cached_seasonal_count = cache.characters.iter().filter(|c| c.seasonal).count();
+        self.cached_dead_count = cache.dead_characters.len();
     }
 
     /// Recompute cached tab counts. Call after adding/removing characters.
     fn recompute_tab_counts(&mut self) {
-        self.cached_regular_count = self.cache.characters.iter().filter(|c| !c.seasonal).count();
-        self.cached_seasonal_count = self.cache.characters.iter().filter(|c| c.seasonal).count();
-        self.cached_dead_count = self.cache.dead_characters.len();
+        let cache = &self.account_data.characters;
+        self.cached_regular_count = cache.characters.iter().filter(|c| !c.seasonal).count();
+        self.cached_seasonal_count = cache.characters.iter().filter(|c| c.seasonal).count();
+        self.cached_dead_count = cache.dead_characters.len();
         self.needs_save = true;
     }
 
@@ -885,9 +1051,38 @@ impl CharactersPanel {
 
     /// Remove a dead character from the cache.
     pub fn remove_character(&mut self, char_id: i32) {
-        self.cache.remove_character(char_id);
+        if self.context_menu_char_id == Some(char_id) {
+            self.close_character_context_menu();
+        }
+        std::sync::Arc::make_mut(&mut self.account_data)
+            .characters_mut()
+            .remove_character(char_id);
         self.recompute_tab_counts();
         self.pending_edits.push(AppAction::RemoveCharacter(char_id));
+    }
+
+    fn close_character_context_menu(&mut self) {
+        self.context_menu_char_id = None;
+        self.context_menu_anchor = None;
+    }
+
+    fn open_character_context_menu_at_pointer(&mut self, char_id: i32, pos: egui::Pos2) {
+        self.context_menu_char_id = Some(char_id);
+        self.context_menu_anchor = Some(CharacterContextMenuAnchor::Pointer(pos));
+    }
+
+    fn toggle_character_context_menu_from_button(&mut self, char_id: i32, pos: egui::Pos2) {
+        if self.context_menu_char_id == Some(char_id)
+            && matches!(
+                self.context_menu_anchor,
+                Some(CharacterContextMenuAnchor::Button(_))
+            )
+        {
+            self.close_character_context_menu();
+        } else {
+            self.context_menu_char_id = Some(char_id);
+            self.context_menu_anchor = Some(CharacterContextMenuAnchor::Button(pos));
+        }
     }
 
     /// Check for completed API fetch.
@@ -899,47 +1094,58 @@ impl CharactersPanel {
         if let Some(rx) = &self.api_result_rx {
             match rx.try_recv() {
                 Ok(Ok(account_data)) => {
-                    tracing::info!(
+                    tracing::debug!(
                         "[CHARACTERS] Loaded {} characters from API, {} exaltation classes",
                         account_data.characters.len(),
                         account_data.exaltation_stats.len()
                     );
-                    let applied = self.cache.update_from_api(
+                    let cache = std::sync::Arc::make_mut(&mut self.account_data).characters_mut();
+                    let applied = cache.update_from_api_quiet(
                         &account_data.characters,
                         account_data.account_id.as_deref(),
                     );
-                    if applied {
-                        // Store exaltation stats for display in stats panel
-                        self.exaltation_stats = account_data.exaltation_stats.clone();
-                        // Also persist to cache for next app startup
-                        self.cache.exaltation_stats = account_data.exaltation_stats.clone();
-                        // Account-wide accelerators (dust boost) from char/list.
-                        self.cache.account_accelerators = account_data.accelerators.clone();
-                        // Seed each card's loot-boost from the API snapshot. Live
-                        // packets override the playing character afterwards.
-                        for c in &account_data.characters {
-                            match c.loot_boost_secs {
-                                Some(secs) => {
-                                    self.loot_boost_by_char.insert(c.char_id, secs);
-                                    self.loot_boost_at
-                                        .insert(c.char_id, std::time::Instant::now());
-                                    if let Some(cached) = self.cache.find_character_mut(c.char_id) {
-                                        cached.loot_boost_secs = Some(secs);
-                                    }
+                    if !applied {
+                        match (
+                            cache.owner_account_id.as_deref(),
+                            account_data.account_id.as_deref(),
+                        ) {
+                            (Some(owner), Some(incoming)) => tracing::warn!(
+                                "[CHARACTERS] API result rejected (different account owner={}, incoming={}); display left unchanged.",
+                                realmhound_core::logging::mask_account_id(owner),
+                                realmhound_core::logging::mask_account_id(incoming)
+                            ),
+                            _ => tracing::warn!(
+                                "[CHARACTERS] API result rejected (different account); display left unchanged."
+                            ),
+                        }
+                        self.fetch_state = CharactersFetchState::Idle;
+                        self.api_result_rx = None;
+                        return None;
+                    }
+                    // Also persist to cache for next app startup
+                    cache.exaltation_stats = account_data.exaltation_stats.clone();
+                    // Account-wide accelerators (dust boost) from char/list.
+                    cache.account_accelerators = account_data.accelerators.clone();
+                    // Seed each card's loot-boost from the API snapshot. Live
+                    // packets override the playing character afterwards.
+                    for c in &account_data.characters {
+                        match c.loot_boost_secs {
+                            Some(secs) => {
+                                self.loot_boost_by_char.insert(c.char_id, secs);
+                                self.loot_boost_at
+                                    .insert(c.char_id, std::time::Instant::now());
+                                if let Some(cached) = cache.find_character_mut(c.char_id) {
+                                    cached.loot_boost_secs = Some(secs);
                                 }
-                                None => {
-                                    self.loot_boost_by_char.remove(&c.char_id);
-                                    self.loot_boost_at.remove(&c.char_id);
-                                    if let Some(cached) = self.cache.find_character_mut(c.char_id) {
-                                        cached.loot_boost_secs = None;
-                                    }
+                            }
+                            None => {
+                                self.loot_boost_by_char.remove(&c.char_id);
+                                self.loot_boost_at.remove(&c.char_id);
+                                if let Some(cached) = cache.find_character_mut(c.char_id) {
+                                    cached.loot_boost_secs = None;
                                 }
                             }
                         }
-                    } else {
-                        tracing::warn!(
-                            "[CHARACTERS] API result rejected (different account); display left unchanged."
-                        );
                     }
                     self.recompute_tab_counts();
                     self.fetch_state = CharactersFetchState::Idle;
@@ -1066,13 +1272,15 @@ impl CharactersPanel {
         access_token: &Option<String>,
         sprite_renderer: &mut SpriteRenderer,
         shadcn: &Shadcn,
+        image_clip: &mut crate::image_clip::ImageClipController,
+        loot_database: Option<&LootDatabase>,
     ) -> Option<CharacterAction> {
         // API results are polled at the App level (forwarded to the processor),
         // so the panel must not consume them here.
 
         // If viewing stats for a character, show full-panel stats view
         if self.viewing_stats_for.is_some() {
-            self.render_stats_view(ui, sprite_renderer, shadcn);
+            self.render_stats_view(ui, sprite_renderer, shadcn, image_clip, loot_database);
             return self.pending_action.take();
         }
 
@@ -1226,7 +1434,7 @@ impl CharactersPanel {
         // character data exists at all.
         if self.active_tab == CharacterTab::Graveyard {
             self.render_character_grid(ui, sprite_renderer, shadcn);
-        } else if self.cache.characters.is_empty() {
+        } else if self.account_data.characters.characters.is_empty() {
             self.render_empty_state(ui, access_token);
         } else {
             self.render_character_grid(ui, sprite_renderer, shadcn);
@@ -1269,6 +1477,27 @@ impl CharactersPanel {
 
     /// Sort a character list in place for the given [`CharacterSort`] mode.
     /// `Custom` preserves the incoming (drag) order.
+    fn sort_character_refs(chars: &mut [&CachedCharacter], mode: CharacterSort) {
+        match mode {
+            CharacterSort::Custom => {}
+            CharacterSort::FameDesc => chars.sort_by(|a, b| b.fame.cmp(&a.fame)),
+            CharacterSort::FameAsc => chars.sort_by(|a, b| a.fame.cmp(&b.fame)),
+            CharacterSort::MaxedDesc => {
+                chars.sort_by(|a, b| b.maxed_count.cmp(&a.maxed_count).then(b.fame.cmp(&a.fame)))
+            }
+            CharacterSort::MaxedAsc => {
+                chars.sort_by(|a, b| a.maxed_count.cmp(&b.maxed_count).then(a.fame.cmp(&b.fame)))
+            }
+            CharacterSort::Class => chars.sort_by(|a, b| {
+                a.class_name()
+                    .cmp(b.class_name())
+                    .then(a.char_id.cmp(&b.char_id))
+            }),
+            CharacterSort::IdAsc => chars.sort_by(|a, b| a.char_id.cmp(&b.char_id)),
+            CharacterSort::IdDesc => chars.sort_by(|a, b| b.char_id.cmp(&a.char_id)),
+        }
+    }
+
     fn sort_characters(chars: &mut [CachedCharacter], mode: CharacterSort) {
         match mode {
             CharacterSort::Custom => {}
@@ -1305,7 +1534,8 @@ impl CharactersPanel {
         if !id_q.is_empty() && char.char_id.to_string().contains(id_q) {
             return true;
         }
-        self.cache
+        self.account_data
+            .characters
             .get_label(char.char_id)
             .map(|l| l.to_lowercase().contains(&q))
             .unwrap_or(false)
@@ -1315,19 +1545,22 @@ impl CharactersPanel {
     fn tab_match_count(&self, tab: CharacterTab, query: &str) -> usize {
         match tab {
             CharacterTab::Graveyard => self
-                .cache
+                .account_data
+                .characters
                 .get_dead_characters()
                 .iter()
                 .filter(|c| self.char_matches_search(c, query))
                 .count(),
             CharacterTab::Seasonal => self
-                .cache
+                .account_data
+                .characters
                 .get_sorted_characters(true)
                 .iter()
                 .filter(|c| self.char_matches_search(c, query))
                 .count(),
             CharacterTab::Regular => self
-                .cache
+                .account_data
+                .characters
                 .get_sorted_characters(false)
                 .iter()
                 .filter(|c| self.char_matches_search(c, query))
@@ -1366,10 +1599,11 @@ impl CharactersPanel {
             out.iter().any(|e| e.text().eq_ignore_ascii_case(s))
         };
         let all = self
-            .cache
+            .account_data
+            .characters
             .characters
             .iter()
-            .chain(self.cache.dead_characters.iter());
+            .chain(self.account_data.characters.dead_characters.iter());
         for char in all {
             if out.len() >= 8 {
                 break;
@@ -1397,7 +1631,7 @@ impl CharactersPanel {
                     tex2: char.tex2,
                 });
             }
-            if let Some(label) = self.cache.get_label(char.char_id) {
+            if let Some(label) = self.account_data.characters.get_label(char.char_id) {
                 if label.to_lowercase().contains(&q) && !seen(&out, label) {
                     out.push(SearchSuggestion::Character {
                         text: label.to_string(),
@@ -1556,24 +1790,24 @@ impl CharactersPanel {
         shadcn: &Shadcn,
     ) {
         let is_graveyard = self.active_tab == CharacterTab::Graveyard;
+        let account_data = std::sync::Arc::clone(&self.account_data);
 
-        // Get characters for the active tab.
-        let mut characters: Vec<CachedCharacter> = if is_graveyard {
-            let mut chars: Vec<CachedCharacter> =
-                self.cache.get_dead_characters().iter().cloned().collect();
-            Self::sort_characters(&mut chars, self.sort_mode);
+        // Borrow characters for the active tab without deep-cloning every frame.
+        let mut characters: Vec<&CachedCharacter> = if is_graveyard {
+            let mut chars: Vec<&CachedCharacter> = account_data
+                .characters
+                .get_dead_characters()
+                .iter()
+                .collect();
+            Self::sort_character_refs(&mut chars, self.sort_mode);
             chars
         } else {
             let show_seasonal = matches!(self.active_tab, CharacterTab::Seasonal);
             // Custom mode uses the persisted drag order; every other mode sorts
-            // a fresh copy of the tab's characters.
-            let mut chars: Vec<CachedCharacter> = self
-                .cache
-                .get_sorted_characters(show_seasonal)
-                .iter()
-                .map(|c| (*c).clone())
-                .collect();
-            Self::sort_characters(&mut chars, self.sort_mode);
+            // a fresh reference list of the tab's characters.
+            let mut chars: Vec<&CachedCharacter> =
+                account_data.characters.get_sorted_characters(show_seasonal);
+            Self::sort_character_refs(&mut chars, self.sort_mode);
             chars
         };
         // Apply the toolbar search filter (class / ID / label).
@@ -1652,29 +1886,116 @@ impl CharactersPanel {
                     ui.scroll_with_delta(egui::vec2(0.0, wheel));
                 }
             }
-            // Use horizontal_wrapped for automatic line-breaking of cards.
-            // This respects the available width and wraps cards to the next row.
-            ui.horizontal_wrapped(|ui| {
-                // Set spacing between cards
-                ui.spacing_mut().item_spacing = egui::vec2(CARD_SPACING, CARD_SPACING);
-                // Align cards to top so varying heights don't misalign
-                ui.style_mut().spacing.item_spacing.y = CARD_SPACING;
+            if is_dragging {
+                // During drag-and-drop, render via horizontal_wrapped so every
+                // card reports its exact rect for drop-index calculation.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(CARD_SPACING, CARD_SPACING);
+                    ui.style_mut().spacing.item_spacing.y = CARD_SPACING;
 
-                for (index, char) in characters.iter().enumerate() {
-                    let card_rect = self.render_character_card_draggable(
-                        ui,
-                        char,
-                        index,
-                        is_graveyard,
-                        sprite_renderer,
-                        shadcn,
-                    );
-                    // Only track rects when dragging to avoid per-frame allocations
-                    if is_dragging {
+                    for (index, char) in characters.iter().enumerate() {
+                        let card_rect = self.render_character_card_draggable(
+                            ui,
+                            char,
+                            index,
+                            is_graveyard,
+                            sprite_renderer,
+                            shadcn,
+                        );
                         card_rects.push((char.char_id, card_rect));
                     }
-                }
-            });
+                });
+            } else {
+                // Clip-rect virtualized rows: only allocate/render visible rows
+                // of character cards instead of laying out all 50-100+ cards.
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    let card_outer_w = self.last_card_width.max(DEFAULT_CARD_OUTER_WIDTH);
+                    let avail_w = ui.available_width().max(card_outer_w);
+                    let cols = ((avail_w + CARD_SPACING) / (card_outer_w + CARD_SPACING))
+                        .floor()
+                        .max(1.0) as usize;
+                    let total_rows = characters.len().div_ceil(cols);
+                    let row_h = self.last_card_row_height.max(120.0);
+                    let row_pitch = row_h + CARD_SPACING;
+
+                    let top_y = ui.cursor().top();
+                    let clip = ui.clip_rect();
+                    // Pad by 1 row above/below so slightly taller rows never pop in.
+                    let first_row = (((clip.min.y - top_y) / row_pitch).floor().max(0.0) as usize)
+                        .saturating_sub(1)
+                        .min(total_rows);
+                    let last_row = ((((clip.max.y - top_y) / row_pitch).ceil().max(0.0) as usize)
+                        + 1)
+                    .min(total_rows);
+
+                    if first_row > 0 {
+                        let lead = if first_row < total_rows {
+                            first_row as f32 * row_pitch
+                        } else {
+                            first_row as f32 * row_pitch - CARD_SPACING
+                        };
+                        ui.add_space(lead);
+                    }
+
+                    let mut measured_row_h: Option<f32> = None;
+                    let mut measured_card_w: Option<f32> = None;
+                    for row in first_row..last_row {
+                        let row_start = row * cols;
+                        let row_end = (row_start + cols).min(characters.len());
+                        let mut row_max_h = 0.0f32;
+                        ui.horizontal_top(|ui| {
+                            // Restore card-local spacing so the outer row container's
+                            // zero vertical spacing does not leak into card contents
+                            // (matching the drag fallback's `CARD_SPACING` geometry).
+                            ui.spacing_mut().item_spacing = egui::vec2(CARD_SPACING, CARD_SPACING);
+                            for (offset, char) in characters[row_start..row_end].iter().enumerate()
+                            {
+                                let card_rect = self.render_character_card_draggable(
+                                    ui,
+                                    char,
+                                    row_start + offset,
+                                    is_graveyard,
+                                    sprite_renderer,
+                                    shadcn,
+                                );
+                                row_max_h = row_max_h.max(card_rect.height());
+                                measured_card_w = Some(
+                                    measured_card_w
+                                        .map_or(card_rect.width(), |w| w.max(card_rect.width())),
+                                );
+                            }
+                        });
+                        if row_max_h > 0.0 {
+                            measured_row_h =
+                                Some(measured_row_h.map_or(row_max_h, |h| h.max(row_max_h)));
+                        }
+                        if row + 1 < last_row {
+                            ui.add_space(CARD_SPACING);
+                        }
+                    }
+                    if let Some(h) = measured_row_h {
+                        self.last_card_row_height = h;
+                    }
+                    if let Some(w) = measured_card_w {
+                        if (w - self.last_card_width).abs() > 0.5 {
+                            self.last_card_width = w;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+
+                    let trailing_rows = total_rows.saturating_sub(last_row);
+                    if trailing_rows > 0 {
+                        let gap = if last_row > first_row {
+                            CARD_SPACING
+                        } else {
+                            0.0
+                        };
+                        ui.add_space(trailing_rows as f32 * row_pitch - CARD_SPACING + gap);
+                    }
+                });
+            }
 
             // Draw drop indicator line if dragging
             if let Some((dragging_id, pointer_pos)) = current_drop_target {
@@ -1756,7 +2077,8 @@ impl CharactersPanel {
             if ui.input(|i| i.pointer.any_released()) {
                 // Use the already computed drop target
                 if let Some(target_index) = self.drop_target_index {
-                    self.cache
+                    std::sync::Arc::make_mut(&mut self.account_data)
+                        .characters_mut()
                         .move_character(dragging_id, target_index, show_seasonal);
                     self.mark_needs_save();
                     self.pending_edits.push(AppAction::MoveCharacter {
@@ -1859,14 +2181,16 @@ impl CharactersPanel {
         let is_drop_target = self.drop_target_index == Some(index);
         // Clone the label to avoid borrow conflict
         let custom_label = self
-            .cache
+            .account_data
+            .characters
             .get_label(char.char_id)
             .map(|s| truncate_label(s.to_string()));
         // Look up the equipped pet (name + sprite) for the header line.
         // Use the sprite/object name (as the Vault Pet Inventories section does)
         // rather than the raw API pet name, which can be wrong.
         let pet_info: Option<(String, i32)> = char.pet_instance_id.and_then(|id| {
-            self.cache
+            self.account_data
+                .characters
                 .resolve_pet_identity(id, char.seasonal)
                 .map(|pet| {
                     let sprite = if pet.skin > 0 { pet.skin } else { pet.pet_type };
@@ -1963,8 +2287,12 @@ impl CharactersPanel {
                                 .with_stat_display(stat_display)
                                 .with_pet(pet_info.clone())
                                 .with_loot_boost(self.loot_boost_remaining(char.char_id))
+                                .with_loot_boost_paused(self.loot_boost_paused)
                                 .with_blood_ritual(
-                                    self.cache.blood_ritual_for_char(char.char_id).is_some(),
+                                    self.account_data
+                                        .characters
+                                        .blood_ritual_for_char(char.char_id)
+                                        .is_some(),
                                 )
                                 .with_sections(show_inv, show_bp, show_ext, show_belt);
                             widget.render(
@@ -1981,17 +2309,40 @@ impl CharactersPanel {
 
         let card_rect = frame_response.response.rect;
 
+        // Top-right `...` menu button: fixed relative to the card and painted
+        // above the card content. The header reserves its width in the top row
+        // so it never covers the name or LIVE/DEAD badges.
+        let menu_button_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                card_rect.right() - CARD_MENU_BUTTON_INSET - CARD_MENU_BUTTON_SIZE.x,
+                card_rect.top() + CARD_MENU_BUTTON_INSET,
+            ),
+            CARD_MENU_BUTTON_SIZE,
+        );
+        let mut menu_button_ui =
+            ui.new_child(egui::UiBuilder::new().max_rect(menu_button_rect).layout(
+                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+            ));
+        let menu_button_resp = shadcn.btn_small(&mut menu_button_ui, RichText::new("...").small());
+        let menu_button_clicked = menu_button_resp.clicked();
+
         // Handle drag interaction manually (left-click only)
         // Check if primary button is down and we're over this card
         // Don't use ui.interact() as it would block hover events for inner item tooltips
         let pointer_over_card = ui.rect_contains_pointer(card_rect);
+        let pointer_over_menu_button = ui.rect_contains_pointer(menu_button_rect);
         // Dragging only applies in Custom sort mode outside the Graveyard tab.
         let drag_enabled = !is_graveyard && self.sort_mode.allows_drag();
-        // Show a move cursor on hover to signal the card can be dragged.
-        if drag_enabled && pointer_over_card {
+        // Show a move cursor on hover to signal the card can be dragged, except
+        // over the menu button which has its own clickable affordance.
+        if drag_enabled && pointer_over_card && !pointer_over_menu_button {
             ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Move);
         }
-        if drag_enabled && pointer_over_card && ui.input(|i| i.pointer.primary_down()) {
+        if drag_enabled
+            && pointer_over_card
+            && !pointer_over_menu_button
+            && ui.input(|i| i.pointer.primary_down())
+        {
             // Start drag if not already dragging and mouse has moved
             if self.dragging_char_id.is_none() {
                 let drag_delta = ui.input(|i| i.pointer.delta());
@@ -2001,17 +2352,31 @@ impl CharactersPanel {
             }
         }
 
-        // Right-click context menu - show at click position
+        // Right-click context menu - show at click position and override any
+        // button-opened menu. The `...` button opens the same menu at the same
+        // cursor position and toggles closed on a second click.
         let right_clicked = pointer_over_card && ui.input(|i| i.pointer.secondary_clicked());
-
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         if right_clicked {
-            self.context_menu_pos = ui.input(|i| i.pointer.hover_pos());
-            self.context_menu_char_id = Some(char_id);
+            let pos = pointer_pos.unwrap_or(card_rect.center());
+            self.open_character_context_menu_at_pointer(char_id, pos);
+        } else if menu_button_clicked {
+            let pos = pointer_pos.unwrap_or_else(|| menu_button_rect.center());
+            self.toggle_character_context_menu_from_button(char_id, pos);
+        }
+
+        // The menu opens at the cursor on top of the button; suppress the
+        // button's tooltip while its menu is open so the two never overlap.
+        if self.context_menu_char_id != Some(char_id) {
+            menu_button_resp.hover_tip("Character actions");
         }
 
         // Show popup if this card's menu is open
         if self.context_menu_char_id == Some(char_id) {
-            let menu_pos = self.context_menu_pos.unwrap_or(card_rect.center());
+            let menu_pos = self
+                .context_menu_anchor
+                .map(character_context_menu_pos)
+                .unwrap_or_else(|| card_rect.center());
             let popup_id = ui.id().with(("char_context_menu", char_id));
 
             let area_resp = egui::Area::new(popup_id)
@@ -2022,13 +2387,13 @@ impl CharactersPanel {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         // Constrain popup to fixed width to prevent stretching
                         ui.allocate_ui_with_layout(
-                            egui::vec2(180.0, 0.0),
+                            egui::vec2(CONTEXT_MENU_WIDTH, 0.0),
                             egui::Layout::top_down(egui::Align::LEFT),
                             |ui| {
                                 if shadcn.btn(ui, "📊 View Stats").clicked() {
                                     self.viewing_stats_for = Some(char_id);
                                     self.stats_modal_opened_frame = ui.ctx().cumulative_frame_nr();
-                                    self.context_menu_char_id = None;
+                                    self.close_character_context_menu();
                                 }
                                 if shadcn.btn(ui, "📦 View Loot").clicked() {
                                     let char_name =
@@ -2036,14 +2401,14 @@ impl CharactersPanel {
                                     self.pending_action = Some(CharacterAction::ViewLoot(
                                         char_id, char_name, icon_id,
                                     ));
-                                    self.context_menu_char_id = None;
+                                    self.close_character_context_menu();
                                 }
                                 if shadcn.btn(ui, "⚔ View boss fights").clicked() {
                                     let char_name =
                                         custom_label.clone().unwrap_or(class_name.clone());
                                     self.pending_action =
                                         Some(CharacterAction::ViewFights(char_id, char_name));
-                                    self.context_menu_char_id = None;
+                                    self.close_character_context_menu();
                                 }
                                 if shadcn.btn(ui, "✏ Edit Label").clicked() {
                                     self.editing_label = Some(char_id);
@@ -2051,13 +2416,13 @@ impl CharactersPanel {
                                     self.label_dialog_focus = true;
                                     self.label_edit_buffer =
                                         custom_label.clone().unwrap_or(class_name.clone());
-                                    self.context_menu_char_id = None;
+                                    self.close_character_context_menu();
                                 }
                                 if char.is_dead {
                                     ui.separator();
                                     if shadcn.btn(ui, "💀 Remove Dead Character").clicked() {
                                         self.remove_character(char_id);
-                                        self.context_menu_char_id = None;
+                                        self.close_character_context_menu();
                                     }
                                 }
                             },
@@ -2065,13 +2430,15 @@ impl CharactersPanel {
                     });
                 });
 
-            // Close when clicking outside the popup area
+            // Close when clicking outside the popup area. Do not treat a press
+            // on this card's `...` button as an outside click: its release
+            // toggles the menu closed. A right-click always takes precedence.
             let popup_rect = area_resp.response.rect;
             if ui.input(|i| i.pointer.any_pressed()) && !right_clicked {
                 let pointer_pos = ui.input(|i| i.pointer.hover_pos());
                 if let Some(pos) = pointer_pos {
-                    if !popup_rect.contains(pos) {
-                        self.context_menu_char_id = None;
+                    if !popup_rect.contains(pos) && !menu_button_rect.contains(pos) {
+                        self.close_character_context_menu();
                     }
                 }
             }
@@ -2086,21 +2453,56 @@ impl CharactersPanel {
         ui: &mut egui::Ui,
         sprite_renderer: &mut SpriteRenderer,
         shadcn: &Shadcn,
+        image_clip: &mut crate::image_clip::ImageClipController,
+        loot_database: Option<&LootDatabase>,
     ) {
-        let Some(char_id) = self.viewing_stats_for else {
+        self.render_stats_view_with_clip(
+            ui,
+            sprite_renderer,
+            shadcn,
+            image_clip,
+            None,
+            loot_database,
+        );
+    }
+
+    fn render_stats_view_with_clip(
+        &mut self,
+        ui: &mut egui::Ui,
+        sprite_renderer: &mut SpriteRenderer,
+        shadcn: &Shadcn,
+        image_clip: &mut crate::image_clip::ImageClipController,
+        mut clip: Option<&mut crate::image_clip::ClipRenderState>,
+        loot_database: Option<&LootDatabase>,
+    ) {
+        let clip_mode = clip.is_some();
+        let clip_char_id = clip.as_ref().and_then(|clip| match &clip.target {
+            crate::image_clip::ClipTarget::CharacterStats { char_id } => Some(*char_id),
+            _ => None,
+        });
+        let Some(char_id) = clip_char_id.or(self.viewing_stats_for) else {
             return;
         };
 
         // Find the character (living or dead, so graveyard chars resolve too)
-        let char_data = self.cache.find_any_character(char_id).cloned();
+        let char_data = self
+            .account_data
+            .characters
+            .find_any_character(char_id)
+            .cloned();
         let Some(char) = char_data else {
-            self.viewing_stats_for = None;
+            if !clip_mode {
+                self.viewing_stats_for = None;
+            }
             return;
         };
 
+        let items_found = self.load_items_found(ui.ctx(), loot_database, char_id, clip_mode);
+
         // Get custom label
         let custom_label = self
-            .cache
+            .account_data
+            .characters
             .get_label(char_id)
             .map(|s| truncate_label(s.to_string()));
 
@@ -2205,6 +2607,17 @@ impl CharactersPanel {
                         "Show the Gear / Exalts / Crucible columns in ATTRIBUTES. \
                          Off shows only the total stat values.",
                     );
+
+                if !clip_mode {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    crate::image_clip::clip_button_labeled(
+                        ui,
+                        crate::image_clip::ClipTarget::CharacterStats { char_id },
+                        image_clip,
+                    );
+                }
             });
         });
         if nav_back {
@@ -2244,12 +2657,12 @@ impl CharactersPanel {
 
         // Theoretical stats are derived from equipped gear + enchants + pet and
         // don't depend on pc_stats, so compute once per frame regardless.
-        let derived = derived_stats::compute(&char, &self.cache);
+        let derived = derived_stats::compute(&char, &self.account_data.characters);
         // The stats page is an explicit view of a chosen character, so it always
         // renders fully (the dim + "log in" note is a widget-only stale state).
         let ctx = derived_stats::build_context(
             &char,
-            &self.cache,
+            &self.account_data.characters,
             self.loot_boost_by_char
                 .get(&char.char_id)
                 .copied()
@@ -2339,23 +2752,44 @@ impl CharactersPanel {
             .map(|b| self.stats_block_column[b] + 1)
             .max()
             .unwrap_or(0);
-        let displayed_cols = fit_cols.max(used_cols + 1);
+        let displayed_cols = if clip_mode {
+            used_cols.max(1)
+        } else {
+            fit_cols.max(used_cols + 1)
+        };
         let mut new_widths = self.stats_block_widths;
         // Rendered card rects (block, rect) and per-column rects for drag/drop.
         let mut block_rects: Vec<(usize, egui::Rect)> = Vec::new();
         let mut col_rects: Vec<egui::Rect> = Vec::new();
 
-        ScrollArea::both()
-            .id_salt(("stats_view_scroll", self.stats_modal_opened_frame))
-            .max_height(available_height)
-            .auto_shrink([false, true])
-            .scroll_source(egui::containers::scroll_area::ScrollSource {
-                drag: false,
-                ..egui::containers::scroll_area::ScrollSource::ALL
-            })
+        let clip_offset = clip
+            .as_ref()
+            .map(|clip| clip.offset)
+            .unwrap_or(egui::Vec2::ZERO);
+        let scroll_area = if clip_mode {
+            ScrollArea::both()
+                .id_salt("image_clip_stats_scroll")
+                .max_height(available_height)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .scroll_offset(clip_offset)
+        } else {
+            ScrollArea::both()
+                .id_salt(("stats_view_scroll", self.stats_modal_opened_frame))
+                .max_height(available_height)
+                .auto_shrink([false, true])
+                .scroll_source(egui::containers::scroll_area::ScrollSource {
+                    drag: false,
+                    ..egui::containers::scroll_area::ScrollSource::ALL
+                })
+        };
+        let scroll_out = scroll_area
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     if let Some(ref stats) = stats {
+                        let mut sorted_dungeons: Option<Vec<(&'static str, i32)>> = None;
                         for c in 0..displayed_cols {
                             // Blocks assigned to this column, in order. Blocks
                             // with nothing to show (e.g. MISC STATS on a
@@ -2425,16 +2859,23 @@ impl CharactersPanel {
                                                     self.render_collections_column(ui, stats, sprite_renderer, char.fame);
                                                 }
                                                 STATS_BLOCK_DUNGEONS_0 => {
-                                                    self.render_dungeons_column(ui, stats, sprite_renderer, 0, dungeon_sort);
+                                                    self.render_dungeons_column(ui, stats, &mut sorted_dungeons, sprite_renderer, 0, dungeon_sort);
                                                 }
                                                 STATS_BLOCK_DUNGEONS_1 => {
-                                                    self.render_dungeons_column(ui, stats, sprite_renderer, 1, dungeon_sort);
+                                                    self.render_dungeons_column(ui, stats, &mut sorted_dungeons, sprite_renderer, 1, dungeon_sort);
                                                 }
                                                 STATS_BLOCK_BIOMES => {
                                                     self.render_biomes_column(ui, stats, sprite_renderer, None);
                                                 }
                                                 STATS_BLOCK_STATISTICS => {
                                                     self.render_stats_column(ui, stats, sprite_renderer);
+                                                }
+                                                STATS_BLOCK_ITEMS => {
+                                                    Self::render_items_found(
+                                                        ui,
+                                                        sprite_renderer,
+                                                        items_found.as_ref(),
+                                                    );
                                                 }
                                                 _ => {}
                                             }
@@ -2480,7 +2921,9 @@ impl CharactersPanel {
                                     // the edge-drag strips at the corner. Painted
                                     // via interact (not ui.put) so they don't
                                     // allocate layout space and shift later cards.
-                                    Self::render_card_copy_buttons(ui, block, card_rect, Some(stats), &char.pc_stats_raw);
+                                    if !clip_mode {
+                                        Self::render_card_copy_buttons(ui, block, card_rect, Some(stats), &char.pc_stats_raw);
+                                    }
                                     block_rects.push((block, card_rect));
                                 }
                             }).response;
@@ -2563,8 +3006,48 @@ impl CharactersPanel {
                             }
                         });
                     }
+                    if clip_mode {
+                        ui.add_space(
+                            crate::image_clip::TRIM_RIGHT_PAD_PX as f32
+                                / ui.ctx().pixels_per_point(),
+                        );
+                    }
                 });
+                if clip_mode {
+                    ui.add_space(
+                        crate::image_clip::TRIM_RIGHT_PAD_PX as f32
+                            / ui.ctx().pixels_per_point(),
+                    );
+                }
             });
+
+        if let Some(clip) = clip.as_deref_mut() {
+            clip.report.viewport_rect = scroll_out.inner_rect;
+            clip.report.viewport_size = scroll_out.inner_rect.size();
+            clip.report.content_size = scroll_out.content_size;
+            clip.report.applied_offset = scroll_out.state.offset;
+            let offset = scroll_out.state.offset;
+            let measured_right = block_rects
+                .iter()
+                .map(|(_, rect)| rect.right())
+                .fold(0.0_f32, f32::max);
+            clip.report.content_width = Some(if measured_right > 0.0 {
+                (measured_right - scroll_out.inner_rect.left() + offset.x).max(1.0)
+            } else {
+                scroll_out.content_size.x.max(1.0)
+            });
+            let measured_bottom = block_rects
+                .iter()
+                .map(|(_, rect)| rect.bottom())
+                .fold(0.0_f32, f32::max);
+            if measured_bottom > 0.0 {
+                clip.report.content_height =
+                    Some((measured_bottom - scroll_out.inner_rect.top() + offset.y).max(1.0));
+            }
+        }
+        if clip_mode {
+            return;
+        }
 
         // Persist measured widths for next frame's per-column width unifying.
         // Repaint once when they shift materially so columns resize promptly.
@@ -2696,102 +3179,194 @@ impl CharactersPanel {
         }
         ui.add_space(4.0);
 
+        let fame_sample_w = Self::fame_sample_width(ui);
         egui::Grid::new("stats_grid")
             .num_columns(4)
             .spacing([8.0, 4.0])
             .show(ui, |ui| {
-                Self::stat_row_with_icon(ui, sprite_renderer, "Shots Fired", stats.shots_fired);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Hits", stats.hits);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Ability Uses", stats.ability_used);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Shots Fired",
+                    stats.shots_fired,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(ui, sprite_renderer, "Hits", stats.hits, fame_sample_w);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Ability Uses",
+                    stats.ability_used,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Tiles Discovered",
                     stats.tiles_discovered,
+                    fame_sample_w,
                 );
-                Self::stat_row_with_icon(ui, sprite_renderer, "Teleports", stats.teleports);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Potions Drunk", stats.potions_drunk);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Kills", stats.kills);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Assists", stats.assists);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Teleports",
+                    stats.teleports,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Potions Drunk",
+                    stats.potions_drunk,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(ui, sprite_renderer, "Kills", stats.kills, fame_sample_w);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Assists",
+                    stats.assists,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Party Level-ups",
                     stats.party_level_ups,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Lesser Gods Kills",
                     stats.lesser_gods_kills,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Encounter Kills",
                     stats.encounter_kills,
+                    fame_sample_w,
                 );
-                Self::stat_row_with_icon(ui, sprite_renderer, "Hero Kills", stats.hero_kills);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Critter Kills", stats.critter_kills);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Beast Kills", stats.beast_kills);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Hero Kills",
+                    stats.hero_kills,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Critter Kills",
+                    stats.critter_kills,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Beast Kills",
+                    stats.beast_kills,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Humanoid Kills",
                     stats.humanoid_kills,
+                    fame_sample_w,
                 );
-                Self::stat_row_with_icon(ui, sprite_renderer, "Undead Kills", stats.undead_kills);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Nature Kills", stats.nature_kills);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Undead Kills",
+                    stats.undead_kills,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Nature Kills",
+                    stats.nature_kills,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Construct Kills",
                     stats.construct_kills,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Grotesque Kills",
                     stats.grotesque_kills,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Structure Kills",
                     stats.structure_kills,
+                    fame_sample_w,
                 );
-                Self::stat_row_with_icon(ui, sprite_renderer, "God Kills", stats.god_kills);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "God Kills",
+                    stats.god_kills,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Assists Against Gods",
                     stats.assists_against_gods,
+                    fame_sample_w,
                 );
-                Self::stat_row_with_icon(ui, sprite_renderer, "Cube Kills", stats.cube_kills);
-                Self::stat_row_with_icon(ui, sprite_renderer, "Oryx Kills", stats.oryx_kills);
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Cube Kills",
+                    stats.cube_kills,
+                    fame_sample_w,
+                );
+                Self::stat_row_with_icon(
+                    ui,
+                    sprite_renderer,
+                    "Oryx Kills",
+                    stats.oryx_kills,
+                    fame_sample_w,
+                );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Quests Completed",
                     stats.quests_completed,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Minutes Active",
                     stats.minutes_active,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Dungeon Types Completed",
                     stats.dungeon_types_completed,
+                    fame_sample_w,
                 );
                 Self::stat_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Stat Potions Consumed",
                     stats.stat_potions_consumed,
+                    fame_sample_w,
                 );
             });
     }
@@ -2809,6 +3384,7 @@ impl CharactersPanel {
         }
         ui.add_space(4.0);
 
+        let fame_sample_w = Self::fame_sample_width(ui);
         egui::Grid::new("biomes_grid")
             .num_columns(4)
             .spacing([8.0, 4.0])
@@ -2818,120 +3394,140 @@ impl CharactersPanel {
                     sprite_renderer,
                     "Ruins",
                     stats.biomes.ruins_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Beach",
                     stats.biomes.beach_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Undead Forest",
                     stats.biomes.undead_forest_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Forest",
                     stats.biomes.forest_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Plains",
                     stats.biomes.plains_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Wither",
                     stats.biomes.wither_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Dark Forest",
                     stats.biomes.dark_forest_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Desert",
                     stats.biomes.desert_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Coral Reefs",
                     stats.biomes.coral_reefs_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Sprite Forest",
                     stats.biomes.sprite_forest_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Haunted Hallows",
                     stats.biomes.haunted_hallows_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Shipwreck Cove",
                     stats.biomes.shipwreck_cove_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Dead Church",
                     stats.biomes.dead_church_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Risen Hells",
                     stats.biomes.risen_hells_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Abandoned City",
                     stats.biomes.abandoned_city_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Deep Sea Abyss",
                     stats.biomes.deep_sea_abyss_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Carboniferous",
                     stats.biomes.carboniferous_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Floral Escape",
                     stats.biomes.floral_escape_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Sanguine Forest",
                     stats.biomes.sanguine_forest_enemy_kills,
+                    fame_sample_w,
                 );
                 Self::biome_row_with_icon(
                     ui,
                     sprite_renderer,
                     "Runic Tundra",
                     stats.biomes.runic_tundra_kills,
+                    fame_sample_w,
                 );
             });
     }
@@ -2948,6 +3544,239 @@ impl CharactersPanel {
                     || char.close_calls > 0
             }
             _ => true,
+        }
+    }
+
+    fn load_items_found(
+        &mut self,
+        egui_ctx: &egui::Context,
+        loot_database: Option<&LootDatabase>,
+        char_id: i32,
+        sync_only: bool,
+    ) -> Option<ItemsFoundCounters> {
+        if let Some((res_char_id, res_version, result)) = self.items_found_slot.poll() {
+            match result {
+                Ok(counters) => {
+                    self.items_found_cache = Some(ItemsFoundCache {
+                        char_id: res_char_id,
+                        data_version: res_version,
+                        counters,
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("[CHARACTERS] Failed to load ITEMS FOUND counters: {}", e);
+                }
+            }
+        }
+
+        let Some(db) = loot_database else {
+            self.items_found_cache = None;
+            self.items_found_requested = None;
+            self.items_found_slot.cancel();
+            return Some(ItemsFoundCounters::default());
+        };
+        let data_version = db.data_version().unwrap_or(-1);
+        if let Some(cached) = self.items_found_cache {
+            if cached.char_id == char_id && cached.data_version == data_version {
+                return Some(cached.counters);
+            }
+        }
+        if sync_only || self.loot_db_path.as_os_str().is_empty() {
+            let counters = match db.items_found_for_character(char_id) {
+                Ok(counters) => counters,
+                Err(e) => {
+                    tracing::warn!("[CHARACTERS] Failed to load ITEMS FOUND counters: {}", e);
+                    ItemsFoundCounters::default()
+                }
+            };
+            self.items_found_cache = Some(ItemsFoundCache {
+                char_id,
+                data_version,
+                counters,
+            });
+            return Some(counters);
+        }
+        if self.items_found_requested != Some((char_id, data_version)) {
+            self.items_found_requested = Some((char_id, data_version));
+            let path = self.loot_db_path.clone();
+            self.items_found_slot
+                .spawn("characters-items-found", egui_ctx.clone(), move || {
+                    let result = LootDatabase::open_reader_at(&path)
+                        .and_then(|reader| reader.items_found_for_character(char_id))
+                        .map_err(|e| e.to_string());
+                    (char_id, data_version, result)
+                });
+        }
+        self.items_found_cache
+            .filter(|cached| cached.char_id == char_id)
+            .map(|cached| cached.counters)
+    }
+
+    /// Render the ITEMS FOUND section: lifetime rare item counts from Loot
+    /// History, with Divine/Legendary enchant-rarity breakdowns underneath.
+    fn render_items_found(
+        ui: &mut egui::Ui,
+        sprite_renderer: &mut SpriteRenderer,
+        counters: Option<&ItemsFoundCounters>,
+    ) {
+        if !derived_stats::collapsible_header(ui, "items_found", "ITEMS FOUND", 16.0) {
+            return;
+        }
+        ui.add_space(4.0);
+
+        enum Icon {
+            Bag(i32),
+            Shiny,
+        }
+        let rows = [
+            (
+                Icon::Bag(LootBagType::White.id()),
+                "White bag items found",
+                counters.map(|c| c.white_bag),
+                "How many white bag UT items were tracked by RealmHound for this character.",
+            ),
+            (
+                Icon::Shiny,
+                "Shiny items found",
+                counters.map(|c| c.shiny),
+                "How many shiny UT items were tracked by RealmHound for this character.",
+            ),
+            (
+                Icon::Bag(LootBagType::Orange.id()),
+                "ST items found",
+                counters.map(|c| c.st),
+                "How many ST items were tracked by RealmHound for this character.",
+            ),
+            (
+                Icon::Bag(LootBagType::Red.id()),
+                "Top tier items found",
+                counters.map(|c| c.top_tier),
+                "How many highest tier items were tracked by RealmHound for this character \
+                 (Weapons and Armors: T13-T14, Abilities and Rings: T7).",
+            ),
+        ];
+
+        let dim = Color32::from_rgb(80, 80, 80);
+        // Collect the rendered icon rects per group so the tree connectors can
+        // be painted behind the rows once the grid has resolved column offsets.
+        let mut tree_groups: Vec<(egui::Rect, Vec<egui::Rect>)> = Vec::with_capacity(rows.len());
+        egui::Grid::new("items_found_grid")
+            .num_columns(3)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                for (icon, label, group, tooltip) in rows {
+                    let (rect, icon_resp) =
+                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    match icon {
+                        Icon::Bag(bag_id) => {
+                            sprite_renderer.draw_sprite_in_rect(ui, bag_id, rect);
+                        }
+                        Icon::Shiny => {
+                            let shiny_rect =
+                                egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0));
+                            sprite_renderer.draw_shiny_icon_in_rect(ui, shiny_rect, Color32::WHITE);
+                        }
+                    }
+                    let lbl_resp = ui.label(RichText::new(label).size(14.0).color(Color32::WHITE));
+                    let (val_text, val_color) = match group {
+                        Some(g) => (
+                            Self::format_count(g.total),
+                            if g.total > 0 { Color32::WHITE } else { dim },
+                        ),
+                        None => ("...".to_string(), dim),
+                    };
+                    let val_resp = ui.label(RichText::new(val_text).size(14.0).color(val_color));
+                    ui.end_row();
+                    (icon_resp | lbl_resp | val_resp).hover_tip(tooltip);
+
+                    let mut child_icons = Vec::with_capacity(2);
+                    for (rarity_label, tier_idx, value, hint) in [
+                        (
+                            "Divine:",
+                            3,
+                            group.map(|g| g.divine),
+                            "4-enchant (Divine) items.",
+                        ),
+                        (
+                            "Legendary:",
+                            2,
+                            group.map(|g| g.legendary),
+                            "3-enchant (Legendary) items.",
+                        ),
+                    ] {
+                        let _ = ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            let (gem_rect, gem_resp) = ui
+                                .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                            sprite_renderer.draw_enchant_tier_in_rect(ui, tier_idx, gem_rect);
+                            child_icons.push(gem_rect);
+                            gem_resp.hover_tip(hint);
+                        });
+                        let lbl_resp = ui
+                            .horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(rarity_label)
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(200, 200, 200)),
+                                )
+                            })
+                            .inner;
+                        let (val_text, val_color) = match value {
+                            Some(v) => (
+                                Self::format_count(v),
+                                if v > 0 { Color32::WHITE } else { dim },
+                            ),
+                            None => ("...".to_string(), dim),
+                        };
+                        let val_resp =
+                            ui.label(RichText::new(val_text).size(13.0).color(val_color));
+                        ui.end_row();
+                        val_resp.hover_tip(hint);
+                        lbl_resp.hover_tip(hint);
+                    }
+                    tree_groups.push((rect, child_icons));
+                }
+            });
+        Self::draw_items_found_tree_lines(ui, &tree_groups);
+    }
+
+    /// Paint thin grey tree connectors from each main item icon down to its
+    /// Divine / Legendary gem icons. Always drawn, including zero-count rows.
+    fn draw_items_found_tree_lines(ui: &egui::Ui, groups: &[(egui::Rect, Vec<egui::Rect>)]) {
+        let stroke = egui::Stroke::new(1.0_f32, Color32::from_gray(100));
+        let painter = ui.painter();
+        for (parent, children) in groups {
+            let Some(first_child) = children.first() else {
+                continue;
+            };
+            let trunk_x = parent.left() + 2.0;
+            let branch_end_x = first_child.left() - 1.5;
+            let branch_len = branch_end_x - trunk_x;
+            if branch_len <= 0.5 {
+                continue;
+            }
+            let radius = 3.0_f32.min(branch_len * 0.75);
+            let top = parent.bottom() + 2.0;
+            for child in children {
+                let center_y = child.center().y;
+                if center_y <= top {
+                    continue;
+                }
+                let r = radius.min(center_y - top);
+                let mut points = Vec::with_capacity(10);
+                points.push(egui::pos2(trunk_x, top));
+                points.push(egui::pos2(trunk_x, center_y - r));
+                for step in 1..=6 {
+                    let t = step as f32 / 6.0;
+                    points.push(egui::pos2(
+                        trunk_x + r * t * t,
+                        center_y - r * (1.0 - t) * (1.0 - t),
+                    ));
+                }
+                points.push(egui::pos2(branch_end_x, center_y));
+                painter.add(egui::Shape::line(points, stroke));
+            }
         }
     }
 
@@ -3093,6 +3922,7 @@ impl CharactersPanel {
         &mut self,
         ui: &mut egui::Ui,
         stats: &CharacterStats,
+        sorted_dungeons: &mut Option<Vec<(&'static str, i32)>>,
         sprite_renderer: &mut SpriteRenderer,
         column_index: usize,
         sort: DungeonSort,
@@ -3108,7 +3938,9 @@ impl CharactersPanel {
         ui.add_space(4.0);
 
         let portal_map = get_dungeon_portal_map();
-        let dungeons = Self::sorted_dungeon_list(&stats.dungeons, sort);
+        let fame_sample_w = Self::fame_sample_width(ui);
+        let dungeons =
+            sorted_dungeons.get_or_insert_with(|| Self::sorted_dungeon_list(&stats.dungeons, sort));
 
         // Split list in half
         let mid = (dungeons.len() + 1) / 2; // Round up so first column gets extra if odd
@@ -3140,8 +3972,10 @@ impl CharactersPanel {
                         egui::vec2(icon_size, icon_size),
                         egui::Sense::hover(),
                     );
-                    if let Some(portal_id) = portal_map.get_portal_id(name) {
-                        sprite_renderer.draw_sprite_in_rect(ui, portal_id, rect);
+                    if ui.is_rect_visible(rect) {
+                        if let Some(portal_id) = portal_map.get_portal_id(name) {
+                            sprite_renderer.draw_sprite_in_rect(ui, portal_id, rect);
+                        }
                     }
 
                     let r_label = ui.label(RichText::new(*name).size(14.0).color(color));
@@ -3160,9 +3994,19 @@ impl CharactersPanel {
                             .union(r_value)
                             .union(r_fame)
                             .hover_tip(UNTRACKED_DUNGEON_TOOLTIP);
-                    } else if let Some(bd) = dungeon_tier_breakdown(name, *count as i64) {
-                        Self::fame_row_response(ui, [&r_icon, &r_label, &r_value, &r_fame], name)
-                            .hover_tip_ui(|ui| Self::fame_tier_tooltip(ui, sprite_renderer, &bd));
+                    } else if dungeon_awards_fame(name) {
+                        let count = *count as i64;
+                        Self::fame_row_response(
+                            ui,
+                            [&r_icon, &r_label, &r_value, &r_fame],
+                            name,
+                            fame_sample_w,
+                        )
+                        .hover_tip_ui(|ui| {
+                            if let Some(bd) = dungeon_tier_breakdown(name, count) {
+                                Self::fame_tier_tooltip(ui, sprite_renderer, &bd);
+                            }
+                        });
                     }
                 }
             });
@@ -3183,10 +4027,16 @@ impl CharactersPanel {
     /// whole sub-tab is navigable.
     fn tab_character_ids(&self) -> Vec<i32> {
         let mut chars: Vec<CachedCharacter> = if self.active_tab == CharacterTab::Graveyard {
-            self.cache.get_dead_characters().iter().cloned().collect()
+            self.account_data
+                .characters
+                .get_dead_characters()
+                .iter()
+                .cloned()
+                .collect()
         } else {
             let show_seasonal = matches!(self.active_tab, CharacterTab::Seasonal);
-            self.cache
+            self.account_data
+                .characters
                 .get_sorted_characters(show_seasonal)
                 .iter()
                 .map(|c| (*c).clone())
@@ -3292,9 +4142,15 @@ impl CharactersPanel {
             })
         };
         let check_w = text_w(ui, "✅", 14.0);
+        let completions: Vec<_> = DUNGEON_COLLECTIONS
+            .iter()
+            .map(|collection| {
+                let (completed, total, missing) = collection.calculate_completion(&stats.dungeons);
+                (collection, completed, total, missing)
+            })
+            .collect();
         let mut fame_col_x = 0.0f32;
-        for collection in DUNGEON_COLLECTIONS.iter() {
-            let (completed, total, missing) = collection.calculate_completion(&stats.dungeons);
+        for &(collection, completed, total, ref missing) in &completions {
             let mut w = text_w(ui, collection.name, 14.0)
                 + spacing
                 + text_w(ui, &format!("{}/{}", completed, total), 14.0);
@@ -3305,18 +4161,19 @@ impl CharactersPanel {
         }
         fame_col_x += 12.0;
 
-        for collection in DUNGEON_COLLECTIONS.iter() {
-            let (completed, total, mut missing) = collection.calculate_completion(&stats.dungeons);
+        for (collection, completed, total, mut missing) in completions {
             let is_complete = missing.is_empty();
 
             // Order remaining portals easiest-first (unknown difficulty last).
-            missing.sort_by(|a, b| {
-                let da =
-                    realmhound_core::assets::dungeon_difficulty(a.name).unwrap_or(f32::INFINITY);
-                let db =
-                    realmhound_core::assets::dungeon_difficulty(b.name).unwrap_or(f32::INFINITY);
-                da.total_cmp(&db)
-            });
+            if !is_complete {
+                missing.sort_by(|a, b| {
+                    let da = realmhound_core::assets::dungeon_difficulty(a.name)
+                        .unwrap_or(f32::INFINITY);
+                    let db = realmhound_core::assets::dungeon_difficulty(b.name)
+                        .unwrap_or(f32::INFINITY);
+                    da.total_cmp(&db)
+                });
+            }
 
             // Row 1: Checkmark (if complete), Name and progress
             ui.horizontal(|ui| {
@@ -3418,22 +4275,24 @@ impl CharactersPanel {
                             );
 
                             // Draw portal sprite
-                            if let Some(portal_id) = portal_map.get_portal_id(dungeon.name) {
-                                sprite_renderer.draw_sprite_in_rect(ui, portal_id, rect);
-                            } else {
-                                // Fallback: draw a placeholder
-                                ui.painter().rect_filled(
-                                    rect,
-                                    2.0,
-                                    crate::ui_colors::slot_stroke(ui.visuals()),
-                                );
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "?",
-                                    egui::FontId::proportional(10.0),
-                                    Color32::GRAY,
-                                );
+                            if ui.is_rect_visible(rect) {
+                                if let Some(portal_id) = portal_map.get_portal_id(dungeon.name) {
+                                    sprite_renderer.draw_sprite_in_rect(ui, portal_id, rect);
+                                } else {
+                                    // Fallback: draw a placeholder
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        2.0,
+                                        crate::ui_colors::slot_stroke(ui.visuals()),
+                                    );
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "?",
+                                        egui::FontId::proportional(10.0),
+                                        Color32::GRAY,
+                                    );
+                                }
                             }
 
                             attach_dungeon_tooltip(
@@ -3461,7 +4320,11 @@ impl CharactersPanel {
         };
 
         // Find the character (living or dead, so graveyard chars resolve too)
-        let char_data = self.cache.find_any_character(char_id).cloned();
+        let char_data = self
+            .account_data
+            .characters
+            .find_any_character(char_id)
+            .cloned();
         let Some(char) = char_data else {
             self.editing_label = None;
             self.label_dialog_open = false;
@@ -3508,7 +4371,8 @@ impl CharactersPanel {
 
                 // Enter key saves
                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.cache
+                    std::sync::Arc::make_mut(&mut self.account_data)
+                        .characters_mut()
                         .set_label(char_id, self.label_edit_buffer.clone());
                     self.mark_needs_save();
                     self.pending_edits.push(AppAction::SetCharacterLabel {
@@ -3528,7 +4392,8 @@ impl CharactersPanel {
                         }
 
                         if shadcn.button(ui, "OK").clicked() {
-                            self.cache
+                            std::sync::Arc::make_mut(&mut self.account_data)
+                                .characters_mut()
                                 .set_label(char_id, self.label_edit_buffer.clone());
                             self.mark_needs_save();
                             self.pending_edits.push(AppAction::SetCharacterLabel {
@@ -3559,6 +4424,7 @@ impl CharactersPanel {
         sprite_renderer: &mut SpriteRenderer,
         label: &str,
         value: i32,
+        fame_sample_w: f32,
     ) {
         let icon_size = 20.0;
 
@@ -3587,23 +4453,32 @@ impl CharactersPanel {
         // Column 4: Earned fame bonus (orange), for verifying against the game.
         // Statistics that can never award fame show a dash instead of a blank;
         // fame-granting rows with nothing earned yet preview their first tier.
-        let breakdown = stat_tier_breakdown(label, value as i64);
-        let r_fame = if breakdown.is_none() {
+        let first_tier = stat_first_tier_bonus(label);
+        let r_fame = if first_tier == 0 {
             Self::fame_dash_cell(ui, Color32::from_gray(140))
         } else {
             let earned = stat_line_bonus(label, value as i64);
             if earned > 0 {
                 Self::fame_cell(ui, sprite_renderer, earned)
             } else {
-                Self::predicted_fame_cell(ui, sprite_renderer, stat_first_tier_bonus(label))
+                Self::predicted_fame_cell(ui, sprite_renderer, first_tier)
             }
         };
         ui.end_row();
 
         // Hovering any cell in a fame-granting row shows the tier breakdown.
-        if let Some(bd) = breakdown {
-            Self::fame_row_response(ui, [&r_icon, &r_label, &r_value, &r_fame], label)
-                .hover_tip_ui(|ui| Self::fame_tier_tooltip(ui, sprite_renderer, &bd));
+        if first_tier > 0 {
+            Self::fame_row_response(
+                ui,
+                [&r_icon, &r_label, &r_value, &r_fame],
+                label,
+                fame_sample_w,
+            )
+            .hover_tip_ui(|ui| {
+                if let Some(bd) = stat_tier_breakdown(label, value as i64) {
+                    Self::fame_tier_tooltip(ui, sprite_renderer, &bd);
+                }
+            });
         }
     }
 
@@ -3717,6 +4592,18 @@ impl CharactersPanel {
         })
         .response
     }
+    fn fame_sample_width(ui: &mut egui::Ui) -> f32 {
+        ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                "99,999".to_string(),
+                egui::FontId::proportional(14.0),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+        })
+    }
+
     /// frame, so hovering anywhere on the row (including the gaps between cells)
     /// shows the tier tooltip and the row reads as interactive.
     ///
@@ -3727,6 +4614,7 @@ impl CharactersPanel {
         ui: &mut egui::Ui,
         cells: [&egui::Response; 4],
         salt: &str,
+        fame_sample_w: f32,
     ) -> egui::Response {
         let left = cells[0].rect.left();
         let top = cells
@@ -3740,16 +4628,7 @@ impl CharactersPanel {
 
         // Fame column start (grid-aligned, so identical across rows) + fixed room
         // for the fame icon and a 5-digit number.
-        let sample = ui.fonts_mut(|f| {
-            f.layout_no_wrap(
-                "99,999".to_string(),
-                egui::FontId::proportional(14.0),
-                Color32::WHITE,
-            )
-            .size()
-            .x
-        });
-        let fame_width = 14.0 + 2.0 + sample;
+        let fame_width = 14.0 + 2.0 + fame_sample_w;
         let right = (cells[3].rect.left() + fame_width).max(cells[3].rect.right());
 
         let row_rect = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
@@ -3986,6 +4865,7 @@ impl CharactersPanel {
         sprite_renderer: &mut SpriteRenderer,
         biome_name: &str,
         value: i32,
+        fame_sample_w: f32,
     ) {
         let color = if value > 0 {
             Color32::WHITE
@@ -4022,9 +4902,20 @@ impl CharactersPanel {
         };
         ui.end_row();
 
-        let bd = biome_tier_breakdown(biome_name, value as i64);
-        Self::fame_row_response(ui, [&r_icon, &r_label, &r_value, &r_fame], biome_name)
-            .hover_tip_ui(|ui| Self::fame_tier_tooltip(ui, sprite_renderer, &bd));
+        Self::fame_row_response(
+            ui,
+            [&r_icon, &r_label, &r_value, &r_fame],
+            biome_name,
+            fame_sample_w,
+        )
+        .hover_tip_ui(|ui| {
+            let bd = biome_tier_breakdown(biome_name, value as i64);
+            Self::fame_tier_tooltip(ui, sprite_renderer, &bd);
+        });
+    }
+
+    fn format_count(n: i64) -> String {
+        Self::format_number(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
     }
 
     /// Format a number with thousand separators.
@@ -4146,7 +5037,36 @@ impl Panel for CharactersPanel {
     fn show(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
         let mut actions = Vec::new();
 
-        if let Some(action) = self.render(ui, ctx.access_token, ctx.sprite_renderer, ctx.shadcn) {
+        if let Some(mut clip) = ctx.clip.take() {
+            if matches!(
+                clip.target,
+                crate::image_clip::ClipTarget::CharacterStats { .. }
+            ) {
+                let sprite_renderer = &mut *ctx.sprite_renderer;
+                let shadcn = &*ctx.shadcn;
+                let image_clip = &mut *ctx.image_clip;
+                let loot_database = ctx.loot_database;
+                self.render_stats_view_with_clip(
+                    ui,
+                    sprite_renderer,
+                    shadcn,
+                    image_clip,
+                    Some(&mut clip),
+                    loot_database,
+                );
+            }
+            ctx.clip = Some(clip);
+            return Vec::new();
+        }
+
+        if let Some(action) = self.render(
+            ui,
+            ctx.access_token,
+            ctx.sprite_renderer,
+            ctx.shadcn,
+            ctx.image_clip,
+            ctx.loot_database,
+        ) {
             match action {
                 CharacterAction::ViewLoot(char_id, char_name, icon_id) => {
                     actions.push(AppAction::ViewCharacterLoot {
@@ -4301,7 +5221,10 @@ mod tests {
         *panel.loot_boost_at.get_mut(&2537).unwrap() =
             std::time::Instant::now() - std::time::Duration::from_secs(30);
 
-        panel.sync_from(&CharacterCache::default(), None);
+        panel.sync_from_account(
+            std::sync::Arc::new(realmhound_core::vault::AccountData::new()),
+            None,
+        );
 
         assert_eq!(panel.loot_boost_remaining(2537), Some(570));
     }
@@ -4315,7 +5238,10 @@ mod tests {
         *panel.loot_boost_at.get_mut(&2537).unwrap() =
             std::time::Instant::now() - std::time::Duration::from_secs(30);
 
-        panel.sync_from(&CharacterCache::default(), Some(2538));
+        panel.sync_from_account(
+            std::sync::Arc::new(realmhound_core::vault::AccountData::new()),
+            Some(2538),
+        );
 
         assert_eq!(panel.loot_boost_remaining(2537), Some(570));
     }
@@ -4388,6 +5314,251 @@ mod tests {
         assert!(
             lefts.windows(2).all(|w| w[0] < w[1]),
             "cards did not advance along their row: {lefts:?}"
+        );
+    }
+
+    #[test]
+    fn context_menu_button_and_right_click_use_identical_cursor_alignment() {
+        let pos = egui::pos2(300.0, 100.0);
+        let pointer_menu = character_context_menu_pos(CharacterContextMenuAnchor::Pointer(pos));
+        let button_menu = character_context_menu_pos(CharacterContextMenuAnchor::Button(pos));
+        assert_eq!(pointer_menu, pos);
+        assert_eq!(button_menu, pointer_menu);
+    }
+
+    #[test]
+    fn context_menu_button_toggles_and_right_click_overrides_it() {
+        let mut panel = CharactersPanel::with_cache(CharacterCache::default());
+
+        let button_pos = egui::pos2(100.0, 50.0);
+        panel.toggle_character_context_menu_from_button(1, button_pos);
+        assert_eq!(panel.context_menu_char_id, Some(1));
+        assert_eq!(
+            panel.context_menu_anchor,
+            Some(CharacterContextMenuAnchor::Button(button_pos))
+        );
+
+        // A right click on another card replaces the open menu and its anchor.
+        let pointer = egui::pos2(120.0, 80.0);
+        panel.open_character_context_menu_at_pointer(2, pointer);
+        assert_eq!(panel.context_menu_char_id, Some(2));
+        assert_eq!(
+            panel.context_menu_anchor,
+            Some(CharacterContextMenuAnchor::Pointer(pointer))
+        );
+
+        // Clicking the card's button switches a pointer-opened menu to the
+        // button anchor; clicking it again closes the menu.
+        panel.toggle_character_context_menu_from_button(2, button_pos);
+        assert_eq!(panel.context_menu_char_id, Some(2));
+        assert_eq!(
+            panel.context_menu_anchor,
+            Some(CharacterContextMenuAnchor::Button(button_pos))
+        );
+        panel.toggle_character_context_menu_from_button(2, button_pos);
+        assert_eq!(panel.context_menu_char_id, None);
+        assert_eq!(panel.context_menu_anchor, None);
+    }
+
+    #[test]
+    fn items_found_defaults_directly_below_statistics() {
+        let panel = CharactersPanel::with_cache(CharacterCache::default());
+        assert_eq!(block_category(STATS_BLOCK_ITEMS), CAT_ITEMS);
+        let stats_pos = panel
+            .stats_block_order
+            .iter()
+            .position(|&b| b == STATS_BLOCK_STATISTICS)
+            .unwrap();
+        assert_eq!(panel.stats_block_order[stats_pos + 1], STATS_BLOCK_ITEMS);
+        assert_eq!(
+            panel.stats_block_column[STATS_BLOCK_ITEMS],
+            panel.stats_block_column[STATS_BLOCK_STATISTICS]
+        );
+    }
+
+    #[test]
+    fn legacy_stats_layout_migrates_items_found_below_statistics() {
+        let mut settings = realmhound_core::settings::CharactersSettings::default();
+        settings.stats_block_order = Some(vec![2, 0, 1, 3, 4, 5, 6]);
+        settings.stats_block_column = Some(vec![1, 2, 0, 3, 4, 5, 6]);
+        settings.stats_category_visible = Some(vec![false, true, true, true, true, false]);
+
+        let mut panel = CharactersPanel::with_cache(CharacterCache::default());
+        panel.apply_settings(&settings);
+
+        assert_eq!(panel.stats_block_order, [2, 0, 1, 3, 4, 5, 6, 7]);
+        assert_eq!(panel.stats_block_column, [1, 2, 0, 3, 4, 5, 6, 6]);
+        assert_eq!(
+            panel.category_visible,
+            [false, true, true, true, true, false, true]
+        );
+    }
+
+    #[test]
+    fn items_found_falls_back_to_sync_when_db_path_unset() {
+        let mut panel = CharactersPanel::with_cache(CharacterCache::default());
+        let db = LootDatabase::open_in_memory().unwrap();
+        let ctx = egui::Context::default();
+        let counters = panel.load_items_found(&ctx, Some(&db), 42, false);
+        assert_eq!(counters, Some(ItemsFoundCounters::default()));
+        assert!(!panel.items_found_slot.is_pending());
+    }
+
+    #[test]
+    fn character_grid_rows_fit_within_available_width() {
+        let mut cache = CharacterCache::default();
+        for id in 1..=8 {
+            let mut c = CachedCharacter::default();
+            c.char_id = id;
+            c.class_id = 0x030e;
+            c.seasonal = true;
+            c.level = 20;
+            cache.characters.push(c);
+        }
+
+        let mut panel = CharactersPanel::with_cache(cache);
+        let mut sprite_renderer = SpriteRenderer::new();
+        let shadcn = Shadcn::default();
+
+        // Test viewport widths where the old 192px estimate picked 1 too many columns.
+        for viewport_w in [600.0_f32, 800.0, 990.0, 1000.0, 1200.0] {
+            let ctx = egui::Context::default();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(viewport_w, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut avail_w = 0.0_f32;
+            // Run two passes so any measured-width adjustment settles.
+            for _ in 0..2 {
+                let _ = ctx.run(raw_input.clone(), |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            avail_w = ui.available_width();
+                            panel.render_character_grid(ui, &mut sprite_renderer, &shadcn);
+                        });
+                });
+            }
+            let card_w = panel.last_card_width;
+            let cols = ((avail_w.max(card_w) + CARD_SPACING) / (card_w + CARD_SPACING))
+                .floor()
+                .max(1.0) as usize;
+            let row_w = cols as f32 * card_w + cols.saturating_sub(1) as f32 * CARD_SPACING;
+            assert!(
+                card_w >= DEFAULT_CARD_OUTER_WIDTH,
+                "measured card width ({card_w:.1}) should be at least default ({DEFAULT_CARD_OUTER_WIDTH})"
+            );
+            assert!(
+                row_w <= avail_w + 0.5,
+                "viewport {viewport_w}px: {cols} cards at {card_w:.1}px ({row_w:.1}px) exceeded avail_w ({avail_w:.1}px)"
+            );
+        }
+    }
+
+    #[test]
+    fn stats_view_settles_to_idle_sleep_and_dust_potion_sleeps_until_expiry() {
+        let mut cache = CharacterCache::default();
+        let mut c = CachedCharacter::default();
+        c.char_id = 1;
+        c.class_id = 798;
+        c.seasonal = true;
+        c.level = 20;
+        c.fame = 12_345;
+        c.pc_stats_raw = "AQAAAAEAAEEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAqA8yrAQ=".to_string();
+        cache.characters.push(c);
+
+        let mut panel = CharactersPanel::with_cache(cache);
+        panel.viewing_stats_for = Some(1);
+        let mut sprite_renderer = SpriteRenderer::new();
+        let shadcn = Shadcn::default();
+        let mut image_clip = crate::image_clip::ImageClipController::default();
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut last_delay = std::time::Duration::ZERO;
+        for _ in 0..10 {
+            let out = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.render_stats_view(
+                        ui,
+                        &mut sprite_renderer,
+                        &shadcn,
+                        &mut image_clip,
+                        None,
+                    );
+                });
+            });
+            last_delay = out
+                .viewport_output
+                .values()
+                .next()
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX);
+        }
+        assert_eq!(
+            last_delay,
+            std::time::Duration::MAX,
+            "stats view should sleep once settled"
+        );
+
+        // With an active unhovered account dust boost, render_readout should
+        // sleep until expiry rather than waking every 1 second.
+        let mut d = realmhound_core::stats::derived::derive(
+            realmhound_core::assets::get_asset_manager(),
+            &realmhound_core::stats::derived::Loadout::default(),
+        );
+        d.provenance = realmhound_core::stats::derived::Provenance::Full;
+        let bonus_ctx = derived_stats::BonusContext {
+            is_live: true,
+            account_dust_boost: Some(derived_stats::AccountDustBoost {
+                bonus_pct: 60.0,
+                remaining_secs: 600,
+                estimated: false,
+            }),
+            ..Default::default()
+        };
+        let dust_ctx = egui::Context::default();
+        let mut target_def = 0;
+        let mut target_def_text = "0".to_string();
+        let mut dust_delay = std::time::Duration::ZERO;
+        for _ in 0..5 {
+            let out = dust_ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    derived_stats::render_readout(
+                        ui,
+                        &mut sprite_renderer,
+                        &d,
+                        &mut target_def,
+                        &mut target_def_text,
+                        &[false; 8],
+                        &bonus_ctx,
+                        true,
+                        true,
+                        false,
+                        None,
+                    );
+                });
+            });
+            dust_delay = out
+                .viewport_output
+                .values()
+                .next()
+                .map(|v| v.repaint_delay)
+                .unwrap_or(std::time::Duration::MAX);
+        }
+        assert!(
+            dust_delay >= std::time::Duration::from_secs(600)
+                && dust_delay <= std::time::Duration::from_secs(602),
+            "unhovered dust boost should schedule expiry wakeup (~601s), got {dust_delay:?}"
         );
     }
 }

@@ -8,6 +8,7 @@ use rusqlite::{params, Connection, OpenFlags, Result as SqlResult, Transaction};
 use std::path::{Path, PathBuf};
 
 use super::bag_types::LootBagType;
+use super::items_found::{ItemClassifier, ItemsFoundCounters};
 use super::player_state::PlayerSnapshot;
 #[cfg(test)]
 use super::tracker::LootTracker;
@@ -269,15 +270,37 @@ impl LootDatabase {
         Self::open_writer_at_combat_cutoff(loot_path, combat_path, None)
     }
 
-    pub(crate) fn open_writer_at_combat_cutoff(
+    pub fn open_writer_at_combat_cutoff(
         loot_path: &Path,
         combat_path: Option<&Path>,
         combat_cutoff: Option<i64>,
     ) -> SqlResult<Self> {
+        Self::open_writer_at_combat_cutoff_checked(
+            loot_path,
+            combat_path,
+            combat_cutoff,
+            crate::compat::MIN_SUPPORTED_EPOCH,
+        )
+        .map_err(|err| match err {
+            crate::compat::CompatDbError::Sqlite(e) => e,
+            other => rusqlite::Error::UserFunctionError(Box::new(other)),
+        })
+    }
+
+    /// Open or create the loot database after running the Layer 2 compat epoch
+    /// check against `min_supported_epoch` before any schema migration.
+    pub fn open_writer_at_combat_cutoff_checked(
+        loot_path: &Path,
+        combat_path: Option<&Path>,
+        combat_cutoff: Option<i64>,
+        min_supported_epoch: u32,
+    ) -> Result<Self, crate::compat::CompatDbError> {
         if let Some(parent) = loot_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
         let conn = Connection::open(loot_path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        crate::compat::check_db_compat_epoch(&conn, min_supported_epoch)?;
         Self::apply_concurrency_pragmas(&conn)?;
         let mut db = Self {
             conn,
@@ -309,10 +332,23 @@ impl LootDatabase {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
         Ok(Self {
             conn,
             combat_path: None,
         })
+    }
+
+    /// Monotonic change marker for this reader connection. SQLite bumps it
+    /// whenever another connection commits, so UI caches can avoid re-querying
+    /// history every frame.
+    pub fn data_version(&self) -> SqlResult<i64> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
     }
 
     /// Enable WAL journaling + a busy timeout for safe concurrent reader/writer
@@ -323,6 +359,11 @@ impl LootDatabase {
         // instead of failing with SQLITE_BUSY.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
         Ok(())
     }
 
@@ -362,7 +403,191 @@ impl LootDatabase {
             self.migrate(version, combat_cutoff)?;
         }
 
+        self.ensure_compat_schema()?;
         self.ensure_final_combat_correlation()
+    }
+
+    fn ensure_compat_schema(&self) -> SqlResult<()> {
+        self.conn.execute_batch(crate::compat::RH_META_SCHEMA)?;
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_drops_map_seed_ts ON loot_drops(map_seed, timestamp);
+             CREATE INDEX IF NOT EXISTS idx_drops_timestamp_id ON loot_drops(timestamp DESC, id DESC);
+             DROP INDEX IF EXISTS idx_drops_timestamp;
+             CREATE INDEX IF NOT EXISTS idx_items_item_id ON loot_items(item_id, drop_id);",
+        )?;
+        let has_drops: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM loot_drops LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_items: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM loot_items LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_drops || has_items {
+            let expected = i64::from(has_drops) + i64::from(has_items);
+            let has_stat1: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1')",
+                [],
+                |row| row.get(0),
+            )?;
+            let stats_ready = if has_stat1 {
+                self.conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_stat1
+                         WHERE tbl IN ('loot_drops', 'loot_items')
+                           AND idx IN ('idx_drops_timestamp_id', 'idx_items_item_id')",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    >= expected
+            } else {
+                false
+            };
+            if !stats_ready {
+                let _ = self
+                    .conn
+                    .execute_batch("PRAGMA analysis_limit = 400; ANALYZE;");
+            }
+        }
+        let has_repairs: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_loot_repairs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_repairs {
+            for (column, definition) in [
+                ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_error", "TEXT"),
+            ] {
+                let exists: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('legacy_loot_repairs') WHERE name = ?1)",
+                    [column],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    self.conn.execute_batch(&format!(
+                        "ALTER TABLE legacy_loot_repairs ADD COLUMN {column} {definition};"
+                    ))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the stamped compat epoch from `rh_meta` (`0` if unstamped).
+    pub fn read_compat_epoch(&self) -> SqlResult<u32> {
+        crate::compat::read_rh_meta_epoch(&self.conn)
+    }
+
+    /// Count remaining, completed, and abandoned historical loot repair rows.
+    pub fn pending_work(&self) -> SqlResult<crate::compat::PendingSummary> {
+        let has_repairs: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_loot_repairs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_repairs {
+            return Ok(crate::compat::PendingSummary::default());
+        }
+        self.conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN complete = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN complete = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN complete = 2 THEN 1 ELSE 0 END), 0)
+             FROM legacy_loot_repairs",
+            [],
+            |row| {
+                Ok(crate::compat::PendingSummary {
+                    pending_repairs: row.get::<_, i64>(0)? as usize,
+                    completed_repairs: row.get::<_, i64>(1)? as usize,
+                    abandoned_repairs: row.get::<_, i64>(2)? as usize,
+                })
+            },
+        )
+    }
+
+    /// Snapshot of all historical loot repair cursors and retry counts for stall detection.
+    pub fn repair_progress_fingerprint(
+        &self,
+    ) -> SqlResult<Vec<(String, i64, i64, i64, i64, i64, i64)>> {
+        let has_repairs: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_loot_repairs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_repairs {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT repair_id, complete, cursor, seed_cursor, boss_cursor, time_cursor, retry_count
+             FROM legacy_loot_repairs
+             ORDER BY ordinal, repair_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Stamp `rh_meta.compat_epoch` after verifying `user_version == SCHEMA_VERSION`
+    /// and zero pending historical repairs, then run `PRAGMA wal_checkpoint(TRUNCATE)`.
+    pub fn stamp_compat_epoch(
+        &mut self,
+        epoch: u32,
+    ) -> Result<(), crate::compat::CompatStampError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_result = (|| -> Result<(), crate::compat::CompatStampError> {
+            self.conn.execute_batch(crate::compat::RH_META_SCHEMA)?;
+            let version: i32 = self
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version != SCHEMA_VERSION {
+                return Err(crate::compat::CompatStampError::SchemaVersionMismatch {
+                    found: version,
+                    expected: SCHEMA_VERSION,
+                });
+            }
+            let summary = self.pending_work()?;
+            if !summary.is_complete() {
+                return Err(crate::compat::CompatStampError::PendingRepairs {
+                    remaining: summary.pending_repairs,
+                });
+            }
+            self.conn.execute(
+                "INSERT INTO rh_meta(id, compat_epoch) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET compat_epoch = MAX(compat_epoch, excluded.compat_epoch)",
+                params![epoch as i64],
+            )?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                let _: (i64, i64, i64) =
+                    self.conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     /// Get current schema version.
@@ -415,12 +640,14 @@ impl LootDatabase {
                 FOREIGN KEY (drop_id) REFERENCES loot_drops(id) ON DELETE CASCADE
             );
 
-            CREATE INDEX IF NOT EXISTS idx_drops_timestamp ON loot_drops(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_drops_timestamp_id ON loot_drops(timestamp DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_drops_dungeon ON loot_drops(dungeon);
             CREATE INDEX IF NOT EXISTS idx_drops_bag_type ON loot_drops(bag_type);
             CREATE INDEX IF NOT EXISTS idx_drops_char_id ON loot_drops(char_id);
             CREATE INDEX IF NOT EXISTS idx_drops_mob_type ON loot_drops(mob_type);
+            CREATE INDEX IF NOT EXISTS idx_drops_map_seed_ts ON loot_drops(map_seed, timestamp);
             CREATE INDEX IF NOT EXISTS idx_items_drop_id ON loot_items(drop_id);
+            CREATE INDEX IF NOT EXISTS idx_items_item_id ON loot_items(item_id, drop_id);
             "#,
         )
     }
@@ -2149,6 +2376,24 @@ impl LootDatabase {
         Ok(drop_id)
     }
 
+    /// Insert a batch of loot drops and all their items in a single transaction.
+    pub fn insert_loot_drops(&mut self, drops: &[NewLootDrop]) -> SqlResult<Vec<i64>> {
+        if drops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.transaction()?;
+        let mut ids = Vec::with_capacity(drops.len());
+        for drop in drops {
+            let drop_id = Self::insert_drop_in_tx(&tx, drop)?;
+            for item in &drop.items {
+                Self::insert_item_in_tx(&tx, drop_id, item)?;
+            }
+            ids.push(drop_id);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
     /// Insert drop record in transaction.
     fn insert_drop_in_tx(tx: &Transaction, drop: &NewLootDrop) -> SqlResult<i64> {
         tx.execute(
@@ -2217,6 +2462,33 @@ impl LootDatabase {
 
         let drops = self.apply_display_variants(drops)?;
         self.load_items_for_drops(drops)
+    }
+
+    /// Lifetime ITEMS FOUND counters for a character, aggregated from all
+    /// existing loot history rows.
+    pub fn items_found_for_character(&self, char_id: i32) -> SqlResult<ItemsFoundCounters> {
+        let rows = self.character_item_rarity_counts(char_id)?;
+        let mut counters = ItemsFoundCounters::default();
+        let mut classifier = ItemClassifier::new();
+        for (item_id, rarity, count) in rows {
+            classifier.accumulate(&mut counters, item_id, rarity, count);
+        }
+        Ok(counters)
+    }
+
+    fn character_item_rarity_counts(&self, char_id: i32) -> SqlResult<Vec<(i32, u8, i64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT i.item_id, min(i.enchant_count, 4), COUNT(*)
+             FROM loot_items i
+             JOIN loot_drops d ON d.id = i.drop_id
+             WHERE d.char_id = ?1
+             GROUP BY i.item_id, min(i.enchant_count, 4)",
+        )?;
+        let rows = stmt.query_map([char_id], |row| {
+            let rarity: i64 = row.get(1)?;
+            Ok((row.get(0)?, rarity.clamp(0, 4) as u8, row.get(2)?))
+        })?;
+        rows.collect()
     }
 
     /// Get drops by character ID.
@@ -2374,17 +2646,17 @@ impl LootDatabase {
             params.push(char_id.into());
         }
         if let Some(item_id) = filters.item_id {
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM loot_items i WHERE i.drop_id = d.id AND i.item_id = ?)",
-            );
+            sql.push_str(" AND d.id IN (SELECT i.drop_id FROM loot_items i WHERE i.item_id = ?)");
             params.push(item_id.into());
         }
         // This EXISTS is separate from source-item matching: the selected source
         // item and the item satisfying both property groups may be different.
         if filters.property_item_ids.is_some() || filters.property_rarities.is_some() {
+            // Force idx_items_drop_id lookup per drop via unary `+`: probing
+            // idx_items_item_id for hundreds of json_each values is far slower.
             sql.push_str(" AND EXISTS (SELECT 1 FROM loot_items i WHERE i.drop_id = d.id");
             if let Some(ids) = &filters.property_item_ids {
-                sql.push_str(" AND i.item_id IN (SELECT value FROM json_each(?))");
+                sql.push_str(" AND +i.item_id IN (SELECT value FROM json_each(?))");
                 // One JSON parameter avoids SQLite's bind limit for large asset sets.
                 params.push(serde_json::json!(ids).to_string().into());
             }
@@ -2419,8 +2691,20 @@ impl LootDatabase {
             sql.push_str(&format!(" AND ({})", name_parts.join(" OR ")));
         }
         if let Some(bag_types) = &filters.bag_types {
-            sql.push_str(" AND d.bag_type IN (SELECT value FROM json_each(?))");
-            params.push(serde_json::json!(bag_types).to_string().into());
+            if bag_types.is_empty() {
+                sql.push_str(" AND 0");
+            } else if bag_types.len() <= 32 {
+                let ph = std::iter::repeat_n("?", bag_types.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                sql.push_str(&format!(" AND d.bag_type IN ({ph})"));
+                for &bt in bag_types {
+                    params.push(bt.into());
+                }
+            } else {
+                sql.push_str(" AND d.bag_type IN (SELECT value FROM json_each(?))");
+                params.push(serde_json::json!(bag_types).to_string().into());
+            }
         }
         (sql, params)
     }
@@ -2515,15 +2799,171 @@ impl LootDatabase {
             .collect())
     }
 
-    /// Load items for a list of drops.
+    /// Load items for a list of drops in batched `IN (...)` queries instead of
+    /// one SQLite query per drop.
     fn load_items_for_drops(
         &self,
         mut drops: Vec<LootDropRecord>,
     ) -> SqlResult<Vec<LootDropRecord>> {
+        if drops.is_empty() {
+            return Ok(drops);
+        }
+        if drops.len() == 1 {
+            drops[0].items = self.get_items_for_drop(drops[0].id)?;
+            return Ok(drops);
+        }
+
+        let mut items_by_drop: std::collections::HashMap<i64, Vec<LootItemRecord>> =
+            std::collections::HashMap::with_capacity(drops.len());
+        const CHUNK_SIZE: usize = 500;
+        for chunk in drops.chunks(CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT * FROM loot_items WHERE drop_id IN ({placeholders}) ORDER BY drop_id ASC, slot ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params: Vec<i64> = chunk.iter().map(|d| d.id).collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                let enchant_ids_str: String = row.get(6)?;
+                let parsed_enchant_ids = if enchant_ids_str.is_empty() {
+                    Vec::new()
+                } else {
+                    enchant_ids_str
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect()
+                };
+                Ok(LootItemRecord {
+                    id: row.get(0)?,
+                    drop_id: row.get(1)?,
+                    slot: row.get(2)?,
+                    item_id: row.get(3)?,
+                    item_name: row.get(4)?,
+                    enchant_count: row.get(5)?,
+                    enchant_ids: enchant_ids_str,
+                    parsed_enchant_ids,
+                })
+            })?;
+            for item in rows {
+                let item = item?;
+                items_by_drop.entry(item.drop_id).or_default().push(item);
+            }
+        }
         for drop in &mut drops {
-            drop.items = self.get_items_for_drop(drop.id)?;
+            if let Some(items) = items_by_drop.remove(&drop.id) {
+                drop.items = items;
+            }
         }
         Ok(drops)
+    }
+
+    /// Batched version of [`Self::find_drops_for_run`] for resolving loot links
+    /// across many fights in a few SQLite queries instead of N+1.
+    ///
+    /// Each entry in `queries` is `(map_seed, boss_types, time_lo, time_hi)`.
+    /// Returns one `Vec<LootDropRecord>` per input query, ordered oldest-first.
+    pub fn find_drops_for_runs(
+        &self,
+        queries: &[(i32, Vec<i32>, i64, i64)],
+    ) -> SqlResult<Vec<Vec<LootDropRecord>>> {
+        let mut results: Vec<Vec<LootDropRecord>> = vec![Vec::new(); queries.len()];
+        if queries.is_empty() {
+            return Ok(results);
+        }
+
+        // Group query indices by non-zero map_seed, tracking per-seed time bounds.
+        let mut seed_bounds: std::collections::HashMap<i32, (i64, i64, Vec<usize>)> =
+            std::collections::HashMap::new();
+        for (idx, (seed, boss_types, time_lo, time_hi)) in queries.iter().enumerate() {
+            if *seed == 0 || !boss_types.iter().any(|&t| t > 0) {
+                continue;
+            }
+            let entry = seed_bounds
+                .entry(*seed)
+                .or_insert_with(|| (*time_lo, *time_hi, Vec::new()));
+            entry.0 = entry.0.min(*time_lo);
+            entry.1 = entry.1.max(*time_hi);
+            entry.2.push(idx);
+        }
+        if seed_bounds.is_empty() {
+            return Ok(results);
+        }
+
+        let distinct_seeds: Vec<i32> = seed_bounds.keys().copied().collect();
+        let mut candidate_drops: Vec<LootDropRecord> = Vec::new();
+        const CHUNK_SIZE: usize = 500;
+        for chunk in distinct_seeds.chunks(CHUNK_SIZE) {
+            let mut min_ts = i64::MAX;
+            let mut max_ts = i64::MIN;
+            for seed in chunk {
+                let (lo, hi, _) = &seed_bounds[seed];
+                min_ts = min_ts.min(*lo);
+                max_ts = max_ts.max(*hi);
+            }
+            let placeholders: Vec<String> =
+                (0..chunk.len()).map(|i| format!("?{}", 3 + i)).collect();
+            let sql = format!(
+                "SELECT * FROM loot_drops
+                 WHERE timestamp >= ?1 AND timestamp <= ?2
+                   AND map_seed IN ({})
+                 ORDER BY timestamp ASC, id ASC",
+                placeholders.join(", ")
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(2 + chunk.len());
+            params.push(Box::new(min_ts));
+            params.push(Box::new(max_ts));
+            for &seed in chunk {
+                params.push(Box::new(seed));
+            }
+            let chunk_drops = stmt
+                .query_map(
+                    rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+                    Self::row_to_drop,
+                )?
+                .collect::<SqlResult<Vec<_>>>()?;
+            candidate_drops.extend(chunk_drops);
+        }
+
+        // Filter candidates down to drops that actually match at least one query
+        // BEFORE loading their items, avoiding unnecessary item reads.
+        let mut matched_indices: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut needed_drops: Vec<LootDropRecord> = Vec::new();
+        for drop in candidate_drops {
+            let Some((_, _, q_indices)) = seed_bounds.get(&drop.map_seed) else {
+                continue;
+            };
+            let mut matching_queries = Vec::new();
+            for &q_idx in q_indices {
+                let (_, ref boss_types, time_lo, time_hi) = queries[q_idx];
+                if drop.timestamp >= time_lo
+                    && drop.timestamp <= time_hi
+                    && drop.mob_type > 0
+                    && boss_types.contains(&drop.mob_type)
+                {
+                    matching_queries.push(q_idx);
+                }
+            }
+            if !matching_queries.is_empty() {
+                let drop_pos = needed_drops.len();
+                needed_drops.push(drop);
+                matched_indices.push((drop_pos, matching_queries));
+            }
+        }
+
+        let hydrated = self.load_items_for_drops(needed_drops)?;
+        for (drop_pos, q_indices) in matched_indices {
+            if q_indices.len() == 1 {
+                results[q_indices[0]].push(hydrated[drop_pos].clone());
+            } else {
+                for q_idx in q_indices {
+                    results[q_idx].push(hydrated[drop_pos].clone());
+                }
+            }
+        }
+        Ok(results)
     }
 
     /// Find every loot drop belonging to one boss fight, matched by map instance
@@ -3085,10 +3525,12 @@ mod tests {
     use super::*;
 
     fn load_loot_test_assets() -> bool {
+        let Some(dir) = crate::assets::find_assets_dir() else {
+            eprintln!("skipping asset-dependent deferred migration comparison");
+            return false;
+        };
         let assets = get_asset_manager();
-        if let Some(dir) = crate::assets::find_assets_dir() {
-            assets.set_assets_dir(&dir);
-        }
+        assets.set_assets_dir(&dir);
         if !assets.try_load() {
             eprintln!("skipping asset-dependent deferred migration comparison");
             return false;
@@ -3640,6 +4082,90 @@ mod tests {
         let items_b = &b.get_recent_drops(10).unwrap()[0].items;
         assert_eq!(items_a[0].item_id, 111);
         assert_eq!(items_b[0].item_id, 222);
+    }
+
+    #[test]
+    fn items_found_query_groups_by_character_and_capped_rarity() {
+        let mut db = LootDatabase::open_in_memory().unwrap();
+        let mut drop = NewLootDrop {
+            timestamp: 1700000000000,
+            player: create_test_player(),
+            bag_type: LootBagType::White,
+            mob_type: 100,
+            mob_name: "Boss".to_string(),
+            items: vec![
+                NewLootItem {
+                    slot: 0,
+                    item_id: 111,
+                    item_name: "One".to_string(),
+                    enchant_ids: vec![],
+                },
+                NewLootItem {
+                    slot: 2,
+                    item_id: 111,
+                    item_name: "One".to_string(),
+                    enchant_ids: vec![],
+                },
+                NewLootItem {
+                    slot: 1,
+                    item_id: 111,
+                    item_name: "One".to_string(),
+                    enchant_ids: vec![1, 2, 3],
+                },
+                NewLootItem {
+                    slot: 3,
+                    item_id: 222,
+                    item_name: "Two".to_string(),
+                    enchant_ids: vec![1, 2, 3, 4, 5],
+                },
+            ],
+        };
+        db.insert_loot_drop(&drop).unwrap();
+
+        let mut other_player = create_test_player();
+        other_player.char_id = 9999;
+        drop.player = other_player;
+        drop.items = vec![NewLootItem {
+            slot: 0,
+            item_id: 333,
+            item_name: "Three".to_string(),
+            enchant_ids: vec![],
+        }];
+        db.insert_loot_drop(&drop).unwrap();
+
+        let counts = db.character_item_rarity_counts(1234).unwrap();
+        assert!(counts.contains(&(111, 0, 2)));
+        assert!(counts.contains(&(111, 3, 1)));
+        assert!(counts.contains(&(222, 4, 1)));
+        assert!(!counts.iter().any(|row| row.0 == 333));
+        assert_eq!(counts.iter().map(|row| row.2).sum::<i64>(), 4);
+    }
+
+    #[test]
+    fn reader_data_version_advances_when_writer_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("loot_history.db");
+        let mut writer = LootDatabase::open_writer(&path, None).unwrap();
+        let reader = LootDatabase::open_reader_at(&path).unwrap();
+
+        let before = reader.data_version().unwrap();
+        writer
+            .insert_loot_drop(&NewLootDrop {
+                timestamp: 1700000000000,
+                player: create_test_player(),
+                bag_type: LootBagType::White,
+                mob_type: 100,
+                mob_name: "Boss".to_string(),
+                items: vec![NewLootItem {
+                    slot: 0,
+                    item_id: 111,
+                    item_name: "One".to_string(),
+                    enchant_ids: vec![],
+                }],
+            })
+            .unwrap();
+        let after = reader.data_version().unwrap();
+        assert_ne!(before, after);
     }
 
     #[test]

@@ -11,10 +11,9 @@ use super::object_list::ObjectList;
 
 /// Case-insensitive difficulty lookup from the hardcoded table.
 pub fn dungeon_difficulty(name: &str) -> Option<f32> {
-    let lower = name.to_lowercase();
     DUNGEON_DIFFICULTIES
         .iter()
-        .find(|(n, _)| n.to_lowercase() == lower)
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, d)| *d)
 }
 
@@ -224,6 +223,7 @@ static DUNGEON_DIFFICULTIES: &[(&str, f32)] = &[
     ("Parasite Chambers", 5.5),
     ("Pirate Cave", 1.0),
     ("Plagued Nest", 8.5),
+    ("Primordial Cavern", 8.5),
     ("Puppet Master's Encore", 5.5),
     ("Puppet Master's Theatre", 4.0),
     ("Queen Bunny Chamber", 5.5),
@@ -329,5 +329,17 @@ mod key_pop_tier_tests {
         }
         // Lookup stays case-insensitive, like the rest of the table.
         assert_eq!(dungeon_difficulty("legacy spider den"), Some(1.0));
+    }
+
+    #[test]
+    fn primordial_cavern_has_wiki_difficulty() {
+        assert_eq!(dungeon_difficulty("Primordial Cavern"), Some(8.5));
+        assert_eq!(
+            key_pop_tier("Primordial Cavern Portal"),
+            Some(KeyPopTier::Exaltation)
+        );
+        assert!(dungeons_in_difficulty_range(8.5, 8.5)
+            .iter()
+            .any(|(name, _)| *name == "Primordial Cavern"));
     }
 }

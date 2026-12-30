@@ -203,15 +203,21 @@ impl MissionTracker {
         if !changed {
             return;
         }
-        // A live delta can complete a mission; remember it as satisfied so a
-        // later cooldown reset cannot re-lock the missions behind it.
+        // A live delta can complete a mission; flip InProgress -> Claimable,
+        // remember it as satisfied so a later cooldown reset cannot re-lock the
+        // missions behind it, and clear any stale `<LockedMissions>` entries on
+        // children whose prerequisites are now met.
         if self
             .mission_def(entry.season_id, entry.mission_id)
             .is_some_and(|def| def.is_complete(&self.runtime[&key].progress))
         {
             if let Some(rt) = self.runtime.get_mut(&key) {
                 rt.ever_satisfied = true;
+                if matches!(rt.state, None | Some(MissionState::InProgress)) {
+                    rt.state = Some(MissionState::Claimable);
+                }
             }
+            self.unlock_satisfied_children(entry.season_id);
         }
         self.touch();
     }
@@ -248,6 +254,7 @@ impl MissionTracker {
         // treats the cooldown as already elapsed -- resetting progress and
         // dropping it back to "In progress" instead of "On cooldown".
         rt.claimed_at = Some(now_unix());
+        self.unlock_satisfied_children(pending.season_id);
         self.touch();
     }
 
@@ -348,6 +355,30 @@ impl MissionTracker {
             season_name,
             defs_loaded: true,
             entries,
+        }
+    }
+
+    /// Clear stale `<LockedMissions>` entries for missions in `season_id` whose
+    /// `parentsStr` prerequisites have all been satisfied live. Root missions
+    /// (`parents.is_empty()`) keep any server-reported lock untouched.
+    fn unlock_satisfied_children(&mut self, season_id: i32) {
+        let Some(defs) = self.defs.as_ref() else {
+            return;
+        };
+        let Some(season) = defs.season(season_id) else {
+            return;
+        };
+        let to_unlock: Vec<(i32, i32)> = season
+            .missions
+            .iter()
+            .filter(|def| {
+                let parents = def.parents();
+                !parents.is_empty() && parents.iter().all(|&p| self.mission_satisfied(season, p))
+            })
+            .map(|def| (season_id, def.id))
+            .collect();
+        for key in to_unlock {
+            self.locked.remove(&key);
         }
     }
 
@@ -476,11 +507,11 @@ impl MissionTracker {
         let state = if is_locked {
             MissionState::Locked
         } else {
-            rt.and_then(|r| r.state).unwrap_or(if complete {
-                MissionState::Claimable
-            } else {
-                MissionState::InProgress
-            })
+            match rt.and_then(|r| r.state) {
+                Some(MissionState::InProgress) | None if complete => MissionState::Claimable,
+                Some(s) => s,
+                None => MissionState::InProgress,
+            }
         };
         // A repeatable mission that's been claimed is on cooldown; it
         // restarts `interval` after the last claim.
@@ -1671,5 +1702,51 @@ mod tests {
         let v = t.build_view();
         assert_eq!(entry_in(&v, 53, 2).objectives[0].have, 10);
         assert_ne!(entry_in(&v, 53, 2).state, MissionState::Locked);
+    }
+
+    #[test]
+    fn live_completion_marks_claimable_and_unlocks_server_locked_children() {
+        let mut t = MissionTracker::new();
+        t.apply_definitions(parse_client_seasons(ROLLOVER_DEFS).unwrap());
+        // Mission 1 starts InProgress (state 0); missions 2 and 3 are explicitly
+        // listed in `<LockedMissions>` from the initial HTTP snapshot.
+        t.apply_player_missions(realmhound_core::api::parse_player_missions(
+            "<Missions><TreesUnlocked>55</TreesUnlocked>\
+             <LockedMissions>;55,2;55,3</LockedMissions>\
+             <Season id=\"55\">1,40,0|2,0,0|3,0,0</Season></Missions>",
+        ));
+        let before = t.build_view();
+        assert_eq!(entry_in(&before, 55, 1).state, MissionState::InProgress);
+        assert_eq!(entry_in(&before, 55, 2).state, MissionState::Locked);
+        assert_eq!(entry_in(&before, 55, 3).state, MissionState::Locked);
+
+        // Live packet-165 completes mission 1 (40 + 35 = 75/75): mission 1 must
+        // flip to Claimable immediately and child mission 2 must unlock to
+        // InProgress even though `<LockedMissions>` previously listed `55,2`.
+        t.apply_prog(&ProgEntry {
+            season_id: 55,
+            mission_id: 1,
+            values: vec![35],
+        });
+        let after_complete = t.build_view();
+        assert_eq!(
+            entry_in(&after_complete, 55, 1).state,
+            MissionState::Claimable
+        );
+        assert_eq!(
+            entry_in(&after_complete, 55, 2).state,
+            MissionState::InProgress
+        );
+        assert_eq!(entry_in(&after_complete, 55, 3).state, MissionState::Locked);
+
+        // Claiming mission 1 transitions it to Claimed while keeping mission 2 unlocked.
+        t.record_claim_request(1, 55, 1);
+        t.confirm_claim(1, true);
+        let after_claim = t.build_view();
+        assert_eq!(entry_in(&after_claim, 55, 1).state, MissionState::Claimed);
+        assert_eq!(
+            entry_in(&after_claim, 55, 2).state,
+            MissionState::InProgress
+        );
     }
 }

@@ -61,6 +61,35 @@ impl BossGroup {
         }
     }
 
+    /// Stable bit position for `history_cards.boss_group_mask`.
+    pub const fn bit(self) -> u32 {
+        match self {
+            BossGroup::Exaltation => 1 << 0,
+            BossGroup::Expert => 1 << 1,
+            BossGroup::Adept => 1 << 2,
+            BossGroup::Beginner => 1 << 3,
+            BossGroup::BeaconGuardian => 1 << 4,
+            BossGroup::RookieHero => 1 << 5,
+            BossGroup::AdeptHero => 1 << 6,
+            BossGroup::VeteranHero => 1 << 7,
+            BossGroup::AdeptEncounter => 1 << 8,
+            BossGroup::VeteranEncounter => 1 << 9,
+            BossGroup::SeasonalEncounter => 1 << 10,
+            BossGroup::TreasureCrate => 1 << 11,
+        }
+    }
+
+    /// Combine persisted group keys into a bitmask (`0` if none are known).
+    pub fn mask_from_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> u32 {
+        let mut mask = 0u32;
+        for key in keys {
+            if let Some(group) = Self::from_str(key) {
+                mask |= group.bit();
+            }
+        }
+        mask
+    }
+
     /// Parse from the persisted string form.
     pub fn from_str(s: &str) -> Option<Self> {
         Some(match s {
@@ -227,6 +256,18 @@ impl BossGroup {
     }
 }
 
+/// Object type of Jotunn, the winter Runic Tundra event boss.
+pub const JOTUNN_BOSS_ID: i32 = 42371;
+
+/// Object type of Snowy the Frost God, the Oryxmas realm event boss.
+pub const SNOWY_FROST_GOD_BOSS_ID: i32 = 25611;
+
+/// Object type of Jack Frost, the player-summoned Oryxmas realm event boss.
+pub const JACK_FROST_BOSS_ID: i32 = 46045;
+
+/// Object type of Permafrost Lord, the Oryxmas realm event boss.
+pub const PERMAFROST_LORD_BOSS_ID: i32 = 3871;
+
 /// In-game object type of the Kogbold Expedition Engine locomotive (`0x3987`,
 /// id_name "Train Encounter"). The realm train is spawned, tracked and labeled
 /// under several segment object types whose sprites are mid-train cars, so
@@ -283,12 +324,17 @@ fn curate_adept_encounters(raw: Vec<(i32, String)>) -> Vec<CatalogEntry> {
     const TEMPLE_ENCOUNTER: i32 = 22148;
     const JADE_STATUE: i32 = 22149;
     const GARNET_STATUE: i32 = 22150;
+    // Unused rework duplicate of Cube God (22009); off-season it dedupes away
+    // by name, but during reskins it would leak in as a second Cube God entry.
+    const CUBE_GOD_REWORK: i32 = 48027;
 
     let mut entries: Vec<CatalogEntry> = raw
         .into_iter()
         // Beach Bum is a biome miniboss, not an encounter; the statues are
         // surfaced via the merged Temple Encounter row below.
-        .filter(|(id, _)| *id != BEACH_BUM && *id != JADE_STATUE && *id != GARNET_STATUE)
+        .filter(|(id, _)| {
+            *id != BEACH_BUM && *id != JADE_STATUE && *id != GARNET_STATUE && *id != CUBE_GOD_REWORK
+        })
         .map(|(id, name)| match id {
             TEMPLE_ENCOUNTER => CatalogEntry {
                 sprite_ids: vec![JADE_STATUE, GARNET_STATUE],
@@ -313,12 +359,17 @@ fn curate_adept_encounters(raw: Vec<(i32, String)>) -> Vec<CatalogEntry> {
         // Encounter selector. Carries the ADEPT label (not ADEPT_ENCOUNTER).
         (2471, "Mysterious Crystal"),
     ];
-    for &(id, name) in ADDITIONS {
+    let am = get_asset_manager();
+    for &(id, fallback_name) in ADDITIONS {
+        let display_name = am
+            .object_name(id)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| fallback_name.to_string());
         if !entries
             .iter()
-            .any(|e| e.sprite_ids.contains(&id) || e.name.eq_ignore_ascii_case(name))
+            .any(|e| e.sprite_ids.contains(&id) || e.name.eq_ignore_ascii_case(&display_name))
         {
-            entries.push(CatalogEntry::single(id, name.to_string()));
+            entries.push(CatalogEntry::single(id, display_name));
         }
     }
     // Re-sort by the (possibly overridden) display name.
@@ -1003,6 +1054,35 @@ pub fn dungeon_for_mark_name(name: &str) -> Option<&'static str> {
         .map(|(_, dungeon)| *dungeon)
 }
 
+/// The canonical dungeon a boss Mark item belongs to, resolved from the Mark's
+/// display name. `None` when the item is not a Mark whose dungeon is curated.
+pub fn dungeon_for_mark_item(item_id: i32) -> Option<&'static str> {
+    let name = get_asset_manager().object_name(item_id)?;
+    dungeon_for_mark_name(&name)
+}
+
+/// The main boss of a dungeon: the single boss [`DUNGEON_BOSSES`] lists for it.
+///
+/// Returns `None` for a dungeon with no catalog entry, and for one catalogued
+/// with several *distinct* bosses (alternate forms of a shared instance, e.g.
+/// Oryx's Castle's Stone Guardians and Janus). No single object type can stand
+/// for those, so callers must keep their existing heuristics.
+pub fn main_boss_for_dungeon(dungeon: &str) -> Option<(i32, &'static str)> {
+    let dungeon = dungeon.trim();
+    let mut found: Option<(i32, &'static str)> = None;
+    for (_, _, object_type, name, catalogued_dungeon) in DUNGEON_BOSSES {
+        if !catalogued_dungeon.eq_ignore_ascii_case(dungeon) {
+            continue;
+        }
+        match found {
+            Some((known, _)) if known != *object_type => return None,
+            Some(_) => {}
+            None => found = Some((*object_type, *name)),
+        }
+    }
+    found
+}
+
 /// Realm encounters capped per realm (`PerRealmMax` in the game's
 /// `encounters.xml`): they spawn only a limited number of times over a realm's
 /// life, unlike ordinary encounters that respawn all realm long. Keyed by the
@@ -1126,6 +1206,7 @@ pub const SEASONAL_NOTIFY_EXCLUDED_IDS: &[i32] = &[
     8813,  // Dimitus
     49743, // Black Blade Ozuchi
     38284, // Crackjaw Gregg
+    39828, // Ice Sculpture (Easy/Hard seasonal dungeon post-boss)
     49718, // Izel the Grand Shaman
     49730, // Nefret the Pharaoh
     49708, // Pirate Queen Ramm
@@ -1137,16 +1218,19 @@ pub const SEASONAL_NOTIFY_EXCLUDED_IDS: &[i32] = &[
 
 /// Curated seasonal/special bosses shown in the "Seasonal and Special bosses"
 /// filter tooltip. One representative sprite id per boss: multi-
-/// variant bosses (Prismimic, Dimitus, The Wanderer, Key Fairy) collapse to a
-/// single row so the catalog is not cluttered with difficulty duplicates.
+/// variant bosses (Prismimic, Dimitus, The Wanderer, Ice Sculpture, Key Fairy)
+/// collapse to a single row so the catalog is not cluttered with difficulty
+/// duplicates.
 const SPECIAL_BOSS_CATALOG: &[(i32, &str)] = &[
     (44020, "The Glitch"),
-    (42371, "Jotunn"),
+    (JOTUNN_BOSS_ID, "Jotunn"),
     (42255, "The Hemomancer"),
     (38282, "Pitchfork Pete"),
     (38283, "Sticky Fudgefoot"),
     (38284, "Crackjaw Gregg"),
+    (39828, "Ice Sculpture"),
     (19247, "Prismimic"),
+    (19246, "The Keyper"),
     (19233, "Keyper Towers"),
     (8813, "Dimitus"),
     (49755, "The Wanderer"),
@@ -1365,6 +1449,45 @@ mod tests {
             Some("Oryx's Chamber")
         );
         assert_eq!(dungeon_for_mark_name("Concentrated Soul Fire"), None);
+    }
+
+    #[test]
+    fn ice_sculpture_classifies_as_seasonal_special_boss() {
+        // Easy Ice Sculpture spawns in Adept dungeons and Hard in Exaltation
+        // dungeons; both stay in the Seasonal and Special bosses category.
+        for (dungeon, boss_type) in [("Fungal Cavern", 0x9b94), ("The Shatters", 0x9bac)] {
+            assert_eq!(
+                boss_group(dungeon, boss_type, "Ice Sculpture"),
+                Some(BossGroup::SeasonalEncounter),
+                "{dungeon} Ice Sculpture"
+            );
+        }
+        assert_eq!(
+            boss_group("The Shatters", 29039, "The Forgotten King"),
+            Some(BossGroup::Exaltation)
+        );
+    }
+
+    #[test]
+    fn dungeons_resolve_to_their_single_main_boss() {
+        // Ice Citadel's run card anchors on Esben, not on his summoned Munin.
+        assert_eq!(
+            main_boss_for_dungeon("Ice Citadel"),
+            Some((40166, "Esben the Neurotic"))
+        );
+        assert_eq!(
+            main_boss_for_dungeon("ice citadel"),
+            Some((40166, "Esben the Neurotic"))
+        );
+        assert_eq!(
+            main_boss_for_dungeon("Lost Halls"),
+            Some((45073, "Marble Colossus"))
+        );
+        // Shared instances with several distinct bosses have no single main
+        // boss; callers must keep their own heuristics for these.
+        assert_eq!(main_boss_for_dungeon("Oryx's Castle"), None);
+        assert_eq!(main_boss_for_dungeon("Abyss of Demons"), None);
+        assert_eq!(main_boss_for_dungeon("Not a Dungeon"), None);
     }
 
     #[test]

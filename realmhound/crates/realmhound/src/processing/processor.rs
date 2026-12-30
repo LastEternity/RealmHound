@@ -1,6 +1,6 @@
 //! The `PacketProcessor` owns the full packet-processing model and runs the
 //! entire `process_packets` + `dispatch_event` pipeline, emitting derived
-//! [`UiUpdate`]s and maintaining a coalesced [`ViewState`] snapshot.
+//! [`WorkerAction`]s and maintaining a coalesced [`ViewState`] snapshot.
 //!
 //! Session 1: driven synchronously from the UI's `update()`. Session 2 moves it
 //! onto a worker thread; the public surface (`process_available`, `apply_control`,
@@ -18,10 +18,12 @@ use realmhound_core::{
     session::{AccountVerifyResult, HelloAction},
     stats::{
         exalt_proficiency::mastery_dmg_tenths, extract_account_identity, extract_encounter_spawns,
-        extract_inventory_changes, extract_pet_identity, extract_pet_inventory_updates,
-        parse_player_appearance, parse_player_inventory, shot_damage_bonus, ShotDamageBonus,
+        extract_inventory_changes, extract_pet_backpack_slots, extract_pet_identity,
+        extract_pet_inventory_updates, parse_player_appearance, parse_player_inventory,
+        shot_damage_bonus, ShotDamageBonus,
     },
     stream::{parse_tcp_segment, ConnectionKey, TcpReassembler},
+    thanks::AreaUnlockKind,
     vault::{
         AccountData, AccountDataRepository, CloseCallSync, LiveVaultData, LiveVaultItem,
         StatAwardSync, VaultType,
@@ -29,6 +31,7 @@ use realmhound_core::{
     GameEvent, GameSession, PacketRouter, RouteResult, Settings,
 };
 
+use super::party_alerts::{party_alerts, PartyAlertTracker};
 use super::realm_discovery::RealmDiscovery;
 use crate::panels::chat::{ChatMessage, ChatType};
 use crate::processing::mission_tracker::{MissionTracker, MissionView};
@@ -37,13 +40,14 @@ use crate::sound::SoundType;
 use super::contract::{
     AccountOperationScope, AudioCommand, ControlMsg, DbCloseError, EncounterSet, EncounterView,
     FeedContext, FeedContextEntry, FeedContextEvent, LiveEventEntry, LiveEventView,
-    LiveEventWindow, PartyMemberView, PartyView, QuestView, TokenState, UiPayload, UiUpdate,
-    ViewState,
+    LiveEventWindow, LiveLootSnapshot, PartyMemberView, PartyView, QuestView, TokenState,
+    ViewState, WorkerAction,
 };
 use realmhound_core::account::{AccountId, AccountKey};
+use realmhound_core::watchlist::Watchlist;
 
 /// Player appearance observed from world updates, kept across party refreshes.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct PartyAppearance {
     class_id: i32,
     skin_id: i32,
@@ -131,7 +135,8 @@ enum AreaUnlockMsg {
         item_name: &'static str,
         /// Full entry title, e.g. "Wine Cellar unlocked".
         title: &'static str,
-        short: &'static str,
+        /// Which customized "thank you" template the entry uses.
+        kind: AreaUnlockKind,
         popper: String,
     },
     /// A Lost Halls Rune monument activation. These are accumulated (last popper
@@ -147,15 +152,23 @@ enum AreaUnlockMsg {
 /// Map a dungeon display name to its area-unlock Live Feed entry, or `None` for
 /// dungeons that don't produce a pop.
 fn dungeon_unlock_single(dungeon: &str, popper: String) -> Option<AreaUnlockMsg> {
-    let (item_name, title, short) = match dungeon.trim() {
-        "Wine Cellar" => ("Wine Cellar Incantation", "Wine Cellar unlocked", "inc"),
-        "The Void" => ("Vial of Pure Darkness", "The Void unlocked", "vial"),
+    let (item_name, title, kind) = match dungeon.trim() {
+        "Wine Cellar" => (
+            "Wine Cellar Incantation",
+            "Wine Cellar unlocked",
+            AreaUnlockKind::Inc,
+        ),
+        "The Void" => (
+            "Vial of Pure Darkness",
+            "The Void unlocked",
+            AreaUnlockKind::Vial,
+        ),
         _ => return None,
     };
     Some(AreaUnlockMsg::Single {
         item_name,
         title,
-        short,
+        kind,
         popper,
     })
 }
@@ -281,10 +294,9 @@ fn parse_area_unlock_json(message: &str) -> Option<AreaUnlockMsg> {
 }
 
 /// The full packet-processing model. Owns the game session, combat engine,
-/// loot tracker, and account data, and emits [`UiUpdate`]s for the UI.
+/// loot tracker, and account data, and emits [`WorkerAction`]s for the worker.
 /// Worker-side record of a recent boss callout for alert dedup.
 struct RecentBossCallAlert {
-    boss_id: i32,
     boss_name: String,
     realm: Option<String>,
     at: std::time::Instant,
@@ -358,12 +370,27 @@ pub struct PacketProcessor {
     // --- View bookkeeping ---
     /// Bumps on every character-cache mutation (drives the characters mirror).
     char_view_gen: u64,
+    /// Bumps only when character/pet/vault inventories change (not on fame/stat/dust ticks).
+    inventory_gen: u64,
+    /// Bumps only when wardrobe unlocks or forge blueprints change.
+    unlocks_gen: u64,
     /// Bumps on every live-vault mutation (drives vault/Treasury resync).
     vault_view_gen: u64,
-    /// Monotonic sequence for emitted updates.
-    seq: u64,
-    /// Scratch buffer of updates emitted for the current `process_available` call.
-    updates: Vec<UiUpdate>,
+    /// Bumps when stored Combat History cards change without a new fight row.
+    combat_history_rev: u64,
+    /// Bumps when one or more loot drops were recorded or repaired.
+    loot_history_rev: u64,
+    /// Lossless worker-owned session Live Loot tally and recent list.
+    live_loot: LiveLootSnapshot,
+    /// Scratch buffer of worker-only side effects emitted for the current batch.
+    actions: Vec<WorkerAction>,
+    /// Watchlist snapshot for worker-side banlist/watchlist party alerts.
+    watchlist: Watchlist,
+    /// Per-party-stay dedup state for banlist/watchlist Live Feed alerts.
+    party_alert_tracker: PartyAlertTracker,
+    /// Test-only record of dispatched events for candidate-buffer replay tests.
+    #[cfg(test)]
+    dispatched_events: Vec<GameEvent>,
     repaired_combat_dirty: bool,
     repaired_loot_dirty: bool,
     loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog,
@@ -378,6 +405,10 @@ pub struct PacketProcessor {
     /// calls that arrive within [`REALM_JOIN_SETTLE`] of entering a realm.
     /// `None` outside a realm (nexus/dungeon) or after a disconnect.
     realm_entered_at: Option<std::time::Instant>,
+
+    /// When the current map was entered (any map type), used to suppress the
+    /// initial `Update` object burst from triggering dungeon-portal sounds.
+    map_entered_at: Option<std::time::Instant>,
 
     /// Realm-scoped latch for the Keyper crystal-tower notification. Set when a
     /// "towers appeared" cue fires; reset when The Keyper spawns (the towers
@@ -432,6 +463,12 @@ pub struct PacketProcessor {
     /// connection is verified so an unverified/foreign candidate never releases
     /// credentials. Cleared when the candidate is discarded.
     pending_credential: Option<PendingCredential>,
+    /// Capture timestamp of the most recent non-terminating **incoming**
+    /// (server → client, `src_port == 2050`) TCP segment seen on
+    /// `main_connection` (seeded on `HELLO`). Outbound retransmissions on a dead
+    /// VPN socket do NOT refresh this, so silent VPN drops without FIN/RST are
+    /// detected immediately.
+    last_main_incoming_ts: Option<chrono::DateTime<chrono::Utc>>,
     /// Last applied generation for Realm-API account-data completions.
     last_account_gen: u64,
     /// Last applied generation for seasonal-mission completions.
@@ -456,6 +493,7 @@ pub struct PacketProcessor {
     realm_close_pending: bool,
     portal_anchor: Option<std::time::Instant>,
     learned_mod_sets: std::collections::HashMap<String, Vec<Vec<String>>>,
+    learned_event_tags: crate::panels::live_feed::EventModTagsByDungeon,
     last_learned_fp: Option<i32>,
     portal_spawns: std::collections::HashMap<i32, std::time::Instant>,
     known_appearance: std::collections::HashMap<String, PartyAppearance>,
@@ -488,6 +526,24 @@ struct PendingCredential {
 /// as the server's join-time state replay (not witnessed spawns) and dropped.
 const REALM_JOIN_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Portals already visible when a map loads arrive in the first `Update`; ignore
+/// them for this long so entering a busy Nexus/realm does not fire every portal
+/// notification at once. Portals opened later in the map still notify.
+const PORTAL_MAP_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a newly observed portal in the player's FOV should play the Dungeons
+/// "Portal" notification. Hub maps (Nexus, Bazaar, Guild Hall) are excluded, and
+/// the initial map-load object burst is suppressed until [`PORTAL_MAP_SETTLE`].
+fn portal_sound_armed(
+    map_is_hub: bool,
+    map_entered_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    !map_is_hub
+        && map_entered_at
+            .is_some_and(|entered| now.saturating_duration_since(entered) >= PORTAL_MAP_SETTLE)
+}
+
 /// Safety cap on the tentative-connection event buffer. The identifying
 /// `Update` normally arrives within the first handful of packets, so this is
 /// only a guard against unbounded growth on a connection that never verifies
@@ -498,6 +554,12 @@ const PENDING_EVENT_CAP: usize = 4096;
 /// never identifies itself in this window is dropped so its buffered events are
 /// released and the main slot is freed for the next connection.
 const IDENTITY_TIMEOUT_MS: i64 = 60_000;
+
+/// How long `main_connection` must receive zero **incoming** server packets
+/// before a new `HELLO` on a different socket is treated as a reconnect after a
+/// silent network/VPN drop (no FIN/RST) rather than a simultaneous mule client.
+/// Live RotMG servers send `NewTick`/`Ping` every ~200 ms (10+ ticks in 2 s).
+const STALE_MAIN_CONNECTION_MS: i64 = 2_000;
 
 /// How long after an empty `BloodRitual` spawn snapshot the game has to report the
 /// active id before the ritual is treated as switched off. Captures show the id
@@ -541,7 +603,7 @@ impl PacketProcessor {
             .and_then(|cutoff| LootTracker::with_database(&loot_path, Some(&combat_path), cutoff))
         {
             Ok(tracker) => {
-                tracing::info!("[LOOT] Initialized loot tracker with database");
+                tracing::debug!("[LOOT] Initialized loot tracker with database");
                 tracker
             }
             Err(e) => {
@@ -578,14 +640,23 @@ impl PacketProcessor {
             pet_object_buffer: std::collections::HashMap::new(),
             enriched_pet_object_id: None,
             char_view_gen: 0,
+            inventory_gen: 0,
+            unlocks_gen: 0,
             vault_view_gen: 0,
-            seq: 0,
-            updates: Vec::new(),
+            combat_history_rev: 0,
+            loot_history_rev: 0,
+            live_loot: LiveLootSnapshot::default(),
+            actions: Vec::new(),
+            watchlist: Watchlist::new(),
+            party_alert_tracker: PartyAlertTracker::default(),
+            #[cfg(test)]
+            dispatched_events: Vec::new(),
             repaired_combat_dirty: false,
             repaired_loot_dirty: false,
             loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog::default(),
             recorder: None,
             realm_entered_at: None,
+            map_entered_at: None,
             keyper_towers_announced: false,
             keyper_realm: None,
             realm_discovery: RealmDiscovery::default(),
@@ -594,6 +665,7 @@ impl PacketProcessor {
             mission_tracker: MissionTracker::new(),
             selected_scope: None,
             pending_credential: None,
+            last_main_incoming_ts: None,
             last_account_gen: 0,
             current_realm: None,
             server_name: None,
@@ -612,6 +684,7 @@ impl PacketProcessor {
             realm_close_pending: false,
             portal_anchor: None,
             learned_mod_sets: std::collections::HashMap::new(),
+            learned_event_tags: std::collections::HashMap::new(),
             last_learned_fp: None,
             portal_spawns: std::collections::HashMap::new(),
             known_appearance: std::collections::HashMap::new(),
@@ -697,14 +770,23 @@ impl PacketProcessor {
             pet_object_buffer: std::collections::HashMap::new(),
             enriched_pet_object_id: None,
             char_view_gen: 0,
+            inventory_gen: 0,
+            unlocks_gen: 0,
             vault_view_gen: 0,
-            seq: 0,
-            updates: Vec::new(),
+            combat_history_rev: 0,
+            loot_history_rev: 0,
+            live_loot: LiveLootSnapshot::default(),
+            actions: Vec::new(),
+            watchlist: Watchlist::new(),
+            party_alert_tracker: PartyAlertTracker::default(),
+            #[cfg(test)]
+            dispatched_events: Vec::new(),
             repaired_combat_dirty: false,
             repaired_loot_dirty: false,
             loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog::default(),
             recorder: None,
             realm_entered_at: None,
+            map_entered_at: None,
             keyper_towers_announced: false,
             keyper_realm: None,
             realm_discovery: RealmDiscovery::default(),
@@ -713,6 +795,7 @@ impl PacketProcessor {
             mission_tracker: MissionTracker::new(),
             selected_scope: None,
             pending_credential: None,
+            last_main_incoming_ts: None,
             last_account_gen: 0,
             current_realm: None,
             server_name: None,
@@ -731,6 +814,7 @@ impl PacketProcessor {
             realm_close_pending: false,
             portal_anchor: None,
             learned_mod_sets: std::collections::HashMap::new(),
+            learned_event_tags: std::collections::HashMap::new(),
             last_learned_fp: None,
             portal_spawns: std::collections::HashMap::new(),
             known_appearance: std::collections::HashMap::new(),
@@ -768,14 +852,23 @@ impl PacketProcessor {
             pet_object_buffer: std::collections::HashMap::new(),
             enriched_pet_object_id: None,
             char_view_gen: 0,
+            inventory_gen: 0,
+            unlocks_gen: 0,
             vault_view_gen: 0,
-            seq: 0,
-            updates: Vec::new(),
+            combat_history_rev: 0,
+            loot_history_rev: 0,
+            live_loot: LiveLootSnapshot::default(),
+            actions: Vec::new(),
+            watchlist: Watchlist::new(),
+            party_alert_tracker: PartyAlertTracker::default(),
+            #[cfg(test)]
+            dispatched_events: Vec::new(),
             repaired_combat_dirty: false,
             repaired_loot_dirty: false,
             loot_maintenance_log: realmhound_core::maintenance::MaintenanceLog::default(),
             recorder: None,
             realm_entered_at: None,
+            map_entered_at: None,
             keyper_towers_announced: false,
             keyper_realm: None,
             realm_discovery: RealmDiscovery::default(),
@@ -784,6 +877,7 @@ impl PacketProcessor {
             mission_tracker: MissionTracker::new(),
             selected_scope: None,
             pending_credential: None,
+            last_main_incoming_ts: None,
             last_account_gen: 0,
             current_realm: None,
             server_name: None,
@@ -802,6 +896,7 @@ impl PacketProcessor {
             realm_close_pending: false,
             portal_anchor: None,
             learned_mod_sets: std::collections::HashMap::new(),
+            learned_event_tags: std::collections::HashMap::new(),
             last_learned_fp: None,
             portal_spawns: std::collections::HashMap::new(),
             known_appearance: std::collections::HashMap::new(),
@@ -863,6 +958,8 @@ impl PacketProcessor {
             account_verified: self.session.connection.is_account_verified(),
             ignored_count: self.reassembler.ignored_count(),
             char_view_gen: self.char_view_gen,
+            inventory_gen: self.inventory_gen,
+            unlocks_gen: self.unlocks_gen,
             vault_view_gen: self.vault_view_gen,
             account_generation: self.account_data.generation(),
             capture_health: metrics.health(),
@@ -872,6 +969,10 @@ impl PacketProcessor {
             capture_packets_dropped: metrics.packets_dropped_unsynced,
             capture_unsync_ms: metrics.total_unsync_duration_ms(),
             capture_queue_drops: metrics.queue_drops,
+            capture_decoys_dropped: metrics.decoy_segments_dropped,
+            capture_hello_rejected: metrics.hello_candidates_rejected,
+            capture_overlap_trimmed: metrics.overlap_bytes_trimmed,
+            capture_hello_missing: metrics.hello_missing_detected,
             mission_view_gen: self.mission_tracker.generation(),
             token_gen: self.token_gen,
             party_rev: self.party.rev,
@@ -879,6 +980,9 @@ impl PacketProcessor {
             quest_rev: self.quest_rev,
             live_event_rev: self.live_events.rev,
             feed_rev: self.feed.rev,
+            combat_history_rev: self.combat_history_rev,
+            loot_history_rev: self.loot_history_rev,
+            live_loot_rev: self.live_loot.rev,
             loot_boost_secs: self.session.player.loot_boost_secs,
             map_pauses_boost_timers: self.live_char_id.is_none()
                 || self.session.map.pauses_boost_timers(),
@@ -898,6 +1002,11 @@ impl PacketProcessor {
     /// The authoritative party membership.
     pub fn party_view(&self) -> PartyView {
         self.party.clone()
+    }
+
+    /// The authoritative Live Loot session tally & recent drops.
+    pub fn live_loot_snapshot(&self) -> LiveLootSnapshot {
+        self.live_loot.clone()
     }
 
     /// Shared settings handle for worker-side side effects.
@@ -1189,7 +1298,7 @@ impl PacketProcessor {
                 } = &mut entry.event
                 {
                     *stored = origin.clone().unwrap_or_default();
-                    Some(UiPayload::DungeonCallout {
+                    Some(WorkerAction::DungeonCallout {
                         display_name: display_name.clone(),
                         modifiers: modifiers.clone(),
                         grade: grade.clone(),
@@ -1209,7 +1318,18 @@ impl PacketProcessor {
     /// The worker-owned Live Feed context.
     pub fn feed_context(&self) -> FeedContext {
         let mut feed = self.feed.clone();
-        feed.learned_mod_sets = self.learned_mod_sets.clone();
+        let (enabled, runs) = self.event_mod_learning_settings();
+        let mut sets = self.learned_mod_sets.clone();
+        let mut tags = self.learned_event_tags.clone();
+        crate::panels::live_feed::reconcile_event_mod_tags(
+            &mut sets,
+            &mut tags,
+            std::time::SystemTime::now(),
+            enabled,
+            runs,
+        );
+        feed.learned_mod_sets = sets;
+        feed.learned_event_tags = tags;
         feed.current.discovery_scope = self.realm_discovery.scope();
         feed.current.discovery_reset_at = self.realm_discovery.reset_at();
         feed.current.discoveries = self.realm_discovery.state();
@@ -1236,34 +1356,62 @@ impl PacketProcessor {
             if !class_ids::is_player_class(class_id) {
                 continue;
             }
-            let stat = |kind: StatType| obj.status.stats.iter().find(|s| s.stat_type == kind);
-            let Some(name) = stat(StatType::Name).and_then(|s| s.string_stat_value.clone()) else {
+            let mut name_opt: Option<&str> = None;
+            let mut skin_id = 0i32;
+            let mut tex1 = 0u32;
+            let mut tex2 = 0u32;
+            let mut guild_opt: Option<&str> = None;
+            for s in &obj.status.stats {
+                match s.stat_type {
+                    StatType::Name => name_opt = s.string_stat_value.as_deref(),
+                    StatType::SkinId => skin_id = s.stat_value,
+                    StatType::Texture1 => tex1 = s.stat_value as u32,
+                    StatType::Texture2 => tex2 = s.stat_value as u32,
+                    StatType::GuildName => {
+                        guild_opt = s.string_stat_value.as_deref().filter(|g| !g.is_empty());
+                    }
+                    _ => {}
+                }
+            }
+            let Some(name_str) = name_opt else {
                 continue;
             };
             let appearance = PartyAppearance {
                 class_id,
-                skin_id: stat(StatType::SkinId).map(|s| s.stat_value).unwrap_or(0),
-                tex1: stat(StatType::Texture1)
-                    .map(|s| s.stat_value as u32)
-                    .unwrap_or(0),
-                tex2: stat(StatType::Texture2)
-                    .map(|s| s.stat_value as u32)
-                    .unwrap_or(0),
-                guild: stat(StatType::GuildName)
-                    .and_then(|s| s.string_stat_value.clone())
-                    .filter(|g| !g.is_empty()),
+                skin_id,
+                tex1,
+                tex2,
+                guild: guild_opt.map(str::to_string),
             };
             // Keep sightings even before they join, so a party list refresh can
-            // hydrate them.
-            self.known_appearance
-                .insert(name.clone(), appearance.clone());
-            let Some(member) = self.party.members.iter_mut().find(|m| m.name == name) else {
+            // hydrate them; cap size to prevent unbounded growth in long sessions.
+            const MAX_KNOWN_APPEARANCE: usize = 1024;
+            if self.known_appearance.len() >= MAX_KNOWN_APPEARANCE
+                && !self.known_appearance.contains_key(name_str)
+            {
+                let party_names: std::collections::HashSet<&str> =
+                    self.party.members.iter().map(|m| m.name.as_str()).collect();
+                self.known_appearance
+                    .retain(|k, _| party_names.contains(k.as_str()));
+            }
+            if let Some(existing) = self.known_appearance.get_mut(name_str) {
+                if *existing != appearance {
+                    *existing = appearance.clone();
+                }
+            } else {
+                self.known_appearance
+                    .insert(name_str.to_string(), appearance.clone());
+            }
+            let Some(member) = self.party.members.iter_mut().find(|m| m.name == name_str) else {
                 continue;
             };
-            let mut next = member.clone();
-            appearance.apply(&mut next);
-            if *member != next {
-                *member = next;
+            let member_changed = member.class_id != Some(appearance.class_id)
+                || member.skin_id != appearance.skin_id
+                || member.tex1 != appearance.tex1
+                || member.tex2 != appearance.tex2
+                || member.guild != appearance.guild;
+            if member_changed {
+                appearance.apply(member);
                 changed = true;
             }
         }
@@ -1272,12 +1420,51 @@ impl PacketProcessor {
         }
     }
 
+    fn event_mod_learning_settings(&self) -> (bool, usize) {
+        self.settings
+            .read()
+            .map(|s| {
+                (
+                    s.live_feed.learn_event_mods,
+                    s.live_feed.learn_event_mods_runs.clamp(
+                        *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.start(),
+                        *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.end(),
+                    ) as usize,
+                )
+            })
+            .unwrap_or((
+                false,
+                realmhound_core::settings::LEARN_EVENT_MOD_RUNS_DEFAULT as usize,
+            ))
+    }
+
     /// Record a dungeon entry's modifier set for learned event mods.
     pub(crate) fn remember_dungeon_mods(&mut self, dungeon: &str, tokens: &[String]) {
-        crate::panels::live_feed::remember_dungeon_mods(
+        self.remember_dungeon_mods_at(dungeon, tokens, std::time::SystemTime::now());
+    }
+
+    pub(crate) fn remember_dungeon_mods_at(
+        &mut self,
+        dungeon: &str,
+        tokens: &[String],
+        now: std::time::SystemTime,
+    ) {
+        let (enabled, runs) = self.event_mod_learning_settings();
+        crate::panels::live_feed::remember_dungeon_mods_tracked(
             &mut self.learned_mod_sets,
+            &mut self.learned_event_tags,
             dungeon,
             tokens,
+            now,
+            enabled,
+            runs,
+        );
+        crate::panels::live_feed::reconcile_event_mod_tags(
+            &mut self.learned_mod_sets,
+            &mut self.learned_event_tags,
+            now,
+            enabled,
+            runs,
         );
         self.feed.rev = self.feed.rev.wrapping_add(1);
     }
@@ -1293,13 +1480,25 @@ impl PacketProcessor {
         (current.left_from_realm, current.left_from_hub, score)
     }
 
-    /// Event-added modifier tokens learned for `dungeon`.
+    /// Event-added modifier tokens currently removed from callouts for `dungeon`.
     pub fn learned_event_mods(&self, dungeon: &str, enabled: bool, runs: usize) -> Vec<String> {
-        crate::panels::live_feed::select_learned_mods(
+        self.learned_event_mods_at(dungeon, enabled, runs, std::time::SystemTime::now())
+    }
+
+    fn learned_event_mods_at(
+        &self,
+        dungeon: &str,
+        enabled: bool,
+        runs: usize,
+        now: std::time::SystemTime,
+    ) -> Vec<String> {
+        crate::panels::live_feed::effective_event_mods(
+            &self.learned_mod_sets,
+            &self.learned_event_tags,
+            dungeon,
             enabled,
             runs,
-            &self.learned_mod_sets,
-            dungeon,
+            now,
         )
     }
 
@@ -1408,7 +1607,7 @@ impl PacketProcessor {
                         self.token_gen = self.token_gen.wrapping_add(1);
                     }
                 }
-                self.emit(UiPayload::AccessTokenCaptured(cred.token));
+                self.emit(WorkerAction::AccessTokenCaptured(cred.token));
             }
         }
     }
@@ -1436,7 +1635,7 @@ impl PacketProcessor {
         }
         if let Some(since) = self.session.connection.candidate_since_ms {
             if now_ms.saturating_sub(since) >= IDENTITY_TIMEOUT_MS {
-                tracing::info!("[ACCOUNT] Identity timeout; discarding unverified candidate.");
+                tracing::debug!("[ACCOUNT] Identity timeout; discarding unverified candidate.");
                 self.discard_unverified_candidate();
                 return true;
             }
@@ -1452,6 +1651,7 @@ impl PacketProcessor {
     pub fn on_capture_start(&mut self) {
         self.current_realm = None;
         self.in_dungeon = false;
+        self.map_entered_at = None;
         let reset = self.realm_discovery.reset(false);
         self.emit_realm_discovery(reset);
         self.session.reset_for_capture();
@@ -1463,6 +1663,7 @@ impl PacketProcessor {
     pub fn on_capture_stop(&mut self) {
         self.current_realm = None;
         self.in_dungeon = false;
+        self.map_entered_at = None;
         let reset = self.realm_discovery.reset(false);
         self.emit_realm_discovery(reset);
     }
@@ -1502,6 +1703,26 @@ impl PacketProcessor {
         });
     }
 
+    /// Play the configured sound for a matching dungeon ping or FOV portal.
+    fn play_dungeon_sound(
+        &mut self,
+        dungeon: &str,
+        kind: realmhound_core::settings::DungeonTriggerKind,
+    ) {
+        let settings = match self.settings.read() {
+            Ok(settings) => settings.sound.dungeons.clone(),
+            Err(_) => return,
+        };
+        if let Some(trigger) = crate::dungeon_sound::resolve(&settings, dungeon, kind) {
+            self.emit(WorkerAction::Audio(AudioCommand::PlayEvent {
+                sound: crate::dungeon_sound::DUNGEON_SOUND,
+                custom_key: trigger.custom_key,
+                instance_id: None,
+                volume: trigger.volume,
+            }));
+        }
+    }
+
     /// Play a realm-event sound for a boss call when its section is enabled.
     fn play_realm_event_sound(&mut self, boss_id: i32, text: &str, instance_id: Option<i32>) {
         let events = match self.settings.read() {
@@ -1518,7 +1739,7 @@ impl PacketProcessor {
         }
         let sets = crate::realm_event_sound::EventSets::from_assets();
         if let Some(trigger) = crate::realm_event_sound::resolve(&events, boss_id, text, &sets) {
-            self.emit(UiPayload::Audio(AudioCommand::PlayEvent {
+            self.emit(WorkerAction::Audio(AudioCommand::PlayEvent {
                 sound: trigger.sound,
                 custom_key: trigger.custom_key,
                 instance_id,
@@ -1528,20 +1749,19 @@ impl PacketProcessor {
     }
 
     /// Apply the Live Feed's 5s per-realm boss-call suppression on the worker.
-    fn should_play_boss_call(&mut self, boss_id: i32, boss_name: &str) -> bool {
+    fn should_play_boss_call(&mut self, boss_name: &str) -> bool {
         const WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
         let now = std::time::Instant::now();
         self.recent_boss_calls
             .retain(|call| now.duration_since(call.at) <= WINDOW);
-        if self.recent_boss_calls.iter().any(|call| {
-            call.boss_id == boss_id
-                && call.boss_name == boss_name
-                && call.realm == self.current_realm
-        }) {
+        if self
+            .recent_boss_calls
+            .iter()
+            .any(|call| call.boss_name == boss_name && call.realm == self.current_realm)
+        {
             return false;
         }
         self.recent_boss_calls.push(RecentBossCallAlert {
-            boss_id,
             boss_name: boss_name.to_string(),
             realm: self.current_realm.clone(),
             at: now,
@@ -1591,14 +1811,17 @@ impl PacketProcessor {
     fn start_recorder_at(&mut self, path: PathBuf) -> Option<PathBuf> {
         match CaptureWriter::create(&path) {
             Ok(w) => {
-                tracing::info!("[RECORD] Recording raw packets to {}", path.display());
+                tracing::info!(
+                    "[RECORD] Recording raw packets to {}",
+                    realmhound_core::logging::redact_path(&path)
+                );
                 self.recorder = Some(w);
                 Some(path)
             }
             Err(e) => {
                 tracing::warn!(
                     "[RECORD] Failed to open capture file {}: {}",
-                    path.display(),
+                    realmhound_core::logging::redact_path(&path),
                     e
                 );
                 None
@@ -1644,16 +1867,17 @@ impl PacketProcessor {
                 self.combat.set_history_settings(settings);
             }
             ControlMsg::SetCharacterLabel { char_id, label } => {
-                self.account_data.characters.set_label(char_id, label);
+                self.account_data.characters_mut().set_label(char_id, label);
                 // Bump account generation (not just dirty) so the Treasury panel,
                 // which resyncs its character cache on account_generation, refreshes.
                 self.account_data.bump_generation();
                 self.char_view_gen += 1;
             }
             ControlMsg::RemoveCharacter(char_id) => {
-                self.account_data.characters.remove_character(char_id);
+                self.account_data.characters_mut().remove_character(char_id);
                 self.account_data.bump_generation();
                 self.char_view_gen += 1;
+                self.inventory_gen += 1;
             }
             ControlMsg::MoveCharacter {
                 char_id,
@@ -1661,7 +1885,7 @@ impl PacketProcessor {
                 seasonal,
             } => {
                 self.account_data
-                    .characters
+                    .characters_mut()
                     .move_character(char_id, to_index, seasonal);
                 self.account_data.bump_generation();
                 self.char_view_gen += 1;
@@ -1681,15 +1905,15 @@ impl PacketProcessor {
                 // account-wide stats would be overwritten with the wrong data.
                 if !self
                     .account_data
-                    .characters
+                    .characters_mut()
                     .update_from_api(&data.characters, data.account_id.as_deref())
                 {
-                    tracing::warn!(
-                        "[ACCOUNT] Rejected ApplyApiAccountData from a different account; \
-                         exaltations and account stats left unchanged."
-                    );
                     return;
                 }
+                let chars_count = data.characters.len();
+                let vault_count = data.vault.chest_count();
+                let gifts_count = data.gifts.count();
+                let exalts_count = data.exaltation_stats.len();
                 // The character list reports each character's Blood Ritual, which is
                 // what makes the ritual known for characters that are not the live
                 // one. The list can lag behind the live status, so a
@@ -1715,13 +1939,13 @@ impl PacketProcessor {
                         let ritual_id = char.blood_ritual_id.as_deref().unwrap_or("");
                         challenge_changed |= self
                             .account_data
-                            .characters
+                            .characters_mut()
                             .set_blood_ritual_for_char(Some(char.char_id), ritual_id);
                     }
                 }
                 // Re-derive the per-character flags from the recorded ids, so the
                 // new season's tiers govern a roster that was already cached.
-                challenge_changed |= self.account_data.characters.sync_blood_ritual_flags();
+                challenge_changed |= self.account_data.characters_mut().sync_blood_ritual_flags();
                 // The character list is how a ritual already running at login becomes
                 // known; push the roster's state once it has been folded in, so a
                 // fight fought under it carries it.
@@ -1729,8 +1953,8 @@ impl PacketProcessor {
                 if challenge_changed {
                     self.account_data.mark_dirty();
                 }
-                self.account_data.characters.exaltation_stats = data.exaltation_stats;
-                self.account_data.characters.account_accelerators = data.accelerators;
+                self.account_data.characters_mut().exaltation_stats = data.exaltation_stats;
+                self.account_data.characters_mut().account_accelerators = data.accelerators;
                 // A refresh can change this character's class, exaltations,
                 // crucible marker or ritual tier; the engine needs the new
                 // multipliers before the next hit.
@@ -1756,12 +1980,14 @@ impl PacketProcessor {
                     ids.extend(self.account_data.owned_wardrobe_ids.iter().copied());
                     ids.sort_unstable();
                     ids.dedup();
-                    self.account_data.owned_wardrobe_ids = ids;
+                    self.account_data.owned_wardrobe_ids = std::sync::Arc::new(ids);
                 }
                 if !data.regular_forge_blueprints.is_empty() {
                     self.account_data.unlocked_blueprints_regular =
-                        data.regular_forge_blueprints.clone();
+                        std::sync::Arc::new(data.regular_forge_blueprints.clone());
                 }
+                self.unlocks_gen += 1;
+                self.inventory_gen += 1;
                 if data.account_credits.is_some()
                     || data.account_fame.is_some()
                     || data.account_star.is_some()
@@ -1776,6 +2002,13 @@ impl PacketProcessor {
                 }
                 self.account_data.bump_generation();
                 self.char_view_gen += 1;
+                tracing::info!(
+                    "[ACCOUNT] API refresh applied: chars={} vault={} gifts={} exalts={}",
+                    chars_count,
+                    vault_count,
+                    gifts_count,
+                    exalts_count
+                );
             }
             ControlMsg::ApplyMissionData {
                 defs,
@@ -1801,14 +2034,36 @@ impl PacketProcessor {
                     self.mission_tracker.apply_player_missions(progress);
                 }
             }
+            ControlMsg::SetWatchlist(watchlist) => {
+                self.watchlist = watchlist;
+            }
+            ControlMsg::ResetLiveLoot => {
+                self.live_loot.reset();
+            }
             // Capture-lifecycle messages are handled by the worker loop, not the
             // processor; ignore them here for exhaustiveness.
             ControlMsg::StartCapture(_)
             | ControlMsg::StopCapture
             | ControlMsg::Shutdown
-            | ControlMsg::SetWatchlist(_)
             | ControlMsg::SetLiveDemand(_)
             | ControlMsg::StartHistoricalMaintenance => {}
+        }
+    }
+
+    /// Borrow the bound `AccountDataRepository` (used by the worker's async saver).
+    pub fn account_repository(&self) -> &AccountDataRepository {
+        &self.account_repository
+    }
+
+    /// Monotonic dirty sequence of `account_data` for async persistence tracking.
+    pub fn account_dirty_seq(&self) -> u64 {
+        self.account_data.dirty_seq()
+    }
+
+    /// Clear `account_data`'s dirty flag if no newer mutations occurred since `saved_seq`.
+    pub fn mark_account_saved_if_current(&mut self, saved_seq: u64) {
+        if self.account_data.dirty_seq() == saved_seq {
+            self.account_data.clear_dirty();
         }
     }
 
@@ -1840,7 +2095,7 @@ impl PacketProcessor {
             Ok(()) => {
                 #[cfg(feature = "latency-diagnostics")]
                 self.log_account_storage_latency("account_exit_save", started.elapsed());
-                tracing::info!("[ACCOUNT] Saved account data on exit");
+                tracing::debug!("[ACCOUNT] Saved account data on exit");
                 Ok(())
             }
             Err(e) => {
@@ -1883,7 +2138,7 @@ impl PacketProcessor {
             self.pending_close_calls_by_char.retain(|&char_id, count| {
                 if self
                     .account_data
-                    .characters
+                    .characters_mut()
                     .add_close_calls(char_id, *count)
                 {
                     applied = true;
@@ -1909,7 +2164,7 @@ impl PacketProcessor {
             self.pending_close_call_totals.retain(|&char_id, total| {
                 match self
                     .account_data
-                    .characters
+                    .characters_mut()
                     .reconcile_close_calls(char_id, *total)
                 {
                     CloseCallSync::Raised => {
@@ -1936,7 +2191,7 @@ impl PacketProcessor {
                 .retain(|&char_id, (lone, last, most)| {
                     match self
                         .account_data
-                        .characters
+                        .characters_mut()
                         .set_stat_awards(char_id, *lone, *last, *most)
                     {
                         StatAwardSync::Updated => {
@@ -2014,7 +2269,11 @@ impl PacketProcessor {
     fn sync_live_fame(&mut self) {
         if let Some(char_id) = self.live_char_id {
             if let Some(fame) = self.loot_tracker.current_player_fame() {
-                if self.account_data.characters.update_fame(char_id, fame) {
+                if self
+                    .account_data
+                    .characters_mut()
+                    .update_fame(char_id, fame)
+                {
                     self.account_data.mark_dirty();
                     self.char_view_gen += 1;
                 }
@@ -2043,7 +2302,7 @@ impl PacketProcessor {
             }
             if self
                 .account_data
-                .characters
+                .characters_mut()
                 .set_live_blood_ritual(self.live_char_id, id)
             {
                 self.push_local_snapshot();
@@ -2082,7 +2341,7 @@ impl PacketProcessor {
         }
         if self
             .account_data
-            .characters
+            .characters_mut()
             .clear_live_blood_ritual(self.live_char_id)
         {
             self.push_local_snapshot();
@@ -2222,7 +2481,7 @@ impl PacketProcessor {
         };
         if self
             .account_data
-            .characters
+            .characters_mut()
             .update_live_stats(char_id, &stats)
         {
             self.account_data.mark_dirty();
@@ -2235,8 +2494,13 @@ impl PacketProcessor {
     // -----------------------------------------------------------------------
 
     /// Whether lifecycle updates are waiting to be forwarded without packets.
-    pub fn has_pending_updates(&self) -> bool {
-        !self.updates.is_empty()
+    /// Replace the processor's watchlist snapshot (called on worker startup).
+    pub fn set_watchlist(&mut self, watchlist: Watchlist) {
+        self.watchlist = watchlist;
+    }
+
+    pub fn has_pending_actions(&self) -> bool {
+        !self.actions.is_empty()
     }
 
     /// Take loot insert failures since the last call for health reporting.
@@ -2244,11 +2508,11 @@ impl PacketProcessor {
         self.loot_tracker.drain_persistence_errors()
     }
 
-    /// Test-only: queue a chat update so worker-side persistence can be tested
-    /// without crafting an encrypted chat packet.
+    /// Test-only: queue a chat log action so worker-side persistence can be
+    /// tested without crafting an encrypted chat packet.
     #[cfg(test)]
     pub(crate) fn queue_chat_for_test(&mut self, message: ChatMessage) {
-        self.emit(UiPayload::Chat(message));
+        self.emit(WorkerAction::ChatLog(message));
     }
 
     pub fn historical_maintenance_batch(&mut self) -> Result<(bool, bool), String> {
@@ -2270,6 +2534,17 @@ impl PacketProcessor {
                         .historical_repair_batch_logged(&mut self.loot_maintenance_log)
                         .map_err(|error| error.to_string())?;
                     self.repaired_loot_dirty |= changed;
+                    if !pending
+                        && db.read_compat_epoch().unwrap_or(0)
+                            < realmhound_core::compat::CURRENT_EPOCH
+                        && db.pending_work().is_ok_and(|summary| summary.is_complete())
+                    {
+                        if let Err(err) =
+                            db.stamp_compat_epoch(realmhound_core::compat::CURRENT_EPOCH)
+                        {
+                            tracing::warn!("[COMPAT] Failed to stamp active loot DB: {err}");
+                        }
+                    }
                     if changed || pending {
                         return Ok((changed, true));
                     }
@@ -2298,18 +2573,63 @@ impl PacketProcessor {
         Ok(result)
     }
 
+    pub fn loot_history_rev(&self) -> u64 {
+        self.loot_history_rev
+    }
+
+    pub fn combat_history_rev(&self) -> u64 {
+        self.combat_history_rev
+    }
+
     pub fn publish_repaired_history(&mut self) {
         if std::mem::take(&mut self.repaired_combat_dirty) {
-            self.emit(UiPayload::CombatHistoryChanged);
+            self.combat_history_rev = self.combat_history_rev.wrapping_add(1);
         }
         if std::mem::take(&mut self.repaired_loot_dirty) {
-            self.emit(UiPayload::LootBatchAdded);
+            self.loot_history_rev = self.loot_history_rev.wrapping_add(1);
         }
     }
 
-    /// Process a batch of raw captured packets, returning the ordered updates
-    /// the UI should apply.
-    pub fn process_available(&mut self, raw_packets: Vec<RawPacket>) -> Vec<UiUpdate> {
+    /// Reset per-map ephemeral state shared by `MapChanged` and
+    /// `handle_main_disconnect`, preventing stale buffers from leaking across
+    /// map transitions or disconnects.
+    fn reset_map_state(&mut self) {
+        self.clear_encounters();
+        self.portal_spawns.clear();
+        self.pet_object_buffer.clear();
+        self.enriched_pet_object_id = None;
+        let party_names: std::collections::HashSet<&str> =
+            self.party.members.iter().map(|m| m.name.as_str()).collect();
+        self.known_appearance
+            .retain(|k, _| party_names.contains(k.as_str()));
+    }
+
+    /// Clear live-session state when the main connection closes (FIN/RST) or
+    /// is superseded after going silent (e.g. VPN tunnel teardown without FIN/RST).
+    fn handle_main_disconnect(&mut self) {
+        self.reset_map_state();
+        self.known_appearance.clear();
+        self.loot_tracker.on_disconnect();
+        self.session.on_disconnect();
+        self.last_main_incoming_ts = None;
+        self.live_char_id = None;
+        self.live_stat_raw.clear();
+        self.live_blood_ritual_observed.clear();
+        self.blood_ritual_clear_at = None;
+        self.char_view_gen += 1;
+        self.combat.on_disconnect(now_ms());
+        self.forward_dungeon_freeze();
+        self.realm_entered_at = None;
+        self.map_entered_at = None;
+        let reset = self.realm_discovery.reset(false);
+        self.emit_realm_discovery(reset);
+        self.pending_events.clear();
+        self.pending_credential = None;
+    }
+
+    /// Process a batch of raw captured packets, returning the worker-local
+    /// side effects to execute.
+    pub fn process_available(&mut self, raw_packets: Vec<RawPacket>) -> Vec<WorkerAction> {
         realmhound_core::prof_function!();
         for raw_packet in raw_packets {
             if let Some(rec) = self.recorder.as_mut() {
@@ -2357,10 +2677,8 @@ impl PacketProcessor {
                     }
                 }
 
-                // Multi-client isolation: detect main connection disconnect
-                if (segment.flags.fin || segment.flags.rst)
-                    && self.session.connection.main_connection.is_some()
-                {
+                // Multi-client isolation: track main connection liveness and detect disconnect
+                if let Some(main_key) = self.session.connection.main_connection {
                     let (seg_key, _) = ConnectionKey::from_packet(
                         segment.src_ip,
                         segment.src_port,
@@ -2368,26 +2686,20 @@ impl PacketProcessor {
                         segment.dst_port,
                         2050,
                     );
-                    if Some(seg_key) == self.session.connection.main_connection {
-                        tracing::info!(
-                            "[ACCOUNT] Main connection {} (FIN={}, RST={})",
-                            if segment.flags.rst { "reset" } else { "closed" },
-                            segment.flags.fin,
-                            segment.flags.rst
-                        );
-                        self.session.on_disconnect();
-                        self.live_char_id = None;
-                        self.live_stat_raw.clear();
-                        self.live_blood_ritual_observed.clear();
-                        self.blood_ritual_clear_at = None;
-                        self.char_view_gen += 1;
-                        self.combat.on_disconnect(now_ms());
-                        self.forward_dungeon_freeze();
-                        self.realm_entered_at = None;
-                        let reset = self.realm_discovery.reset(false);
-                        self.emit_realm_discovery(reset);
-                        self.pending_events.clear();
-                        self.pending_credential = None;
+                    if seg_key == main_key {
+                        if segment.flags.fin || segment.flags.rst {
+                            if segment.flags.rst {
+                                tracing::warn!("[CAPTURE] Main connection reset (RST)");
+                            } else {
+                                tracing::debug!("[CAPTURE] Main connection closed (FIN)");
+                            }
+                            self.handle_main_disconnect();
+                        } else if segment.src_port == 2050 {
+                            // Only incoming server traffic proves the socket is
+                            // still alive; outbound retransmissions on a dead
+                            // VPN tunnel must not refresh liveness.
+                            self.last_main_incoming_ts = Some(segment.timestamp);
+                        }
                     }
                 }
 
@@ -2416,9 +2728,34 @@ impl PacketProcessor {
                                 2050,
                             );
 
+                            // If the previous main connection vanished silently (e.g. VPN
+                            // tunnel teardown without FIN/RST), release it so the new
+                            // connection isn't permanently rejected as a mule/alt.
+                            if let Some(existing) = self.session.connection.main_connection {
+                                if existing != conn_key {
+                                    if let Some(last_ts) = self.last_main_incoming_ts {
+                                        let silent_ms = packet
+                                            .timestamp
+                                            .signed_duration_since(last_ts)
+                                            .num_milliseconds();
+                                        if silent_ms >= STALE_MAIN_CONNECTION_MS {
+                                            tracing::info!(
+                                                "[ACCOUNT] Previous main connection {} had no server traffic for {}ms \
+                                                 (VPN/network drop without FIN/RST); releasing for {}",
+                                                existing,
+                                                silent_ms,
+                                                conn_key
+                                            );
+                                            self.handle_main_disconnect();
+                                        }
+                                    }
+                                }
+                            }
+
                             match self.session.evaluate_hello(conn_key) {
                                 HelloAction::Accept { needs_verification } => {
-                                    tracing::info!(
+                                    self.last_main_incoming_ts = Some(packet.timestamp);
+                                    tracing::debug!(
                                         "[ACCOUNT] Tentative main connection: {} (verification={})",
                                         conn_key,
                                         needs_verification
@@ -2445,13 +2782,14 @@ impl PacketProcessor {
                                 }
                                 HelloAction::Reject => {
                                     self.reassembler.ignore_connection(&conn_key);
-                                    tracing::info!(
+                                    tracing::debug!(
                                         "[ACCOUNT] Ignoring secondary connection: {}",
                                         conn_key
                                     );
                                     continue;
                                 }
                                 HelloAction::Reconnect => {
+                                    self.last_main_incoming_ts = Some(packet.timestamp);
                                     // Same-socket re-HELLO: rebind the token and
                                     // release it only if this socket is verified.
                                     if !hello.access_token.is_empty() {
@@ -2562,24 +2900,59 @@ impl PacketProcessor {
         self.mission_tracker
             .set_account(self.session.connection.detected_account_name.clone());
 
-        std::mem::take(&mut self.updates)
+        std::mem::take(&mut self.actions)
     }
 
-    /// Emit a `UiUpdate` with the next sequence number.
-    fn emit(&mut self, payload: UiPayload) {
-        self.seq += 1;
-        self.updates.push(UiUpdate {
-            seq: self.seq,
-            #[cfg(feature = "latency-diagnostics")]
-            enqueued_at: None,
-            payload,
-        });
+    /// Queue a worker-local side effect.
+    fn emit(&mut self, action: WorkerAction) {
+        self.actions.push(action);
+    }
+
+    /// Evaluate banlist/watchlist alerts for a party event and emit any
+    /// resulting Live Feed entries and audio cues.
+    fn evaluate_party_alerts(&mut self, event: &GameEvent) {
+        if self.party.rev != self.party_alert_tracker.last_party_rev {
+            self.party_alert_tracker.sync_party(&self.party);
+        }
+        let local_leader = self.party.is_local_leader;
+        let (party_settings, banlist_sound, watchlist_sound) = self
+            .settings
+            .read()
+            .map(|s| {
+                (
+                    s.party.clone(),
+                    s.sound.banlist_check,
+                    s.sound.watchlist_check,
+                )
+            })
+            .unwrap_or_default();
+        let outcome = party_alerts(
+            &self.watchlist,
+            &party_settings,
+            &mut self.party_alert_tracker,
+            event,
+            local_leader,
+        );
+        for alert in outcome.alerts {
+            self.record_live_event(alert);
+        }
+        if outcome.banlist_alerted && banlist_sound {
+            self.emit(WorkerAction::Audio(AudioCommand::Play(
+                SoundType::BanlistCheck,
+            )));
+        }
+        if outcome.watchlist_alerted && watchlist_sound {
+            self.emit(WorkerAction::Audio(AudioCommand::Play(
+                SoundType::WatchlistCheck,
+            )));
+        }
     }
 
     /// Emit the combined Lost Halls Rune-monument entry from the accumulated
     /// per-monument poppers, if at least one monument was activated by a real
     /// player (all-auto runs are silent and produce nothing). Ordered
-    /// Sword, Shield, Helmet; the clipboard thanks each unique popper.
+    /// Sword, Shield, Helmet; the panel thanks each unique popper using the
+    /// current custom template.
     fn flush_monument_entry(&mut self) {
         let show = self
             .settings
@@ -2605,16 +2978,17 @@ impl PacketProcessor {
         if contributions.is_empty() {
             return;
         }
-        let callout = Self::monument_callout(&eligible);
         self.record_live_event(LiveEventView::AreaUnlock {
             title: "Sanctuary runes".to_string(),
+            kind: AreaUnlockKind::Runes,
             contributions: contributions.clone(),
-            callout: callout.clone(),
+            thanks: eligible.clone(),
         });
-        self.emit(UiPayload::AreaUnlock {
+        self.emit(WorkerAction::AreaUnlock {
             title: "Sanctuary runes".to_string(),
+            kind: AreaUnlockKind::Runes,
             contributions,
-            callout,
+            thanks: eligible,
         });
     }
 
@@ -2626,29 +3000,6 @@ impl PacketProcessor {
             .as_deref()
             .map(|me| me.eq_ignore_ascii_case(name.trim()))
             .unwrap_or(false)
-    }
-
-    /// Build the Sanctuary runes thanks callout from the non-local contributors:
-    /// empty when only the local player popped, singular
-    /// "Thanks <Name> for the <type> rune!" for a lone rune from one player, else
-    /// "Thanks <Names> for the runes!".
-    fn monument_callout(eligible: &[(String, String)]) -> String {
-        if eligible.is_empty() {
-            return String::new();
-        }
-        let mut unique: Vec<&str> = Vec::new();
-        for (_, name) in eligible {
-            if !unique.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                unique.push(name);
-            }
-        }
-        if unique.len() == 1 {
-            if eligible.len() == 1 {
-                return format!("Thanks {} for the {} rune!", eligible[0].1, eligible[0].0);
-            }
-            return format!("Thanks {} for the runes!", unique[0]);
-        }
-        format!("Thanks {} for the runes!", unique.join(", "))
     }
 
     /// Build the enchantment-notification context for a batch of loot drops:
@@ -2686,7 +3037,7 @@ impl PacketProcessor {
             return;
         }
         for trigger in crate::enchant_sound::resolve(settings, &ids, catalog) {
-            self.emit(UiPayload::Audio(AudioCommand::PlayEvent {
+            self.emit(WorkerAction::Audio(AudioCommand::PlayEvent {
                 sound: crate::enchant_sound::ENCHANT_SOUND,
                 custom_key: trigger.custom_key,
                 instance_id: None,
@@ -2711,15 +3062,11 @@ impl PacketProcessor {
         };
         let changed = self
             .account_data
-            .characters
+            .characters_mut()
             .set_active_pet(char_id, instance_id);
         if changed {
             self.account_data.bump_generation();
             self.char_view_gen += 1;
-            self.emit(UiPayload::SetVaultActivePet {
-                char_id,
-                instance_id,
-            });
             // The instance mapping just changed, so re-apply the detected pet's
             // buffered spawn status onto the freshly mapped instance: a pet's
             // full inventory + identity ride only in its spawn `Update`, which
@@ -2757,7 +3104,8 @@ impl PacketProcessor {
     fn apply_pet_object(&mut self, status: &realmhound_core::protocol::data::ObjectStatusData) {
         let updates = extract_pet_inventory_updates(status);
         let identity = extract_pet_identity(status);
-        if updates.is_empty() && identity.is_empty() {
+        let backpack_slots = extract_pet_backpack_slots(status);
+        if updates.is_empty() && identity.is_empty() && backpack_slots.is_none() {
             return;
         }
         let Some(char_id) = self.session.player.char_id else {
@@ -2770,34 +3118,49 @@ impl PacketProcessor {
         let mut changed = false;
         // Enrich identity first so the character card can render the newly
         // equipped pet's sprite/name before an API refresh.
-        if self
-            .account_data
-            .characters
-            .apply_pet_identity(pet_instance_id, seasonal, &identity)
-        {
+        if self.account_data.characters_mut().apply_pet_identity(
+            pet_instance_id,
+            seasonal,
+            &identity,
+        ) {
             changed = true;
         }
-        for u in &updates {
-            self.emit(UiPayload::UpdateVaultPetSlot {
+        if let Some(slots) = backpack_slots {
+            if self.account_data.characters_mut().set_pet_inventory_slots(
                 pet_instance_id,
                 seasonal,
-                slot: u.slot,
-                item_id: u.item_id,
-                stack_count: u.stack_count,
-            });
-            if self.account_data.characters.update_pet_inventory_slot(
-                pet_instance_id,
-                seasonal,
-                u.slot,
-                u.item_id,
-                u.stack_count,
+                slots,
             ) {
+                tracing::debug!(
+                    "[PET] Updated pet_instance_id={} (seasonal={}) inventory_slots={}",
+                    pet_instance_id,
+                    seasonal,
+                    slots
+                );
+                changed = true;
+            }
+        }
+        for u in &updates {
+            if self
+                .account_data
+                .characters_mut()
+                .update_pet_inventory_slot(
+                    pet_instance_id,
+                    seasonal,
+                    u.slot,
+                    u.item_id,
+                    u.stack_count,
+                )
+            {
                 changed = true;
             }
         }
         if changed {
             self.account_data.bump_generation();
             self.char_view_gen += 1;
+            if !updates.is_empty() || backpack_slots.is_some() {
+                self.inventory_gen += 1;
+            }
         }
     }
 
@@ -2812,7 +3175,7 @@ impl PacketProcessor {
             AreaUnlockMsg::Single {
                 item_name,
                 title,
-                short,
+                kind,
                 popper,
             } if !popper.is_empty() => {
                 let show = self
@@ -2824,20 +3187,24 @@ impl PacketProcessor {
                     let item_id = realmhound_core::assets::get_asset_manager()
                         .object_id_for_name(item_name)
                         .unwrap_or(0);
-                    let callout = if self.is_local_player(&popper) {
-                        String::new()
+                    // The panel assembles the message from the current template,
+                    // so later edits apply to entries already in the feed.
+                    let thanks = if self.is_local_player(&popper) {
+                        Vec::new()
                     } else {
-                        format!("Thanks {} for the {}!", popper, short)
+                        vec![(String::new(), popper.clone())]
                     };
                     self.record_live_event(LiveEventView::AreaUnlock {
                         title: title.to_string(),
+                        kind,
                         contributions: vec![(item_id, popper.clone())],
-                        callout: callout.clone(),
+                        thanks: thanks.clone(),
                     });
-                    self.emit(UiPayload::AreaUnlock {
+                    self.emit(WorkerAction::AreaUnlock {
                         title: title.to_string(),
+                        kind,
                         contributions: vec![(item_id, popper)],
-                        callout,
+                        thanks,
                     });
                 }
             }
@@ -2868,7 +3235,9 @@ impl PacketProcessor {
         };
         let identity = extract_account_identity(&obj.status);
         if let Some(name) = identity.account_name.as_ref() {
-            tracing::info!("[ACCOUNT] Detected player name: {}", name);
+            if self.session.connection.detected_account_name.as_deref() != Some(name.as_str()) {
+                tracing::debug!("[ACCOUNT] Detected player name: {}", name);
+            }
         }
         let verify = self.session.verify_account_identity(
             identity.account_id.as_deref(),
@@ -2881,8 +3250,8 @@ impl PacketProcessor {
             } => {
                 tracing::warn!(
                     "[ACCOUNT] Account mismatch! detected={}, saved={}. Ignoring connection.",
-                    detected_id,
-                    saved_id
+                    realmhound_core::logging::mask_account_id(detected_id),
+                    realmhound_core::logging::mask_account_id(saved_id)
                 );
                 if let Some(conn_key) = self.session.connection.main_connection.take() {
                     self.reassembler.ignore_connection(&conn_key);
@@ -2900,10 +3269,7 @@ impl PacketProcessor {
                 self.clear_party();
             }
             AccountVerifyResult::Verified => {
-                tracing::info!(
-                    "[ACCOUNT] Account verified: {}",
-                    identity.account_id.as_deref().unwrap_or("?")
-                );
+                tracing::debug!("[ACCOUNT] Account verified");
                 self.release_pending_credential();
             }
             AccountVerifyResult::FirstRun { account_id, .. } => {
@@ -2912,7 +3278,10 @@ impl PacketProcessor {
                 // migration/compat input only. The session already carries the
                 // selected id, so this branch is effectively unreachable at
                 // runtime and simply logs.
-                tracing::info!("[ACCOUNT] First-run verification for {account_id}");
+                tracing::info!(
+                    "[ACCOUNT] First-run verification for {}",
+                    realmhound_core::logging::mask_account_id(account_id)
+                );
                 self.release_pending_credential();
             }
             AccountVerifyResult::NoAction => {}
@@ -2921,6 +3290,10 @@ impl PacketProcessor {
     }
 
     fn dispatch_event(&mut self, event: GameEvent) {
+        self.dispatch_event_inner(event, false);
+    }
+
+    fn dispatch_event_inner(&mut self, event: GameEvent, skip_verify: bool) {
         // --- Multi-client isolation gate ---
         // Once a main account is known, a freshly-accepted connection is
         // tentative until its `Update` verifies it as that main. RotMG opens a
@@ -2948,9 +3321,9 @@ impl PacketProcessor {
                     // verifying Update so its objects/loot/combat aren't lost.
                     let buffered = std::mem::take(&mut self.pending_events);
                     for ev in buffered {
-                        self.dispatch_event(ev);
+                        self.dispatch_event_inner(ev, false);
                     }
-                    self.dispatch_event(event);
+                    self.dispatch_event_inner(event, true);
                 }
                 Some(AccountVerifyResult::Mismatch { .. }) => {
                     // Rejected mule: the helper already cleared the buffer.
@@ -2974,10 +3347,9 @@ impl PacketProcessor {
             return;
         }
 
-        // --- Phase 1: re-broadcast to transient panels ---
-        // The App applies this to quest / party / live_feed / vault via their
-        // existing `handle_event`. Chat and characters are resolved here.
-        self.emit(UiPayload::Broadcast(event.clone()));
+        // --- Phase 1: realm discovery ---
+        #[cfg(test)]
+        self.dispatched_events.push(event.clone());
         for update in self.realm_discovery.on_event(&event) {
             self.emit_realm_discovery(update);
         }
@@ -2993,7 +3365,10 @@ impl PacketProcessor {
                 // Unknown spawn stays unknown: never pretend `now` is the anchor.
                 self.portal_anchor = self.portal_spawns.get(&object_id).copied();
             }
-            GameEvent::PartyJoinRequestResponse(_) | GameEvent::ReconnectReceived { .. } => {}
+            GameEvent::PartyJoinRequestResponse(_) => {
+                self.evaluate_party_alerts(&event);
+            }
+            GameEvent::ReconnectReceived { .. } => {}
 
             GameEvent::QuestsReceived(ref response) => {
                 self.quests = Some(response.clone());
@@ -3023,6 +3398,7 @@ impl PacketProcessor {
             }
             GameEvent::PartyMemberJoined(ref member) => {
                 self.add_party_member(member.player_id, &member.name);
+                self.evaluate_party_alerts(&event);
             }
             GameEvent::PartyActionReceived {
                 player_id,
@@ -3031,6 +3407,7 @@ impl PacketProcessor {
                 // action 2 = Kicked, 6 = LeftParty
                 if action_id == 2 || action_id == 6 {
                     self.remove_party_member_by_id(player_id);
+                    self.party_alert_tracker.on_member_left_by_id(player_id);
                 }
             }
             GameEvent::PartyListReceived(ref party_info) => {
@@ -3048,6 +3425,7 @@ impl PacketProcessor {
                 self.party.is_local_leader = is_leader;
                 self.party.local_player_name = local_name.clone();
                 self.bump_party();
+                self.evaluate_party_alerts(&event);
             }
 
             // Character cache events (previously handled by CharactersPanel).
@@ -3057,7 +3435,7 @@ impl PacketProcessor {
                 total_fame,
                 gravestone_type,
             } => {
-                self.account_data.characters.mark_dead(
+                self.account_data.characters_mut().mark_dead(
                     char_id,
                     killed_by,
                     total_fame,
@@ -3073,6 +3451,7 @@ impl PacketProcessor {
                 }
                 self.account_data.mark_dirty();
                 self.char_view_gen += 1;
+                self.inventory_gen += 1;
             }
             GameEvent::CharacterXmlReceived { ref xml } => {
                 // Only ingest the account character list once the connection is
@@ -3081,17 +3460,18 @@ impl PacketProcessor {
                 if self.session.connection.is_account_verified() {
                     match realmhound_core::api::parse_char_list(xml) {
                         Ok(characters) => {
-                            tracing::info!(
+                            tracing::debug!(
                                 "[CHARACTERS] Parsed {} characters from packet",
                                 characters.len()
                             );
                             for character in &characters {
                                 self.account_data
-                                    .characters
+                                    .characters_mut()
                                     .update_single_character(character);
                             }
                             self.account_data.mark_dirty();
                             self.char_view_gen += 1;
+                            self.inventory_gen += 1;
                         }
                         Err(e) => {
                             tracing::error!("[CHARACTERS] Failed to parse character XML: {}", e);
@@ -3105,14 +3485,15 @@ impl PacketProcessor {
             } => {
                 self.record_feed_event(FeedContextEvent::Seasonal(is_seasonal));
                 self.account_data
-                    .characters
+                    .characters_mut()
                     .update_seasonal_status(char_id, is_seasonal);
                 self.account_data.mark_dirty();
                 self.char_view_gen += 1;
+                self.inventory_gen += 1;
             }
             GameEvent::CrucibleStatusReceived { char_id, is_active } => {
                 self.account_data
-                    .characters
+                    .characters_mut()
                     .update_crucible_status(char_id, is_active);
                 self.push_local_snapshot();
                 self.sync_shot_damage_bonus();
@@ -3123,7 +3504,7 @@ impl PacketProcessor {
                 let now_unix = chrono::Utc::now().timestamp();
                 if self
                     .account_data
-                    .characters
+                    .characters_mut()
                     .activate_estimated_accelerator(object_type, now_unix)
                 {
                     self.account_data.mark_dirty();
@@ -3131,7 +3512,11 @@ impl PacketProcessor {
                 }
             }
             GameEvent::CrucibleDefinitionsReceived(ref defs) => {
-                if self.account_data.characters.set_crucible_defs(defs.clone()) {
+                if self
+                    .account_data
+                    .characters_mut()
+                    .set_crucible_defs(defs.clone())
+                {
                     self.sync_shot_damage_bonus();
                     self.account_data.mark_dirty();
                     self.char_view_gen += 1;
@@ -3140,7 +3525,7 @@ impl PacketProcessor {
             GameEvent::BloodRitualDefinitionsReceived(ref defs) => {
                 if self
                     .account_data
-                    .characters
+                    .characters_mut()
                     .replace_blood_ritual_defs(defs.clone())
                 {
                     self.sync_shot_damage_bonus();
@@ -3156,16 +3541,32 @@ impl PacketProcessor {
                 // unexalted character into nexus can't overwrite the main's
                 // exaltation progress.
                 if self.session.connection.is_account_verified() {
-                    let changed = self
+                    let has_baseline = !self.account_data.characters.exaltation_stats.is_empty();
+                    let previous = self
                         .account_data
                         .characters
                         .exaltation_stats
                         .get(&class_type)
+                        .cloned();
+                    let changed = previous
+                        .as_ref()
                         .map(|existing| existing != exaltation)
                         .unwrap_or(true);
                     if changed {
+                        if has_baseline {
+                            let baseline = previous.unwrap_or_default();
+                            for change in baseline.diff_capped_gains(exaltation) {
+                                self.record_live_event(LiveEventView::Exaltation {
+                                    class_type,
+                                    stat: change.stat,
+                                    current: change.current,
+                                    delta: change.delta,
+                                    is_milestone: change.is_milestone(),
+                                });
+                            }
+                        }
                         self.account_data
-                            .characters
+                            .characters_mut()
                             .exaltation_stats
                             .insert(class_type, exaltation.clone());
                         self.sync_shot_damage_bonus();
@@ -3180,11 +3581,7 @@ impl PacketProcessor {
                 ref amounts,
                 is_seasonal,
             } => {
-                self.account_data.update_dust(
-                    amounts.clone(),
-                    is_seasonal,
-                    &self.account_repository,
-                );
+                self.account_data.update_dust(amounts.clone(), is_seasonal);
                 self.record_feed_event(FeedContextEvent::DustUpdated {
                     amounts: amounts.clone(),
                     is_seasonal,
@@ -3276,8 +3673,14 @@ impl PacketProcessor {
             } => {
                 self.combat.on_player_hit(bullet_id, enemy_id, now_ms());
             }
-            GameEvent::LocalItemUsed { item_id, x, y } => {
-                self.combat.on_use_item(item_id, x, y, now_ms());
+            GameEvent::LocalItemUsed {
+                item_id,
+                x,
+                y,
+                use_item_flag,
+            } => {
+                self.combat
+                    .on_use_item(item_id, x, y, use_item_flag, now_ms());
             }
             GameEvent::DamageDealt {
                 target_id,
@@ -3298,7 +3701,7 @@ impl PacketProcessor {
                 // nexus is not added to the character pages.
                 if let Some(ref pending) = new_character {
                     if self.session.connection.is_account_verified() {
-                        self.account_data.characters.add_new_character(
+                        self.account_data.characters_mut().add_new_character(
                             char_id,
                             pending.class_id,
                             pending.skin_id as i32,
@@ -3306,6 +3709,7 @@ impl PacketProcessor {
                         );
                         self.account_data.mark_dirty();
                         self.char_view_gen += 1;
+                        self.inventory_gen += 1;
                     }
                 }
 
@@ -3322,14 +3726,24 @@ impl PacketProcessor {
                 // Fresh character: drop any prior character's accumulated stats so
                 // base = stat - boost is derived from this character's snapshot.
                 self.live_stat_raw.clear();
-                self.account_data.characters.mark_live(char_id);
+                self.account_data.characters_mut().mark_live(char_id);
                 self.char_view_gen += 1;
+
+                // Seed active_pet_instance_id from the character cache when
+                // ActivePetUpdate hasn't been sent on map entry.
+                if self.session.player.active_pet_instance_id.is_none() {
+                    if let Some((pet_instance_id, _seasonal)) =
+                        self.account_data.characters.pet_info(char_id)
+                    {
+                        self.session.player.active_pet_instance_id = Some(pet_instance_id);
+                    }
+                }
 
                 // Update PCStats
                 if !pc_stats.is_empty() {
                     if self
                         .account_data
-                        .characters
+                        .characters_mut()
                         .apply_pc_stats(char_id, pc_stats)
                     {
                         tracing::debug!(
@@ -3372,25 +3786,22 @@ impl PacketProcessor {
                     origin.map_seed = fp;
                 }
                 let origin = self.feed.current.dungeon_origin.clone();
-                self.emit(UiPayload::DungeonCallout {
+                self.emit(WorkerAction::DungeonCallout {
                     display_name: display_name.clone(),
                     modifiers: dungeon_modifiers.clone(),
                     grade: dungeon_grade.clone(),
                     origin: origin.clone(),
                 });
-                // The Live Feed clears its own location state; the worker clears
-                // its authoritative encounter set here.
-                self.clear_encounters();
+                // Reset per-map ephemeral state (encounters, portals, pet buffer,
+                // and non-party appearance cache).
+                self.reset_map_state();
                 if !is_dungeon {
                     // Same ordered window as the entry, so a dungeon entered and
                     // left between paints cannot reappear as joinable.
                     self.record_live_event(LiveEventView::DungeonLeft);
                     self.portal_anchor = None;
-                    self.portal_spawns.clear();
                     self.last_learned_fp = None;
                 }
-                // Portal observations belong to the map they were seen on.
-                self.portal_spawns.clear();
                 self.in_dungeon = is_dungeon;
                 if is_dungeon {
                     let key = crate::panels::live_feed::format_dungeon_name(display_name);
@@ -3428,11 +3839,9 @@ impl PacketProcessor {
 
                 // Track realm entry so join-time taunt replays can be suppressed.
                 // Realms report a realm score; nexus/dungeons do not.
-                self.realm_entered_at = if max_realm_score > 0 {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
+                let now = std::time::Instant::now();
+                self.map_entered_at = Some(now);
+                self.realm_entered_at = if max_realm_score > 0 { Some(now) } else { None };
 
                 // New realm/map: reset the Keyper tower-wave latch only when
                 // this is a *different* realm than the one the latch applies to.
@@ -3472,12 +3881,12 @@ impl PacketProcessor {
                         .unwrap_or((false, false));
                     match outline_kind(dungeon_modifiers) {
                         OutlineKind::Golden if dimitus => {
-                            self.emit(UiPayload::Audio(AudioCommand::Play(
+                            self.emit(WorkerAction::Audio(AudioCommand::Play(
                                 SoundType::DimitusAlert,
                             )));
                         }
                         OutlineKind::Red if bad_mod => {
-                            self.emit(UiPayload::Audio(AudioCommand::Play(
+                            self.emit(WorkerAction::Audio(AudioCommand::Play(
                                 SoundType::BadModWarning,
                             )));
                         }
@@ -3494,6 +3903,7 @@ impl PacketProcessor {
                     .update_vault_from_packet(packet, vault_type);
                 // Drives vault + Treasury live-vault resync.
                 self.vault_view_gen += 1;
+                self.inventory_gen += 1;
             }
             GameEvent::ForgeUnlockedBlueprints {
                 seasonal_forge,
@@ -3502,19 +3912,23 @@ impl PacketProcessor {
                 // The list is authoritative for its forge: entering the Nexus
                 // re-sends it, including entries earned since the last one.
                 if seasonal_forge == 0 {
-                    self.account_data.unlocked_blueprints_regular = item_ids.clone();
+                    self.account_data.unlocked_blueprints_regular =
+                        std::sync::Arc::new(item_ids.clone());
                 } else {
-                    self.account_data.unlocked_blueprints_seasonal = item_ids.clone();
+                    self.account_data.unlocked_blueprints_seasonal =
+                        std::sync::Arc::new(item_ids.clone());
                 }
                 self.account_data.bump_generation();
+                self.unlocks_gen += 1;
             }
             GameEvent::ObjectUnlocked { unlock_id, .. } => {
                 // Live unlock notifications only add ids (unlocks are permanent);
                 // this is what gives pet skins an OWNED tag, since char/list has
                 // no pet-skin list.
                 if unlock_id > 0 && !self.account_data.owned_wardrobe_ids.contains(&unlock_id) {
-                    self.account_data.owned_wardrobe_ids.push(unlock_id);
+                    self.account_data.owned_wardrobe_ids_mut().push(unlock_id);
                     self.account_data.bump_generation();
+                    self.unlocks_gen += 1;
                 }
             }
             GameEvent::PetStoneUsed { item_type } => {
@@ -3524,9 +3938,34 @@ impl PacketProcessor {
                     realmhound_core::assets::get_asset_manager().pet_skin_unlocked_id(item_type);
                 if let Some(skin) = skin.filter(|s| *s > 0) {
                     if !self.account_data.owned_wardrobe_ids.contains(&skin) {
-                        self.account_data.owned_wardrobe_ids.push(skin);
+                        self.account_data.owned_wardrobe_ids_mut().push(skin);
                         self.account_data.bump_generation();
+                        self.unlocks_gen += 1;
                     }
+                }
+            }
+            GameEvent::PlayerDeathAnnounced {
+                ref message,
+                picture_type,
+            } => {
+                // The authoritative remote-death signal: a PlayerDeath
+                // notification carries the `s.death` payload (victim + killer) and
+                // picture_type is the exact gravestone object type.
+                if let Some((victim, killer)) = parse_remote_death("", message) {
+                    tracing::debug!(
+                        "[COMBAT] Remote death notification: player='{}' killed_by='{}' grave_type={}",
+                        victim,
+                        killer,
+                        picture_type
+                    );
+                    self.combat
+                        .on_remote_death(&victim, &killer, picture_type, now_ms());
+                } else {
+                    tracing::warn!(
+                        "[COMBAT] Undecoded PlayerDeath notification: message='{}' picture_type={}",
+                        message,
+                        picture_type
+                    );
                 }
             }
             GameEvent::TextReceived(ref text) => {
@@ -3561,7 +4000,6 @@ impl PacketProcessor {
                                 copyable: true,
                             });
                         }
-                        self.emit(UiPayload::OryxLagWarning);
                     }
                 }
 
@@ -3573,15 +4011,16 @@ impl PacketProcessor {
                     self.apply_area_unlock(msg);
                 }
 
-                // Server death broadcast ("Player died at level N, killed by ...").
-                // Authoritative remote-death signal for the combat tracker.
+                // Legacy text death announcement. The live server sends the
+                // authoritative signal as a PlayerDeath notification, but accept
+                // the rendered/stringlist form here too.
                 if let Some((victim, killer)) = parse_remote_death(&text.name, &text.text) {
-                    tracing::info!(
+                    tracing::debug!(
                         "[COMBAT] Remote death broadcast: player='{}' killed_by='{}'",
                         victim,
                         killer
                     );
-                    self.combat.on_remote_death(&victim, &killer, now_ms());
+                    self.combat.on_remote_death(&victim, &killer, 0, now_ms());
                 } else if text.text.contains("\"s.death\"") {
                     // A death broadcast we could not decode: record the raw shape
                     // so a payload change can be spotted instead of silently
@@ -3620,6 +4059,20 @@ impl PacketProcessor {
                     }
                 }
 
+                // Fallback carrier for a dungeon ping if it arrives as a text
+                // message rather than a PlayerCallout notification. Require the
+                // localization key so ordinary typed chat cannot fire the alert.
+                if text.text.to_ascii_lowercase().contains("dungeon.drop") {
+                    if let Some(dungeon) =
+                        crate::dungeon_sound::dungeon_from_ping_message(&text.text)
+                    {
+                        self.play_dungeon_sound(
+                            dungeon,
+                            realmhound_core::settings::DungeonTriggerKind::Ping,
+                        );
+                    }
+                }
+
                 if let Some(names) = crate::panels::live_feed::parse_who_roster(&text.text) {
                     self.record_live_event(LiveEventView::WhoRoster { names });
                 }
@@ -3636,7 +4089,7 @@ impl PacketProcessor {
                             .map(|t| t.elapsed() < REALM_JOIN_SETTLE)
                             .unwrap_or(false);
                         if !in_join_settle && !is_crystal {
-                            if self.should_play_boss_call(boss_id, &chat_msg.text) {
+                            if self.should_play_boss_call(&chat_msg.text) {
                                 self.play_realm_event_sound(boss_id, &chat_msg.text, None);
                             }
                             self.record_live_event(LiveEventView::BossCall {
@@ -3644,10 +4097,6 @@ impl PacketProcessor {
                                 name: chat_msg.text.clone(),
                                 server_name: self.feed.current.server_name.clone(),
                                 realm_name: self.feed.current.realm_name.clone(),
-                            });
-                            self.emit(UiPayload::BossCall {
-                                boss_id,
-                                text: chat_msg.text.clone(),
                             });
                         }
                     } else {
@@ -3678,7 +4127,7 @@ impl PacketProcessor {
                                     .map(|s| sound.is_enabled(&s.sound))
                                     .unwrap_or(false);
                                 if enabled {
-                                    self.emit(UiPayload::Audio(AudioCommand::Play(sound)));
+                                    self.emit(WorkerAction::Audio(AudioCommand::Play(sound)));
                                 }
                             }
 
@@ -3736,12 +4185,12 @@ impl PacketProcessor {
                                     })
                                     .unwrap_or((false, Vec::new()));
                                 if mention_ping {
-                                    self.emit(UiPayload::Audio(AudioCommand::Play(
+                                    self.emit(WorkerAction::Audio(AudioCommand::Play(
                                         SoundType::IgnMention,
                                     )));
                                 }
                                 for (custom_key, volume) in custom_pings {
-                                    self.emit(UiPayload::Audio(AudioCommand::PlayCustomChat {
+                                    self.emit(WorkerAction::Audio(AudioCommand::PlayCustomChat {
                                         custom_key,
                                         volume,
                                     }));
@@ -3754,7 +4203,7 @@ impl PacketProcessor {
                                 text: chat_msg.text.clone(),
                             });
                         }
-                        self.emit(UiPayload::Chat(chat_msg));
+                        self.emit(WorkerAction::ChatLog(chat_msg));
                     }
                 }
 
@@ -3765,6 +4214,21 @@ impl PacketProcessor {
 
                 // Notify loot tracker (for delayed drop triggers).
                 self.loot_tracker.on_text_packet(&text.name, &text.text);
+            }
+            GameEvent::PlayerCallout {
+                ref message,
+                sender_object_id,
+                ..
+            } => {
+                if self.session.player.object_id != Some(sender_object_id) {
+                    if let Some(dungeon) = crate::dungeon_sound::dungeon_from_ping_message(message)
+                    {
+                        self.play_dungeon_sound(
+                            dungeon,
+                            realmhound_core::settings::DungeonTriggerKind::Ping,
+                        );
+                    }
+                }
             }
             GameEvent::PortalOpened {
                 ref message,
@@ -3801,7 +4265,7 @@ impl PacketProcessor {
                             })
                             .unwrap_or((false, false));
                         if play {
-                            self.emit(UiPayload::Audio(AudioCommand::Play(
+                            self.emit(WorkerAction::Audio(AudioCommand::Play(
                                 SoundType::key_pop_for_tier(tier),
                             )));
                         }
@@ -3812,12 +4276,6 @@ impl PacketProcessor {
                                 .unwrap_or(picture_type);
                             let thankable = !self.is_local_player(&opener);
                             self.record_live_event(LiveEventView::KeyPop {
-                                opener: opener.clone(),
-                                key_id,
-                                dungeon_name: dungeon_name.clone(),
-                                thankable,
-                            });
-                            self.emit(UiPayload::KeyPop {
                                 opener,
                                 key_id,
                                 dungeon_name,
@@ -3835,7 +4293,7 @@ impl PacketProcessor {
             GameEvent::TradeRequested { .. } => {
                 let play = self.settings.read().map(|s| s.sound.trade).unwrap_or(false);
                 if play {
-                    self.emit(UiPayload::Audio(AudioCommand::Play(SoundType::Trade)));
+                    self.emit(WorkerAction::Audio(AudioCommand::Play(SoundType::Trade)));
                 }
             }
             GameEvent::UpdateReceived(ref update, time_ms) => {
@@ -3859,7 +4317,7 @@ impl PacketProcessor {
                             {
                                 let is_seasonal = obj.is_seasonal().unwrap_or(false);
                                 let class_id = obj.object_type;
-                                self.account_data.characters.add_new_character(
+                                self.account_data.characters_mut().add_new_character(
                                     char_id,
                                     class_id,
                                     0, // skin will be updated from NewTick
@@ -3867,6 +4325,7 @@ impl PacketProcessor {
                                 );
                                 self.account_data.mark_dirty();
                                 self.char_view_gen += 1;
+                                self.inventory_gen += 1;
                             }
                         }
 
@@ -3880,12 +4339,16 @@ impl PacketProcessor {
                         // API refresh.
                         self.merge_live_stats(&obj.status);
 
-                        // Multi-client isolation: verify account identity. All
-                        // mismatch/first-run/name side effects live in the helper
-                        // so the gated dispatch path can reuse them verbatim.
-                        let verify = self.run_account_verification(update);
-                        let account_mismatch =
-                            matches!(verify, AccountVerifyResult::Mismatch { .. });
+                        // Multi-client isolation: verify account identity. Skip when
+                        // the gated pass already verified this exact Update packet.
+                        let account_mismatch = if skip_verify {
+                            false
+                        } else {
+                            matches!(
+                                self.run_account_verification(update),
+                                AccountVerifyResult::Mismatch { .. }
+                            )
+                        };
 
                         // The Update packet carries the player's full status, so it
                         // is the reliable source for the current skin/dyes when a
@@ -3895,7 +4358,7 @@ impl PacketProcessor {
                         if !account_mismatch {
                             if let Some(char_id) = self.session.player.char_id {
                                 let appearance = parse_player_appearance(&obj.status);
-                                if self.account_data.characters.apply_appearance(
+                                if self.account_data.characters_mut().apply_appearance(
                                     char_id,
                                     appearance.skin,
                                     appearance.tex1,
@@ -3903,6 +4366,7 @@ impl PacketProcessor {
                                 ) {
                                     self.account_data.mark_dirty();
                                     self.char_view_gen += 1;
+                                    self.inventory_gen += 1;
                                 }
                             }
                         }
@@ -3959,15 +4423,37 @@ impl PacketProcessor {
                 }
                 self.enrich_detected_pet();
 
-                // Portal spawn times anchor the callout countdowns.
+                // Portal spawn times anchor the callout countdowns, and newly
+                // seen dungeon portals in the player's FOV can trigger the
+                // Dungeons "Portal" notification. `portal_spawns` is cleared on
+                // map change, so each portal object notifies once per map.
+                // Suppress the initial object burst from map load and hub maps
+                // (Nexus/Bazaar/Guild Hall) so entering a busy hub is silent.
+                let portal_alerts_armed = portal_sound_armed(
+                    self.feed.current.map_is_hub,
+                    self.map_entered_at,
+                    std::time::Instant::now(),
+                );
                 let assets = realmhound_core::assets::get_asset_manager();
                 for object in &update.new_objects {
-                    if assets.is_portal_object(object.object_type as i32) {
+                    let object_type = object.object_type as i32;
+                    if assets.is_portal_object(object_type) {
                         let object_id = object.object_id();
+                        let first_seen = !self.portal_spawns.contains_key(&object_id);
                         self.record_feed_event(FeedContextEvent::PortalSpawned { object_id });
                         self.portal_spawns
                             .entry(object_id)
                             .or_insert_with(std::time::Instant::now);
+                        if first_seen && portal_alerts_armed {
+                            if let Some(dungeon) =
+                                crate::dungeon_sound::dungeon_from_portal_type(object_type)
+                            {
+                                self.play_dungeon_sound(
+                                    dungeon,
+                                    realmhound_core::settings::DungeonTriggerKind::Portal,
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -4015,7 +4501,7 @@ impl PacketProcessor {
                     if let Some(status) = new_tick.find_status(player_id) {
                         if let Some(char_id) = self.session.player.char_id {
                             if let Some(inv) = parse_player_inventory(status) {
-                                if self.account_data.characters.apply_newtick_inventory(
+                                if self.account_data.characters_mut().apply_newtick_inventory(
                                     char_id,
                                     inv.equipment,
                                     inv.inventory,
@@ -4025,12 +4511,13 @@ impl PacketProcessor {
                                 ) {
                                     self.account_data.mark_dirty();
                                     self.char_view_gen += 1;
+                                    self.inventory_gen += 1;
                                 }
                             }
                             // Skin/dyes can arrive without inventory stats, so sync
                             // them independently of the inventory parse.
                             let appearance = parse_player_appearance(status);
-                            if self.account_data.characters.apply_appearance(
+                            if self.account_data.characters_mut().apply_appearance(
                                 char_id,
                                 appearance.skin,
                                 appearance.tex1,
@@ -4200,6 +4687,7 @@ impl PacketProcessor {
 
                 if vault_updated {
                     self.vault_view_gen += 1;
+                    self.inventory_gen += 1;
                     // In-session vault moves mutate the canonical account vault.
                     // Bump the account generation (marks dirty + refreshes the
                     // published account snapshot) so the periodic save persists
@@ -4251,12 +4739,14 @@ impl PacketProcessor {
                 // Fold deferred combat tallies onto the character cache.
                 self.fold_deferred_combat();
 
-                // Process pending bags and write to database. Feed the loot
-                // tracker the combat tracker's recently killed bosses first so
-                // Unknown bags can fall back to fight-correlation.
-                let (recent_kills, recent_fights) = self.recent_boss_fights_for_loot();
-                self.loot_tracker.set_recent_boss_kills(recent_kills);
-                self.loot_tracker.set_recent_boss_fights(recent_fights);
+                // Process pending bags and write to database. Only collect the
+                // combat tracker's recent boss fights when pending bags exist so
+                // idle 5 Hz ticks don't clone up to 200 fight names.
+                if self.loot_tracker.has_pending_bags_for_tick() {
+                    let (recent_kills, recent_fights) = self.recent_boss_fights_for_loot();
+                    self.loot_tracker.set_recent_boss_kills(recent_kills);
+                    self.loot_tracker.set_recent_boss_fights(recent_fights);
+                }
                 #[cfg(feature = "latency-diagnostics")]
                 let loot_started = std::time::Instant::now();
                 let new_drops = self.loot_tracker.on_tick(time_ms);
@@ -4277,8 +4767,11 @@ impl PacketProcessor {
                 // Finalize any killed / timed-out fights.
                 self.combat.on_tick(time_ms as i64);
 
-                // Push new loot drops to live feed and play sounds
-                let enchant_ctx = self.enchant_sound_context();
+                // Push new loot drops to live feed and play sounds (only build
+                // the enchant sound catalog when drops actually occurred).
+                let enchant_ctx = (!new_drops.is_empty())
+                    .then(|| self.enchant_sound_context())
+                    .flatten();
                 for drop in &new_drops {
                     // A core-boss bag latches its realm-event card to Completed
                     // even when the core (e.g. Towering Perfection) was never seen
@@ -4297,12 +4790,12 @@ impl PacketProcessor {
                             .collect::<Vec<i32>>(),
                     );
                     self.record_live_event(LiveEventView::Loot(drop.clone()));
-                    self.emit(UiPayload::PushLoot(drop.clone()));
-                    self.emit(UiPayload::Audio(AudioCommand::PlayForBag(drop.bag_type)));
+                    self.live_loot.push(drop.clone());
+                    self.emit(WorkerAction::Audio(AudioCommand::PlayForBag(drop.bag_type)));
                     // Shiny-loot notification keyed off the shiny item's own bag
                     // tier (or the shiny pet-stone list).
                     if let Some(tier) = shiny_bag_tier(drop.items.iter().map(|item| item.item_id)) {
-                        self.emit(UiPayload::Audio(AudioCommand::PlayForBagShiny(tier)));
+                        self.emit(WorkerAction::Audio(AudioCommand::PlayForBagShiny(tier)));
                     }
                     if let Some((ref settings, ref catalog)) = enchant_ctx {
                         self.play_enchant_sounds(drop, settings, catalog);
@@ -4311,7 +4804,7 @@ impl PacketProcessor {
 
                 // Invalidate autocomplete cache when new drops added
                 if !new_drops.is_empty() {
-                    self.emit(UiPayload::LootBatchAdded);
+                    self.loot_history_rev = self.loot_history_rev.wrapping_add(1);
                 }
             }
             GameEvent::InvSwapReceived(ref inv_swap) => {
@@ -4423,6 +4916,7 @@ impl PacketProcessor {
 
                 if vault_updated {
                     self.vault_view_gen += 1;
+                    self.inventory_gen += 1;
                     // In-session vault moves mutate the canonical account vault.
                     // Bump the account generation (marks dirty + refreshes the
                     // published account snapshot) so the periodic save persists
@@ -4446,6 +4940,9 @@ impl PacketProcessor {
     /// to the Live Feed so its run timer settles to the committed per-run value.
     fn forward_dungeon_freeze(&mut self) {
         if let Some((map_seed, elapsed_ms)) = self.combat.take_dungeon_freeze() {
+            // Incomplete runs write to `dungeon_time_totals` without recording
+            // a fight, so bump `combat_history_rev` so Trophy Hall refreshes.
+            self.combat_history_rev = self.combat_history_rev.wrapping_add(1);
             self.record_feed_event(FeedContextEvent::DungeonTimerFrozen {
                 map_seed,
                 elapsed_ms,
@@ -4458,30 +4955,33 @@ impl PacketProcessor {
     /// History view to re-read its summaries. Awards for those cards are already
     /// reconciled by the manager.
     fn forward_combat_history_changes(&mut self) {
-        if !self.combat.take_pending_history_changes().is_empty() {
-            self.emit(UiPayload::CombatHistoryChanged);
+        let persisted = self.combat.take_persisted_fights_dirty();
+        let changed = !self.combat.take_pending_history_changes().is_empty();
+        if persisted || changed {
+            self.combat_history_rev = self.combat_history_rev.wrapping_add(1);
         }
     }
 
-    /// Handle a resolved Keyper-event cue: push its Live Feed entry (via the
-    /// generic `KeyperEvent` payload) and maintain the tower-wave latch. A
-    /// Keyper spawn means the towers were just destroyed, so it resets the latch
-    /// to arm the next tower wave.
+    /// Handle a resolved Keyper-event cue: push its Live Feed entry and maintain
+    /// the tower-wave latch. A Keyper spawn means the towers were just
+    /// destroyed, so it resets the latch to arm the next tower wave.
     fn on_keyper_cue(&mut self, cue: realmhound_core::keyper::KeyperCue) {
         use realmhound_core::keyper::{KeyperCue, KEYPER_BOSS_ID, KEYPER_TOWER_SPRITE_ID};
         match cue {
             KeyperCue::KeyperSpawned => {
+                let name = realmhound_core::assets::get_asset_manager()
+                    .object_name(KEYPER_BOSS_ID)
+                    .unwrap_or_else(|| "The Keyper".to_string());
                 self.keyper_towers_announced = false;
-                if self.should_play_boss_call(KEYPER_BOSS_ID, "The Keyper") {
-                    self.play_realm_event_sound(KEYPER_BOSS_ID, "The Keyper", None);
+                if self.should_play_boss_call(&name) {
+                    self.play_realm_event_sound(KEYPER_BOSS_ID, &name, None);
                 }
                 self.record_live_event(LiveEventView::BossCall {
                     boss_id: KEYPER_BOSS_ID,
-                    name: "The Keyper".to_string(),
+                    name,
                     server_name: self.feed.current.server_name.clone(),
                     realm_name: self.feed.current.realm_name.clone(),
                 });
-                self.emit(UiPayload::KeyperEvent { towers: false });
             }
             KeyperCue::TowersAppeared => {
                 // Already announced this wave (taunt + nearby tower entities can
@@ -4491,7 +4991,7 @@ impl PacketProcessor {
                     return;
                 }
                 self.keyper_towers_announced = true;
-                if self.should_play_boss_call(KEYPER_TOWER_SPRITE_ID, "Keyper Towers") {
+                if self.should_play_boss_call("Keyper Towers") {
                     self.play_realm_event_sound(KEYPER_TOWER_SPRITE_ID, "Keyper Towers", None);
                 }
                 self.record_live_event(LiveEventView::BossCall {
@@ -4500,7 +5000,6 @@ impl PacketProcessor {
                     server_name: self.feed.current.server_name.clone(),
                     realm_name: self.feed.current.realm_name.clone(),
                 });
-                self.emit(UiPayload::KeyperEvent { towers: true });
             }
         }
     }
@@ -4544,16 +5043,20 @@ fn parse_packet_for_processing(packet: &Packet) -> Option<ParsedPacket> {
     if packet_type != realmhound_core::protocol::PacketType::Unknown
         && packet.incoming != packet_type.is_incoming()
     {
+        let (server_ip, server_port, local_port) = if packet.incoming {
+            (packet.src_ip, packet.src_port, packet.dst_port)
+        } else {
+            (packet.dst_ip, packet.dst_port, packet.src_port)
+        };
         tracing::warn!(
-            "[DIRECTION] id={} ({}) direction mismatch: observed={} expected={} src={}:{} dst={}:{} len={}",
+            "[CAPTURE] id={} ({}) direction mismatch: observed={} expected={} server={}:{} local_port={} len={}",
             packet.header.raw_id,
             packet.type_name(),
-            if packet.incoming { "server->client" } else { "client->server" },
-            if packet_type.is_incoming() { "server->client" } else { "client->server" },
-            packet.src_ip,
-            packet.src_port,
-            packet.dst_ip,
-            packet.dst_port,
+            if packet.incoming { "server->local" } else { "local->server" },
+            if packet_type.is_incoming() { "server->local" } else { "local->server" },
+            server_ip,
+            server_port,
+            local_port,
             packet.payload.len(),
         );
     }
@@ -4564,7 +5067,7 @@ fn parse_packet_for_processing(packet: &Packet) -> Option<ParsedPacket> {
         match &result.packet {
             Some(_) if result.fully_parsed => {
                 tracing::trace!(
-                    "[PARSE] id={} ({}) fully parsed (len={})",
+                    "[CAPTURE] id={} ({}) fully parsed (len={})",
                     packet.header.raw_id,
                     packet.type_name(),
                     packet.payload.len(),
@@ -4573,7 +5076,7 @@ fn parse_packet_for_processing(packet: &Packet) -> Option<ParsedPacket> {
             Some(_) => {
                 let unread = &packet.payload[result.bytes_consumed..];
                 tracing::warn!(
-                    "[PARSE] id={} ({}) partially parsed (len={}, consumed={}, unread={})",
+                    "[CAPTURE] id={} ({}) partially parsed (len={}, consumed={}, unread={})",
                     packet.header.raw_id,
                     packet.type_name(),
                     packet.payload.len(),
@@ -4583,7 +5086,7 @@ fn parse_packet_for_processing(packet: &Packet) -> Option<ParsedPacket> {
             }
             None => {
                 tracing::debug!(
-                    "[PARSE] id={} ({}) parse failed (len={}, consumed={})",
+                    "[CAPTURE] id={} ({}) parse failed (len={}, consumed={})",
                     packet.header.raw_id,
                     packet.type_name(),
                     packet.payload.len(),
@@ -4760,11 +5263,11 @@ mod owned_unlock_tests {
             item_ids: vec![306, 8386],
         });
         assert_eq!(
-            processor.account_data.unlocked_blueprints_regular,
+            *processor.account_data.unlocked_blueprints_regular,
             vec![8386, 4333]
         );
         assert_eq!(
-            processor.account_data.unlocked_blueprints_seasonal,
+            *processor.account_data.unlocked_blueprints_seasonal,
             vec![306, 8386]
         );
 
@@ -4775,11 +5278,11 @@ mod owned_unlock_tests {
             item_ids: vec![8386],
         });
         assert_eq!(
-            processor.account_data.unlocked_blueprints_regular,
+            *processor.account_data.unlocked_blueprints_regular,
             vec![8386]
         );
         assert_eq!(
-            processor.account_data.unlocked_blueprints_seasonal,
+            *processor.account_data.unlocked_blueprints_seasonal,
             vec![306, 8386]
         );
     }
@@ -4848,7 +5351,7 @@ mod owned_unlock_tests {
             unlock_type: 1,
             unlock_id: 64979,
         });
-        assert_eq!(processor.account_data.owned_wardrobe_ids, vec![64979, 606]);
+        assert_eq!(*processor.account_data.owned_wardrobe_ids, vec![64979, 606]);
 
         // A nonsense id is ignored.
         processor.dispatch_event(GameEvent::ObjectUnlocked {
@@ -4872,8 +5375,8 @@ mod vault_persistence_tests {
     fn incremental_vault_move_survives_save_reload() {
         // Seed a regular vault page (8 slots): item 1000 in slot 0, slot 1 empty.
         let mut account_data = AccountData::new();
-        account_data.regular_vault.vault_items = vec![LiveVaultItem::default(); 8];
-        account_data.regular_vault.vault_items[0] = LiveVaultItem::new(1000);
+        account_data.regular_vault_mut().vault_items = vec![LiveVaultItem::default(); 8];
+        account_data.regular_vault_mut().vault_items[0] = LiveVaultItem::new(1000);
 
         let mut processor = PacketProcessor::new_for_test(account_data);
 
@@ -4939,7 +5442,7 @@ mod vault_persistence_tests {
 
             processor
                 .account_data
-                .characters
+                .characters_mut()
                 .characters
                 .push(CachedCharacter {
                     char_id: 77,
@@ -4999,7 +5502,9 @@ mod live_pet_tests {
     #[test]
     fn active_pet_after_spawn_backfills_buffered_inventory() {
         let mut account_data = AccountData::new();
-        account_data.characters.add_new_character(1232, 0, 0, false);
+        account_data
+            .characters_mut()
+            .add_new_character(1232, 0, 0, false);
 
         let mut processor = PacketProcessor::new_for_test(account_data);
 
@@ -5039,7 +5544,7 @@ mod live_pet_tests {
 #[cfg(test)]
 mod join_gate_tests {
     use super::{PacketProcessor, REALM_JOIN_SETTLE};
-    use crate::processing::contract::UiPayload;
+    use crate::processing::contract::LiveEventView;
     use crate::processing::realm_discovery::DiscoveryEvent;
     use realmhound_core::assets::get_asset_manager;
     use realmhound_core::protocol::TextPacket;
@@ -5078,9 +5583,10 @@ mod join_gate_tests {
 
     fn boss_calls(processor: &PacketProcessor) -> usize {
         processor
-            .updates
+            .live_events
+            .events
             .iter()
-            .filter(|u| matches!(u.payload, UiPayload::BossCall { .. }))
+            .filter(|e| matches!(e.event, LiveEventView::BossCall { .. }))
             .count()
     }
 
@@ -5190,12 +5696,63 @@ mod join_gate_tests {
         processor.dispatch_event(skull_shrine_taunt());
         assert_eq!(boss_calls(&processor), 1);
     }
+
+    fn jotunn_announcement() -> GameEvent {
+        GameEvent::TextReceived(TextPacket {
+            name: "#Jotunn".to_string(),
+            object_id: realmhound_core::assets::JOTUNN_BOSS_ID,
+            num_stars: 0,
+            bubble_time: 0,
+            recipient: String::new(),
+            text: "Come face me in the Runic Tundra!".to_string(),
+            clean_text: "Come face me in the Runic Tundra!".to_string(),
+            is_supporter: false,
+            star_background: 0,
+        })
+    }
+
+    #[test]
+    fn jotunn_announcement_after_settle_notifies() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.dispatch_event(map_changed(100));
+        processor.realm_entered_at = Some(
+            std::time::Instant::now() - (REALM_JOIN_SETTLE + std::time::Duration::from_secs(1)),
+        );
+        processor.dispatch_event(jotunn_announcement());
+        assert_eq!(boss_calls(&processor), 1);
+        let window = processor.live_event_window();
+        let call = window.events.iter().find_map(|entry| {
+            if let crate::processing::contract::LiveEventView::BossCall { boss_id, name, .. } =
+                &entry.event
+            {
+                Some((*boss_id, name.as_str()))
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            call,
+            Some((realmhound_core::assets::JOTUNN_BOSS_ID, "Jotunn"))
+        );
+    }
+
+    #[test]
+    fn jotunn_announcement_within_settle_is_suppressed() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.dispatch_event(map_changed(100));
+        processor.dispatch_event(jotunn_announcement());
+        let window = processor.live_event_window();
+        assert!(!window.events.iter().any(|entry| matches!(
+            &entry.event,
+            crate::processing::contract::LiveEventView::BossCall { .. }
+        )));
+    }
 }
 
 #[cfg(test)]
 mod keyper_tests {
     use super::{PacketProcessor, REALM_JOIN_SETTLE};
-    use crate::processing::contract::{FeedContextEvent, UiPayload};
+    use crate::processing::contract::{FeedContextEvent, LiveEventView, WorkerAction};
     use realmhound_core::protocol::TextPacket;
     use realmhound_core::vault::AccountData;
     use realmhound_core::GameEvent;
@@ -5220,8 +5777,12 @@ mod keyper_tests {
     }
 
     fn keyper_taunt(text: &str) -> GameEvent {
+        keyper_taunt_from("#The Keyper", text)
+    }
+
+    fn keyper_taunt_from(sender: &str, text: &str) -> GameEvent {
         GameEvent::TextReceived(TextPacket {
-            name: "#The Keyper".to_string(),
+            name: sender.to_string(),
             object_id: 19246,
             num_stars: 0,
             bubble_time: 0,
@@ -5235,13 +5796,14 @@ mod keyper_tests {
 
     /// Count emitted Keyper events by kind (towers vs Keyper spawn).
     fn keyper_events(processor: &PacketProcessor) -> (usize, usize) {
+        use realmhound_core::keyper::{KEYPER_BOSS_ID, KEYPER_TOWER_SPRITE_ID};
         let mut towers = 0;
         let mut spawn = 0;
-        for u in &processor.updates {
-            if let UiPayload::KeyperEvent { towers: t } = u.payload {
-                if t {
+        for e in &processor.live_events.events {
+            if let LiveEventView::BossCall { boss_id, .. } = e.event {
+                if boss_id == KEYPER_TOWER_SPRITE_ID {
                     towers += 1;
-                } else {
+                } else if boss_id == KEYPER_BOSS_ID {
                     spawn += 1;
                 }
             }
@@ -5261,11 +5823,11 @@ mod keyper_tests {
     fn boss_call_alert_dedupes_per_realm() {
         let mut processor = PacketProcessor::new_for_test(AccountData::new());
         processor.current_realm = Some("Mesa".to_string());
-        assert!(processor.should_play_boss_call(1234, "Sphinx"));
-        assert!(!processor.should_play_boss_call(1234, "Sphinx"));
+        assert!(processor.should_play_boss_call("Sphinx"));
+        assert!(!processor.should_play_boss_call("Sphinx"));
         processor.current_realm = Some("Ocean".to_string());
         assert!(
-            processor.should_play_boss_call(1234, "Sphinx"),
+            processor.should_play_boss_call("Sphinx"),
             "the same boss in another realm must alert"
         );
     }
@@ -5301,7 +5863,10 @@ mod keyper_tests {
         match &calls[0].event {
             crate::processing::contract::LiveEventView::BossCall { boss_id, name, .. } => {
                 assert_eq!(*boss_id, realmhound_core::keyper::KEYPER_BOSS_ID);
-                assert_eq!(name, "The Keyper");
+                let expected = realmhound_core::assets::get_asset_manager()
+                    .object_name(realmhound_core::keyper::KEYPER_BOSS_ID)
+                    .unwrap_or_else(|| "The Keyper".to_string());
+                assert_eq!(name, &expected);
             }
             other => panic!("expected a boss call, got {other:?}"),
         }
@@ -5410,6 +5975,29 @@ mod keyper_tests {
     }
 
     #[test]
+    fn server_command_updates_feed_header_from_text_packet() {
+        let mut p = PacketProcessor::new_for_test(AccountData::new());
+        p.dispatch_event(GameEvent::TextReceived(TextPacket {
+            name: String::new(),
+            object_id: -1,
+            num_stars: 0,
+            bubble_time: 0,
+            recipient: String::new(),
+            text: r#"EUWest {"k":"NexusPortal.Horizon"}"#.to_string(),
+            clean_text: String::new(),
+            is_supporter: false,
+            star_background: 0,
+        }));
+        assert_eq!(p.feed.current.server_name.as_deref(), Some("EUWest"));
+        assert_eq!(p.feed.current.realm_name.as_deref(), Some("Horizon"));
+        assert!(matches!(
+            p.feed.events.last().map(|entry| &entry.event),
+            Some(FeedContextEvent::ServerCommand { server, realm })
+                if server == "EUWest" && realm.as_deref() == Some("Horizon")
+        ));
+    }
+
+    #[test]
     fn feed_current_survives_eviction_and_preserves_server_overrides() {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.dispatch_event(map_changed_realm(100, "NexusPortal.Mesa"));
@@ -5494,7 +6082,7 @@ mod keyper_tests {
             *is_dungeon = true;
         }
         p.dispatch_event(entered);
-        p.updates.clear();
+        p.actions.clear();
         p.record_feed_event(FeedContextEvent::ServerName("EUWest".into()));
         let stored = p
             .live_events
@@ -5512,8 +6100,8 @@ mod keyper_tests {
             .unwrap();
         assert!(stored.entered_from_nexus);
         assert_eq!(stored.server_name.as_deref(), Some("EUWest"));
-        assert!(p.updates.iter().any(|update| matches!(&update.payload,
-            UiPayload::DungeonCallout { origin: Some(origin), .. } if origin.entered_from_nexus)));
+        assert!(p.actions.iter().any(|action| matches!(action,
+            WorkerAction::DungeonCallout { origin: Some(origin), .. } if origin.entered_from_nexus)));
     }
 
     #[test]
@@ -5540,6 +6128,7 @@ mod keyper_tests {
     #[test]
     fn learned_event_mods_are_available_to_the_worker() {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
+        p.settings.write().unwrap().live_feed.learn_event_mods_runs = 2;
         p.remember_dungeon_mods("Snake Pit", &["m1".to_string()]);
         assert!(p.learned_event_mods("Snake Pit", true, 2).is_empty());
         p.remember_dungeon_mods("Snake Pit", &["m1".to_string()]);
@@ -5547,7 +6136,98 @@ mod keyper_tests {
             p.learned_event_mods("Snake Pit", true, 2),
             vec!["m1".to_string()]
         );
+        assert!(p.learned_event_mods("Snake Pit", true, 4).is_empty());
         assert!(p.learned_event_mods("Snake Pit", false, 2).is_empty());
+    }
+
+    #[test]
+    fn learned_event_mods_clear_and_expire_worker_side() {
+        let mut p = PacketProcessor::new_for_test(AccountData::new());
+        let start = std::time::SystemTime::now();
+        let expired = start
+            + crate::panels::live_feed::EVENT_MOD_TAG_MAX_AGE
+            + std::time::Duration::from_secs(1);
+        for _ in 0..3 {
+            p.remember_dungeon_mods_at("Snake Pit", &["m1".to_string()], start);
+        }
+        assert_eq!(
+            p.learned_event_mods_at("Snake Pit", true, 3, start),
+            vec!["m1".to_string()]
+        );
+        // Expiry is observed before any new dungeon entry clears the history.
+        assert!(p
+            .learned_event_mods_at("Snake Pit", true, 3, expired)
+            .is_empty());
+        p.remember_dungeon_mods_at("Snake Pit", &[], start + std::time::Duration::from_secs(1));
+        assert!(p
+            .learned_event_mods_at(
+                "Snake Pit",
+                true,
+                3,
+                start + std::time::Duration::from_secs(1)
+            )
+            .is_empty());
+        p.remember_dungeon_mods_at(
+            "Snake Pit",
+            &["m1".to_string()],
+            start + std::time::Duration::from_secs(2),
+        );
+        assert!(p
+            .learned_event_mods_at(
+                "Snake Pit",
+                true,
+                3,
+                start + std::time::Duration::from_secs(2)
+            )
+            .is_empty());
+
+        let mut q = PacketProcessor::new_for_test(AccountData::new());
+        for _ in 0..3 {
+            q.remember_dungeon_mods_at("Snake Pit", &["m1".to_string()], start);
+        }
+        assert_eq!(
+            q.learned_event_mods_at("Snake Pit", true, 3, start),
+            vec!["m1".to_string()]
+        );
+        assert!(q
+            .learned_event_mods_at("Snake Pit", true, 3, expired)
+            .is_empty());
+        q.remember_dungeon_mods_at("Snake Pit", &["m1".to_string()], expired);
+        assert!(q
+            .learned_event_mods_at("Snake Pit", true, 3, expired)
+            .is_empty());
+    }
+
+    #[test]
+    fn feed_context_reconciles_event_mod_tags_with_current_settings() {
+        let mut p = PacketProcessor::new_for_test(AccountData::new());
+        let start = std::time::SystemTime::now();
+        for _ in 0..3 {
+            p.remember_dungeon_mods_at("Snake Pit", &["m1".to_string()], start);
+        }
+        let feed = p.feed_context();
+        assert_eq!(
+            feed.learned_event_tags
+                .get("Snake Pit")
+                .map(|tags| tags.iter().map(|tag| tag.token.clone()).collect::<Vec<_>>()),
+            Some(vec!["m1".to_string()])
+        );
+
+        p.settings.write().unwrap().live_feed.learn_event_mods_runs = 4;
+        let feed = p.feed_context();
+        assert!(feed
+            .learned_event_tags
+            .get("Snake Pit")
+            .is_none_or(Vec::is_empty));
+
+        p.settings.write().unwrap().live_feed.learn_event_mods_runs = 2;
+        let feed = p.feed_context();
+        assert_eq!(
+            feed.learned_event_tags
+                .get("Snake Pit")
+                .map(|tags| tags.iter().map(|tag| tag.token.clone()).collect::<Vec<_>>()),
+            Some(vec!["m1".to_string()])
+        );
     }
 
     #[test]
@@ -5594,6 +6274,108 @@ mod keyper_tests {
                 .last()
                 .map(|entry| &entry.event),
             Some(crate::processing::contract::LiveEventView::DustFull { .. })
+        ));
+    }
+
+    #[test]
+    fn live_event_window_records_exaltation_gains_with_baseline_and_cap() {
+        use realmhound_core::api::{ClassExaltation, ExaltationStat};
+        use realmhound_core::loot::class_ids;
+        use realmhound_core::stream::ConnectionKey;
+
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.session.connection.main_connection = Some(ConnectionKey {
+            client_ip: std::net::Ipv4Addr::LOCALHOST,
+            client_port: 12345,
+            server_ip: std::net::Ipv4Addr::LOCALHOST,
+            server_port: 2050,
+        });
+        processor.session.connection.pending_account_verification = false;
+
+        // First packet with empty exaltation_stats establishes baseline and is suppressed.
+        let initial = ClassExaltation {
+            class_type: class_ids::KNIGHT,
+            dexterity: 7,
+            attack: 75,
+            ..Default::default()
+        };
+        processor.dispatch_event(GameEvent::ExaltationUpdated {
+            class_type: class_ids::KNIGHT,
+            exaltation: initial.clone(),
+        });
+        assert!(processor.live_event_window().events.is_empty());
+
+        // Gain on already-maxed stat (75 -> 76) is ignored, while DEX (7 -> 8) emits incremental +1.
+        let updated = ClassExaltation {
+            dexterity: 8,
+            attack: 76,
+            ..initial
+        };
+        processor.dispatch_event(GameEvent::ExaltationUpdated {
+            class_type: class_ids::KNIGHT,
+            exaltation: updated.clone(),
+        });
+        let window = processor.live_event_window();
+        let events: Vec<_> = window.events.iter().map(|e| &e.event).collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            crate::processing::contract::LiveEventView::Exaltation {
+                class_type,
+                stat: ExaltationStat::Dexterity,
+                current: 8,
+                delta: 1,
+                is_milestone: false,
+            } if *class_type == class_ids::KNIGHT
+        ));
+
+        // Crossing a tier boundary (8 -> 15) emits a milestone notification.
+        let milestone = ClassExaltation {
+            dexterity: 15,
+            ..updated
+        };
+        processor.dispatch_event(GameEvent::ExaltationUpdated {
+            class_type: class_ids::KNIGHT,
+            exaltation: milestone,
+        });
+        assert!(matches!(
+            processor
+                .live_event_window()
+                .events
+                .last()
+                .map(|entry| &entry.event),
+            Some(crate::processing::contract::LiveEventView::Exaltation {
+                class_type,
+                stat: ExaltationStat::Dexterity,
+                current: 15,
+                delta: 7,
+                is_milestone: true,
+            }) if *class_type == class_ids::KNIGHT
+        ));
+
+        // Uncached class once baseline exists diffs against all-zeros.
+        let rogue_first = ClassExaltation {
+            class_type: class_ids::ROGUE,
+            speed: 1,
+            ..Default::default()
+        };
+        processor.dispatch_event(GameEvent::ExaltationUpdated {
+            class_type: class_ids::ROGUE,
+            exaltation: rogue_first,
+        });
+        assert!(matches!(
+            processor
+                .live_event_window()
+                .events
+                .last()
+                .map(|entry| &entry.event),
+            Some(crate::processing::contract::LiveEventView::Exaltation {
+                class_type,
+                stat: ExaltationStat::Speed,
+                current: 1,
+                delta: 1,
+                is_milestone: false,
+            }) if *class_type == class_ids::ROGUE
         ));
     }
 
@@ -5694,6 +6476,14 @@ mod keyper_tests {
     }
 
     #[test]
+    fn skeyper_reskin_taunt_notifies() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        enter_realm_settled(&mut processor);
+        processor.dispatch_event(keyper_taunt_from("#The Skeyper", "Wha- Again? REALLY?!"));
+        assert_eq!(keyper_events(&processor), (0, 1));
+    }
+
+    #[test]
     fn tower_respawn_taunt_notifies_once_until_keyper_spawns() {
         let mut processor = PacketProcessor::new_for_test(AccountData::new());
         enter_realm_settled(&mut processor);
@@ -5761,7 +6551,7 @@ mod keyper_tests {
 #[cfg(test)]
 mod key_pop_tests {
     use super::{extract_json_string_field, PacketProcessor};
-    use crate::processing::contract::UiPayload;
+    use crate::processing::contract::LiveEventView;
     use realmhound_core::vault::AccountData;
     use realmhound_core::GameEvent;
 
@@ -5791,9 +6581,10 @@ mod key_pop_tests {
 
     fn key_pops(processor: &PacketProcessor) -> usize {
         processor
-            .updates
+            .live_events
+            .events
             .iter()
-            .filter(|u| matches!(u.payload, UiPayload::KeyPop { .. }))
+            .filter(|e| matches!(e.event, LiveEventView::KeyPop { .. }))
             .count()
     }
 
@@ -5860,17 +6651,70 @@ mod key_pop_tests {
 #[cfg(test)]
 mod area_unlock_tests {
     use super::{parse_area_unlock, parse_area_unlock_json, AreaUnlockMsg, PacketProcessor};
+    use crate::processing::contract::LiveEventView;
+    use realmhound_core::thanks::AreaUnlockKind;
+    use realmhound_core::vault::AccountData;
+
+    #[test]
+    fn area_unlock_window_preserves_kind_and_non_local_contributors() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor
+            .settings
+            .write()
+            .unwrap()
+            .live_feed
+            .show_area_unlocks = true;
+        processor.session.connection.detected_account_name = Some("Local".to_string());
+        for popper in ["Alice", "Local"] {
+            processor.apply_area_unlock(
+                parse_area_unlock(&format!("Wine Cellar unlocked by {popper}")).unwrap(),
+            );
+        }
+        processor.monument_poppers = [Some("Alice".to_string()), Some("Local".to_string()), None];
+        processor.flush_monument_entry();
+
+        let events = processor.live_event_window();
+        assert_eq!(events.events.len(), 3);
+        for (event, expected_kind, expected_thanks) in [
+            (&events.events[0], AreaUnlockKind::Inc, vec![("", "Alice")]),
+            (&events.events[1], AreaUnlockKind::Inc, Vec::new()),
+            (
+                &events.events[2],
+                AreaUnlockKind::Runes,
+                vec![("sword", "Alice")],
+            ),
+        ] {
+            let LiveEventView::AreaUnlock {
+                kind,
+                contributions,
+                thanks,
+                ..
+            } = &event.event
+            else {
+                panic!("expected area unlock");
+            };
+            assert_eq!(*kind, expected_kind);
+            assert!(!contributions.is_empty());
+            assert_eq!(
+                thanks
+                    .iter()
+                    .map(|(rune, name)| (rune.as_str(), name.as_str()))
+                    .collect::<Vec<_>>(),
+                expected_thanks
+            );
+        }
+    }
 
     #[test]
     fn parses_wine_cellar_single() {
         match parse_area_unlock("Wine Cellar unlocked by Pillar") {
             Some(AreaUnlockMsg::Single {
-                short,
+                kind,
                 popper,
                 title,
                 ..
             }) => {
-                assert_eq!(short, "inc");
+                assert_eq!(kind, AreaUnlockKind::Inc);
                 assert_eq!(popper, "Pillar");
                 assert_eq!(title, "Wine Cellar unlocked");
             }
@@ -5881,8 +6725,8 @@ mod area_unlock_tests {
     #[test]
     fn parses_void_single() {
         match parse_area_unlock("The Void unlocked by Lovens") {
-            Some(AreaUnlockMsg::Single { short, popper, .. }) => {
-                assert_eq!(short, "vial");
+            Some(AreaUnlockMsg::Single { kind, popper, .. }) => {
+                assert_eq!(kind, AreaUnlockKind::Vial);
                 assert_eq!(popper, "Lovens");
             }
             other => panic!("expected Single, got {other:?}"),
@@ -5909,36 +6753,6 @@ mod area_unlock_tests {
         assert!(parse_area_unlock("The Shatters Monument is not a thing").is_none());
     }
 
-    #[test]
-    fn monument_callout_forms() {
-        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
-
-        // No eligible contributors (only the local player popped) => no callout.
-        assert_eq!(PacketProcessor::monument_callout(&[]), "");
-
-        // Exactly one rune from one player => singular, lowercased rune type.
-        assert_eq!(
-            PacketProcessor::monument_callout(&[s("sword", "Greenmun")]),
-            "Thanks Greenmun for the sword rune!"
-        );
-
-        // One player, multiple runes => plural.
-        assert_eq!(
-            PacketProcessor::monument_callout(&[s("sword", "Greenmun"), s("shield", "Greenmun")]),
-            "Thanks Greenmun for the runes!"
-        );
-
-        // Multiple distinct players => plural, de-duplicated, order preserved.
-        assert_eq!(
-            PacketProcessor::monument_callout(&[
-                s("sword", "Alice"),
-                s("shield", "Bob"),
-                s("helmet", "Alice"),
-            ]),
-            "Thanks Alice, Bob for the runes!"
-        );
-    }
-
     // --- ServerMessage notification path (the real carrier) ---
 
     #[test]
@@ -5947,12 +6761,12 @@ mod area_unlock_tests {
             r#"{"k":"s.dungeon_unlocked_by","t":{"name":"Wine Cellar","player":"Jeffryjhon",}}"#;
         match parse_area_unlock_json(msg) {
             Some(AreaUnlockMsg::Single {
-                short,
+                kind,
                 popper,
                 title,
                 ..
             }) => {
-                assert_eq!(short, "inc");
+                assert_eq!(kind, AreaUnlockKind::Inc);
                 assert_eq!(popper, "Jeffryjhon");
                 assert_eq!(title, "Wine Cellar unlocked");
             }
@@ -5964,8 +6778,8 @@ mod area_unlock_tests {
     fn parses_void_notification() {
         let msg = r#"{"k":"s.dungeon_unlocked_by","t":{"name":"The Void","player":"Lovens",}}"#;
         match parse_area_unlock_json(msg) {
-            Some(AreaUnlockMsg::Single { short, popper, .. }) => {
-                assert_eq!(short, "vial");
+            Some(AreaUnlockMsg::Single { kind, popper, .. }) => {
+                assert_eq!(kind, AreaUnlockKind::Vial);
                 assert_eq!(popper, "Lovens");
             }
             other => panic!("expected Single, got {other:?}"),
@@ -6077,7 +6891,7 @@ mod remote_death_tests {
 #[cfg(test)]
 mod isolation_gate_tests {
     use super::{PacketProcessor, PendingCredential, IDENTITY_TIMEOUT_MS, PENDING_EVENT_CAP};
-    use crate::processing::contract::{AccountOperationScope, ControlMsg, UiPayload};
+    use crate::processing::contract::{AccountOperationScope, ControlMsg, WorkerAction};
     use realmhound_core::account::{AccountId, AccountKey};
     use realmhound_core::protocol::data::{
         ObjectData, ObjectStatusData, StatData, StatType, WorldPosData,
@@ -6189,26 +7003,16 @@ mod isolation_gate_tests {
     }
 
     fn map_broadcasts(p: &PacketProcessor) -> usize {
-        p.updates
+        p.dispatched_events
             .iter()
-            .filter(|u| {
-                matches!(
-                    &u.payload,
-                    UiPayload::Broadcast(GameEvent::MapChanged { .. })
-                )
-            })
+            .filter(|ev| matches!(ev, GameEvent::MapChanged { .. }))
             .count()
     }
 
     fn update_broadcasts(p: &PacketProcessor) -> usize {
-        p.updates
+        p.dispatched_events
             .iter()
-            .filter(|u| {
-                matches!(
-                    &u.payload,
-                    UiPayload::Broadcast(GameEvent::UpdateReceived(..))
-                )
-            })
+            .filter(|ev| matches!(ev, GameEvent::UpdateReceived(..)))
             .count()
     }
 
@@ -6243,6 +7047,7 @@ mod isolation_gate_tests {
         realmhound_core::capture::RawPacket {
             timestamp: chrono::Utc::now(),
             packet_format: realmhound_core::capture::PacketFormat::RawIp,
+            interface_id: 0,
             #[cfg(feature = "latency-diagnostics")]
             enqueued_at: None,
             data,
@@ -6284,6 +7089,136 @@ mod isolation_gate_tests {
         assert_eq!(p.live_char_id(), Some(7));
         assert!(!p.view_state().map_pauses_boost_timers);
         assert_eq!(p.view_state().loot_boost_secs, Some(600));
+    }
+
+    /// Build a RawIp IPv4/TCP frame from `127.0.0.1:port -> 127.0.0.1:2050`.
+    fn tcp_frame_at(
+        port: u16,
+        seq: u32,
+        flags: u8,
+        payload: &[u8],
+        timestamp: chrono::DateTime<chrono::Utc>,
+    ) -> realmhound_core::capture::RawPacket {
+        let total_len = (40 + payload.len()) as u16;
+        let mut data = vec![0u8; total_len as usize];
+        data[0] = 0x45;
+        data[2..4].copy_from_slice(&total_len.to_be_bytes());
+        data[8] = 64; // TTL
+        data[9] = 6; // TCP
+        data[12..16].copy_from_slice(&[127, 0, 0, 1]);
+        data[16..20].copy_from_slice(&[127, 0, 0, 1]);
+        data[20..22].copy_from_slice(&port.to_be_bytes());
+        data[22..24].copy_from_slice(&2050u16.to_be_bytes());
+        data[24..28].copy_from_slice(&seq.to_be_bytes());
+        data[32] = 0x50;
+        data[33] = flags;
+        data[40..].copy_from_slice(payload);
+        realmhound_core::capture::RawPacket {
+            timestamp,
+            packet_format: realmhound_core::capture::PacketFormat::RawIp,
+            interface_id: 0,
+            #[cfg(feature = "latency-diagnostics")]
+            enqueued_at: None,
+            data,
+        }
+    }
+
+    /// Build a minimal valid encrypted RotMG HELLO wire packet.
+    fn encoded_hello_wire() -> Vec<u8> {
+        use realmhound_core::crypto::{RC4Cipher, RotmgKeys};
+        use realmhound_core::protocol::PacketType;
+        // Minimal HelloPacket body: build_version (len=0), game_id (i32=0),
+        // access_token (len=0), key_time (i32=0), key (len=0), game_net (len=0)...
+        // HelloPacket::deserialize reads strings/ints permissively; provide enough
+        // zeroed fields for build_version, game_id, access_token, key_time, key.
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&0u16.to_be_bytes()); // build_version ""
+        plain.extend_from_slice(&0i32.to_be_bytes()); // game_id
+        plain.extend_from_slice(&0u16.to_be_bytes()); // access_token ""
+        plain.extend_from_slice(&0i32.to_be_bytes()); // key_time
+        plain.extend_from_slice(&0u16.to_be_bytes()); // key []
+        plain.extend_from_slice(&0u16.to_be_bytes()); // map_json ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // entry_tag ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // game_net ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // game_net_user_id ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // play_platform ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // platform_token ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // user_token ""
+        plain.extend_from_slice(&0u16.to_be_bytes()); // client_token ""
+
+        let total = (5 + plain.len()) as u32;
+        let mut wire = Vec::with_capacity(total as usize);
+        wire.extend_from_slice(&total.to_be_bytes());
+        wire.push(PacketType::Hello.id());
+        let mut cipher = RC4Cipher::new(RotmgKeys::OUTGOING);
+        cipher.apply(&mut plain);
+        wire.extend_from_slice(&plain);
+        wire
+    }
+
+    #[test]
+    fn stale_main_connection_releases_on_new_hello_after_silent_vpn_drop() {
+        let t0 = chrono::Utc::now();
+        let mut p = tentative_with_saved_main("MAIN123");
+        // Main connection (port 1000) last received server traffic at t0, then
+        // VPN dropped without FIN/RST.
+        p.last_main_incoming_ts = Some(t0);
+
+        // Outbound TCP retransmissions on the dead socket at t0+1.5s and t0+2.5s
+        // must NOT refresh liveness.
+        p.process_available(vec![
+            tcp_frame_at(
+                1000,
+                500,
+                0x18,
+                &[1, 2, 3],
+                t0 + chrono::Duration::milliseconds(1500),
+            ),
+            tcp_frame_at(
+                1000,
+                500,
+                0x18,
+                &[1, 2, 3],
+                t0 + chrono::Duration::milliseconds(2500),
+            ),
+        ]);
+
+        // At t0+3s, RotMG reconnects on a new socket (port 2000) and sends SYN + HELLO.
+        let t1 = t0 + chrono::Duration::seconds(3);
+        let hello = encoded_hello_wire();
+        p.process_available(vec![
+            tcp_frame_at(2000, 100, 0x02, &[], t1),
+            tcp_frame_at(2000, 101, 0x18, &hello, t1),
+        ]);
+
+        // New socket took over main_connection instead of being ignored as a mule.
+        assert_eq!(
+            p.session.connection.main_connection.map(|k| k.client_port),
+            Some(2000)
+        );
+        assert_eq!(p.reassembler.ignored_count(), 0);
+    }
+
+    #[test]
+    fn active_main_connection_still_rejects_secondary_hello() {
+        let t0 = chrono::Utc::now();
+        let mut p = tentative_with_saved_main("MAIN123");
+        // Main connection (port 1000) received server traffic just 500ms ago.
+        p.last_main_incoming_ts = Some(t0);
+
+        let t1 = t0 + chrono::Duration::milliseconds(500);
+        let hello = encoded_hello_wire();
+        p.process_available(vec![
+            tcp_frame_at(2001, 100, 0x02, &[], t1),
+            tcp_frame_at(2001, 101, 0x18, &hello, t1),
+        ]);
+
+        // Secondary socket is still rejected as a mule/alt while main is alive.
+        assert_eq!(
+            p.session.connection.main_connection.map(|k| k.client_port),
+            Some(1000)
+        );
+        assert_eq!(p.reassembler.ignored_count(), 1);
     }
 
     /// A tentative connection's location must be buffered, not leaked to the UI.
@@ -6372,10 +7307,10 @@ mod isolation_gate_tests {
     }
 
     fn access_tokens(p: &PacketProcessor) -> Vec<String> {
-        p.updates
+        p.actions
             .iter()
-            .filter_map(|u| match &u.payload {
-                UiPayload::AccessTokenCaptured(t) => Some(t.clone()),
+            .filter_map(|a| match a {
+                WorkerAction::AccessTokenCaptured(t) => Some(t.clone()),
                 _ => None,
             })
             .collect()
@@ -6401,10 +7336,10 @@ mod isolation_gate_tests {
         p.dispatch_event(identity_update(1, "MAIN123", "MainToon"));
 
         let names: Vec<String> = p
-            .updates
+            .dispatched_events
             .iter()
-            .filter_map(|u| match &u.payload {
-                UiPayload::Broadcast(GameEvent::MapChanged { name, .. }) => Some(name.clone()),
+            .filter_map(|ev| match ev {
+                GameEvent::MapChanged { name, .. } => Some(name.clone()),
                 _ => None,
             })
             .collect();
@@ -6613,6 +7548,7 @@ mod isolation_gate_tests {
                     },
                 ],
                 description: "Party".to_string(),
+                unknown_trailing: None,
             },
         ));
         let listed = p.party_view();
@@ -6786,8 +7722,8 @@ mod isolation_gate_tests {
         p.set_selected_scope(key, id.clone());
         // Learned live before the API refresh: a pet skin unlock and the
         // seasonal forge list.
-        p.account_data.owned_wardrobe_ids = vec![606];
-        p.account_data.unlocked_blueprints_seasonal = vec![8386];
+        p.account_data.owned_wardrobe_ids = std::sync::Arc::new(vec![606]);
+        p.account_data.unlocked_blueprints_seasonal = std::sync::Arc::new(vec![8386]);
 
         let data = realmhound_core::api::AccountData {
             account_id: Some("MAIN123".into()),
@@ -6800,13 +7736,16 @@ mod isolation_gate_tests {
         p.apply_control(ControlMsg::ApplyApiAccountData(data, scope(key, &id, 1)));
 
         assert_eq!(
-            p.account_data.owned_wardrobe_ids,
+            *p.account_data.owned_wardrobe_ids,
             vec![606, 872, 9012, 24724, 30445, 49678],
             "char/list ids and the pet-skin list merge with the live pet-skin unlock"
         );
-        assert_eq!(p.account_data.unlocked_blueprints_regular, vec![8386, 4333]);
         assert_eq!(
-            p.account_data.unlocked_blueprints_seasonal,
+            *p.account_data.unlocked_blueprints_regular,
+            vec![8386, 4333]
+        );
+        assert_eq!(
+            *p.account_data.unlocked_blueprints_seasonal,
             vec![8386],
             "char/list has no seasonal list, so it must not clear one"
         );
@@ -6829,7 +7768,7 @@ mod isolation_gate_tests {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.set_selected_scope(key, id.clone());
         p.account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_defs(vec![BloodRitualDef {
                 id: CURRENT.to_string(),
                 tier: 1,
@@ -6841,7 +7780,7 @@ mod isolation_gate_tests {
         p.live_char_id = Some(1);
         assert!(p
             .account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_for_char(Some(1), CURRENT));
         assert!(p.account_data.characters.blood_ritual_for_char(1).is_some());
 
@@ -6876,7 +7815,7 @@ mod isolation_gate_tests {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.set_selected_scope(key, id.clone());
         p.account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_defs(vec![BloodRitualDef {
                 id: CURRENT.to_string(),
                 tier: 1,
@@ -6925,7 +7864,7 @@ mod isolation_gate_tests {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.set_selected_scope(key, id.clone());
         p.account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_defs(vec![BloodRitualDef {
                 id: CURRENT.to_string(),
                 tier: 1,
@@ -6937,7 +7876,7 @@ mod isolation_gate_tests {
         p.live_char_id = Some(1);
         assert!(p
             .account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_for_char(Some(1), CURRENT));
 
         let data = realmhound_core::api::AccountData {
@@ -6999,7 +7938,7 @@ mod isolation_gate_tests {
         let id = AccountId::new("MAIN123").unwrap();
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.set_selected_scope(key, id.clone());
-        p.account_data.characters.crucible_migrated = true;
+        p.account_data.characters_mut().crucible_migrated = true;
 
         // Both live-detected: one on a regular character, one seasonal.
         for char_id in [1, 2] {
@@ -7008,7 +7947,7 @@ mod isolation_gate_tests {
                 ..Default::default()
             };
             c.crucible_active = true;
-            p.account_data.characters.characters.push(c);
+            p.account_data.characters_mut().characters.push(c);
         }
 
         // The list reports nothing about the crucible for either of them; its own
@@ -7072,7 +8011,7 @@ mod isolation_gate_tests {
         let mut p = PacketProcessor::new_for_test(AccountData::new());
         p.set_selected_scope(key, id.clone());
         p.account_data
-            .characters
+            .characters_mut()
             .set_blood_ritual_defs(vec![BloodRitualDef {
                 id: CURRENT.to_string(),
                 tier: 1,
@@ -7081,10 +8020,13 @@ mod isolation_gate_tests {
                 loot_pct: 25.0,
             }]);
         p.live_char_id = Some(2487);
-        p.account_data.characters.characters.push(CachedCharacter {
-            char_id: 2487,
-            ..Default::default()
-        });
+        p.account_data
+            .characters_mut()
+            .characters
+            .push(CachedCharacter {
+                char_id: 2487,
+                ..Default::default()
+            });
 
         // Ritual active, then a zone change: the spawn snapshot is empty, the id
         // follows 80 ms later. The marker must survive both.
@@ -7169,7 +8111,7 @@ mod isolation_gate_tests {
         };
         p.apply_control(ControlMsg::ApplyApiAccountData(data, scope(key, &id, 1)));
 
-        assert_eq!(p.account_data.owned_wardrobe_ids, vec![30445]);
+        assert_eq!(*p.account_data.owned_wardrobe_ids, vec![30445]);
     }
 
     /// A stale API account-data completion (older generation) is rejected.
@@ -7192,6 +8134,102 @@ mod isolation_gate_tests {
 
         p.apply_control(ControlMsg::ApplyApiAccountData(data, scope(key, &id, 1)));
         assert_eq!(p.last_account_gen, 2, "older API completion rejected");
+    }
+
+    #[test]
+    fn map_load_update_emits_no_duplicate_name_or_sensitive_info_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let debug_log = temp.path().join("debug.log");
+        let info_log = temp.path().join("info.log");
+        let raw_account_id = "12345678901234567";
+        let client_lan_ip = Ipv4Addr::new(192, 168, 1, 77);
+
+        let setup_processor = || {
+            let mut p = PacketProcessor::new_for_test(AccountData::new());
+            p.session.connection.saved_account_id = Some(raw_account_id.to_string());
+            p.session.connection.main_connection = Some(ConnectionKey::new(
+                client_lan_ip,
+                51234,
+                Ipv4Addr::new(54, 1, 2, 3),
+                2050,
+            ));
+            p.session.connection.pending_account_verification = true;
+            p.session.player.object_id = Some(1);
+            p
+        };
+
+        let debug_out = std::fs::File::create(&debug_log).unwrap();
+        let debug_sub = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || debug_out.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(debug_sub, || {
+            let mut p = setup_processor();
+            p.dispatch_event(identity_update(1, raw_account_id, "HeroName"));
+            p.dispatch_event(identity_update(1, raw_account_id, "HeroName"));
+            // Also verify connection close / disconnect never logs client LAN IP.
+            let mut fin = disconnect_frame(51234, 0x11);
+            fin.data[12..16].copy_from_slice(&client_lan_ip.octets());
+            fin.data[16..20].copy_from_slice(&[54, 1, 2, 3]);
+            p.process_available(vec![fin]);
+        });
+
+        let info_out = std::fs::File::create(&info_log).unwrap();
+        let info_sub = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || info_out.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(info_sub, || {
+            let mut p = setup_processor();
+            p.dispatch_event(identity_update(1, raw_account_id, "HeroName"));
+            p.dispatch_event(identity_update(1, raw_account_id, "HeroName"));
+            let mut fin = disconnect_frame(51234, 0x11);
+            fin.data[12..16].copy_from_slice(&client_lan_ip.octets());
+            fin.data[16..20].copy_from_slice(&[54, 1, 2, 3]);
+            p.process_available(vec![fin]);
+        });
+
+        let debug_text = std::fs::read_to_string(&debug_log).unwrap();
+        assert_eq!(
+            debug_text.matches("Detected player name: HeroName").count(),
+            1,
+            "debug logs: {debug_text}"
+        );
+        assert_eq!(
+            debug_text.matches("Account verified").count(),
+            1,
+            "debug logs: {debug_text}"
+        );
+        assert!(
+            !debug_text.contains(raw_account_id),
+            "debug logs leaked account_id: {debug_text}"
+        );
+        assert!(
+            !debug_text.contains("192.168.1.77"),
+            "debug logs leaked client LAN IP: {debug_text}"
+        );
+
+        let info_text = std::fs::read_to_string(&info_log).unwrap();
+        assert!(
+            !info_text.contains("Detected player name"),
+            "info logs: {info_text}"
+        );
+        assert!(
+            !info_text.contains("Account verified"),
+            "info logs: {info_text}"
+        );
+        assert!(
+            !info_text.contains(raw_account_id),
+            "info logs leaked account_id: {info_text}"
+        );
+        assert!(
+            !info_text.contains("192.168.1.77"),
+            "info logs leaked client LAN IP: {info_text}"
+        );
     }
 }
 
@@ -7284,25 +8322,20 @@ mod new_selected_tests {
 
     #[test]
     fn repaired_history_refreshes_only_the_changed_history() {
-        use super::UiPayload;
         let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        let combat_0 = processor.view_state().combat_history_rev;
+        let loot_0 = processor.view_state().loot_history_rev;
         processor.repaired_combat_dirty = true;
         processor.publish_repaired_history();
-        assert_eq!(processor.updates.len(), 1);
-        assert!(matches!(
-            processor.updates[0].payload,
-            UiPayload::CombatHistoryChanged
-        ));
-        processor.updates.clear();
+        assert_eq!(processor.view_state().combat_history_rev, combat_0 + 1);
+        assert_eq!(processor.view_state().loot_history_rev, loot_0);
         processor.publish_repaired_history();
-        assert!(processor.updates.is_empty());
+        assert_eq!(processor.view_state().combat_history_rev, combat_0 + 1);
+        assert_eq!(processor.view_state().loot_history_rev, loot_0);
         processor.repaired_loot_dirty = true;
         processor.publish_repaired_history();
-        assert_eq!(processor.updates.len(), 1);
-        assert!(matches!(
-            processor.updates[0].payload,
-            UiPayload::LootBatchAdded
-        ));
+        assert_eq!(processor.view_state().combat_history_rev, combat_0 + 1);
+        assert_eq!(processor.view_state().loot_history_rev, loot_0 + 1);
     }
 
     #[test]
@@ -7696,7 +8729,7 @@ mod shot_bonus_tests {
             crucible_active: true,
             ..Default::default()
         };
-        let cache = &mut processor.account_data.characters;
+        let cache = processor.account_data.characters_mut();
         cache.characters.push(character);
         cache.exaltation_stats.insert(819, maxed_exalt(819));
         cache.active_crucible = Some(CrucibleDef {
@@ -7718,7 +8751,7 @@ mod shot_bonus_tests {
     fn crucible_and_ritual_compound_and_the_marker_gates_the_crucible() {
         let (_temp, mut processor) = processor();
         processor.live_char_id = Some(7);
-        let cache = &mut processor.account_data.characters;
+        let cache = processor.account_data.characters_mut();
         cache.characters.push(CachedCharacter {
             char_id: 7,
             class_id: 768,
@@ -7736,7 +8769,7 @@ mod shot_bonus_tests {
 
         processor
             .account_data
-            .characters
+            .characters_mut()
             .find_character_mut(7)
             .unwrap()
             .crucible_active = true;
@@ -7863,5 +8896,238 @@ mod shutdown_tests {
         );
         assert!(matches!(report, ShutdownReport::DatabaseCloseFailed(_)));
         assert!(!report.is_success());
+    }
+}
+
+#[cfg(test)]
+mod dungeon_sound_tests {
+    use super::{portal_sound_armed, PacketProcessor, PORTAL_MAP_SETTLE};
+    use crate::processing::contract::{AudioCommand, WorkerAction};
+    use crate::sound::EventSound;
+    use realmhound_core::assets::get_asset_manager;
+    use realmhound_core::protocol::data::{ObjectData, ObjectStatusData, WorldPosData};
+    use realmhound_core::protocol::packets::UpdatePacket;
+    use realmhound_core::protocol::TextPacket;
+    use realmhound_core::settings::{DungeonSoundOverride, EventMode};
+    use realmhound_core::vault::AccountData;
+    use realmhound_core::GameEvent;
+    use std::time::{Duration, Instant};
+
+    fn plays(processor: &PacketProcessor) -> Vec<(EventSound, String, f32)> {
+        processor
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                WorkerAction::Audio(AudioCommand::PlayEvent {
+                    sound,
+                    custom_key,
+                    volume,
+                    ..
+                }) => Some((*sound, custom_key.clone(), *volume)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn configure_selected(processor: &PacketProcessor, dungeon: &str, volume: f32) {
+        let mut settings = processor.settings.write().unwrap();
+        settings.sound.dungeons.mode = EventMode::Selected;
+        settings
+            .sound
+            .dungeons
+            .overrides
+            .push(DungeonSoundOverride {
+                dungeon: dungeon.into(),
+                volume,
+                ping: true,
+                portal: true,
+            });
+    }
+
+    fn map_changed(display_name: &str, realm_name: &str, max_realm_score: i32) -> GameEvent {
+        GameEvent::MapChanged {
+            name: display_name.to_string(),
+            display_name: display_name.to_string(),
+            realm_name: realm_name.to_string(),
+            fp: 1,
+            current_realm_score: max_realm_score,
+            max_realm_score,
+            allows_api: true,
+            is_dungeon: false,
+            dungeon_modifiers: Vec::new(),
+            dungeon_grade: None,
+        }
+    }
+
+    fn portal_update(object_id: i32, object_type: u16) -> GameEvent {
+        let obj = ObjectData {
+            object_type,
+            status: ObjectStatusData {
+                object_id,
+                pos: WorldPosData { x: 0.0, y: 0.0 },
+                stats: Vec::new(),
+            },
+        };
+        GameEvent::UpdateReceived(
+            UpdatePacket {
+                pos: WorldPosData { x: 0.0, y: 0.0 },
+                level_type: 0,
+                tiles: Vec::new(),
+                new_objects: vec![obj],
+                drops: Vec::new(),
+            },
+            0,
+        )
+    }
+
+    fn available_dungeon_portal() -> Option<(std::sync::MutexGuard<'static, ()>, i32, &'static str)>
+    {
+        let guard = crate::test_support::asset_manager_guard();
+        let manager = get_asset_manager();
+        if let Some(dir) = realmhound_core::assets::find_assets_dir() {
+            manager.set_assets_dir(&dir);
+        }
+        if !manager.try_load() {
+            eprintln!("skipping portal FOV test: game assets not available");
+            return None;
+        }
+        for name in ["Woodland Labyrinth", "Snake Pit", "Haunted Cemetery"] {
+            if let Some(id) = crate::dungeon_sound::portal_icon_id(name) {
+                if (0..=u16::MAX as i32).contains(&id) && manager.is_portal_object(id) {
+                    return Some((guard, id, name));
+                }
+            }
+        }
+        eprintln!("skipping portal FOV test: no usable dungeon portal asset");
+        None
+    }
+
+    fn text_event(name: &str, text: &str) -> GameEvent {
+        GameEvent::TextReceived(TextPacket {
+            name: name.to_string(),
+            object_id: 100,
+            num_stars: 0,
+            bubble_time: 0,
+            recipient: String::new(),
+            text: text.to_string(),
+            clean_text: text.to_string(),
+            is_supporter: false,
+            star_background: 0,
+        })
+    }
+
+    #[test]
+    fn player_callout_ping_plays_selected_dungeon_sound() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.session.player.object_id = Some(1);
+        configure_selected(&processor, "Woodland Labyrinth", 0.7);
+        processor.dispatch_event(GameEvent::PlayerCallout {
+            message:
+                r#"{"k":"Dungeon.DropWithGrade","t":{"name":"Woodland Labyrinth","grade":"A"}}"#
+                    .into(),
+            sender_object_id: 42,
+            number_of_stars: 10,
+        });
+        assert_eq!(
+            plays(&processor),
+            vec![(
+                EventSound::Adept,
+                "event:dungeon:Woodland Labyrinth".to_string(),
+                0.7
+            )]
+        );
+    }
+
+    #[test]
+    fn self_player_callout_ping_is_silent() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.session.player.object_id = Some(42);
+        configure_selected(&processor, "Woodland Labyrinth", 0.7);
+        processor.dispatch_event(GameEvent::PlayerCallout {
+            message:
+                r#"{"k":"Dungeon.DropWithGrade","t":{"name":"Woodland Labyrinth","grade":"A"}}"#
+                    .into(),
+            sender_object_id: 42,
+            number_of_stars: 10,
+        });
+        assert!(plays(&processor).is_empty());
+    }
+
+    #[test]
+    fn unrelated_player_callout_is_silent() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        processor.settings.write().unwrap().sound.dungeons.mode = EventMode::All;
+        processor.dispatch_event(GameEvent::PlayerCallout {
+            message: r#"{"k":"Player.Ping","t":{}}"#.into(),
+            sender_object_id: 42,
+            number_of_stars: 10,
+        });
+        assert!(plays(&processor).is_empty());
+    }
+
+    #[test]
+    fn text_payload_fallback_ping_plays_selected_dungeon_sound() {
+        let mut processor = PacketProcessor::new_for_test(AccountData::new());
+        configure_selected(&processor, "Woodland Labyrinth", 0.6);
+        processor.dispatch_event(text_event(
+            "",
+            r#"{"k":"Dungeon.DropWithGrade","t":{"name":"Woodland Labyrinth","grade":"A"}}"#,
+        ));
+        assert_eq!(
+            plays(&processor),
+            vec![(
+                EventSound::Adept,
+                "event:dungeon:Woodland Labyrinth".to_string(),
+                0.6
+            )]
+        );
+
+        processor.actions.clear();
+        processor.dispatch_event(text_event(
+            "Someone",
+            "Woodland Labyrinth (Grade A) just dropped!",
+        ));
+        assert!(plays(&processor).is_empty());
+    }
+
+    #[test]
+    fn portal_sound_arming_requires_settled_non_hub_map() {
+        let now = Instant::now();
+        let old = now - PORTAL_MAP_SETTLE - Duration::from_secs(1);
+        assert!(portal_sound_armed(false, Some(old), now));
+        assert!(!portal_sound_armed(false, Some(now), now));
+        assert!(!portal_sound_armed(true, Some(old), now));
+        assert!(!portal_sound_armed(false, None, now));
+    }
+
+    #[test]
+    fn fov_portal_sound_respects_hub_and_map_load_gates() {
+        let Some((_guard, portal_type, dungeon)) = available_dungeon_portal() else {
+            return;
+        };
+        let portal_type = u16::try_from(portal_type).expect("portal fits object_type");
+
+        // Hub maps never alert for portals.
+        let mut hub = PacketProcessor::new_for_test(AccountData::new());
+        configure_selected(&hub, dungeon, 0.5);
+        hub.dispatch_event(map_changed("Nexus", "", 0));
+        hub.map_entered_at = Some(Instant::now() - PORTAL_MAP_SETTLE - Duration::from_secs(1));
+        hub.dispatch_event(portal_update(1, portal_type));
+        assert!(plays(&hub).is_empty());
+
+        // A realm's map-load portal is recorded but silent; a later portal fires.
+        let mut realm = PacketProcessor::new_for_test(AccountData::new());
+        configure_selected(&realm, dungeon, 0.5);
+        realm.dispatch_event(map_changed("Realm of the Mad God", "NexusPortal.Mesa", 100));
+        realm.dispatch_event(portal_update(1, portal_type));
+        assert!(plays(&realm).is_empty());
+        assert!(realm.portal_spawns.contains_key(&1));
+
+        realm.map_entered_at = Some(Instant::now() - PORTAL_MAP_SETTLE - Duration::from_secs(1));
+        realm.dispatch_event(portal_update(2, portal_type));
+        assert_eq!(
+            plays(&realm),
+            vec![(EventSound::Adept, format!("event:dungeon:{dungeon}"), 0.5)]
+        );
     }
 }

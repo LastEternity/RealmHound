@@ -23,6 +23,8 @@ pub mod quest;
 pub mod scroll_nav;
 pub mod taskbar;
 pub mod treasury;
+#[cfg(test)]
+mod treasury_bench;
 pub mod trophy_hall;
 pub mod update;
 pub mod vault;
@@ -213,6 +215,11 @@ pub enum AppAction {
     OpenFight {
         selection: realmhound_core::combat::FightSelection,
     },
+    /// Filter Treasury to specific items (OR logic), auto-expanding matching sections, and switch to Treasury.
+    ViewItemsInTreasury {
+        item_ids: Vec<i32>,
+        seasonal_only: bool,
+    },
     /// Chat filter settings changed -- app should persist them.
     SaveChatSettings,
     /// Loot filter settings changed -- app should persist them.
@@ -260,6 +267,19 @@ pub enum AppAction {
     /// Live Feed Taskbar tracking changed (per-card compass toggle) -- app
     /// should persist it and re-apply to the mission/quest panels.
     SaveTaskbarSettings(realmhound_core::settings::TaskbarSettings),
+    /// A panel mutated the combat SQLite database directly (delete / import).
+    CombatDbMutated,
+    /// A panel mutated the loot SQLite database directly (delete).
+    LootDbMutated,
+}
+
+/// Strictly monotonic app-local revision counters for SQLite databases.
+/// Panels compare these in O(1) instead of running per-frame SQLite queries
+/// or 1 Hz polling loops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DataRevisions {
+    pub combat: u64,
+    pub loot: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +308,8 @@ pub struct PanelContext<'a> {
     /// Memo key that changes whenever `account_data` is re-cloned. Prefer over
     /// `AccountData::generation()`, which does not move on live inventory updates.
     pub account_epoch: u64,
+    /// Monotonic database revision counters (combat + loot) for O(1) cache invalidation.
+    pub data_revs: DataRevisions,
     /// Themed shadcn widget helpers.
     pub shadcn: &'a Shadcn,
     /// The running game client's launch time (Unix seconds), or 0 if no launch
@@ -311,6 +333,11 @@ pub struct PanelContext<'a> {
     /// game client makes the day's first server contact). Surfaced to users as
     /// an expired token.
     pub api_refresh_allowed: bool,
+    /// Shared image-clip state. Normal panel frames request clips through it;
+    /// clip frames render the selected target and report their metrics.
+    pub image_clip: &'a mut crate::image_clip::ImageClipController,
+    /// Present only while the app is rendering an image-clip frame.
+    pub clip: Option<crate::image_clip::ClipRenderState>,
 }
 
 // ---------------------------------------------------------------------------

@@ -65,6 +65,19 @@ pub fn uses_x11() -> bool {
     USES_X11.load(Ordering::Relaxed)
 }
 
+/// Active Linux display backend label for startup diagnostics.
+pub fn display_backend_label() -> &'static str {
+    if uses_x11() {
+        if FORCED_X11.load(Ordering::Relaxed) || env_set("WAYLAND_DISPLAY") {
+            "xwayland"
+        } else {
+            "x11"
+        }
+    } else {
+        "wayland"
+    }
+}
+
 pub fn record_backend(ctx: &eframe::CreationContext<'_>) {
     use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     USES_X11.store(
@@ -710,8 +723,13 @@ pub(crate) fn game_window(pid: u32) -> Result<Option<isize>, String> {
 /// the linked game process or RealmHound foreground.
 ///
 /// `Ok(None)` means the cached window is gone and should be looked up again;
-/// `Ok(Some(false))` means it exists but belongs on screen without the overlays.
-pub(crate) fn game_window_active(window: isize, pid: u32) -> Result<Option<bool>, String> {
+/// Focus state of `window` for `pid`.
+pub(crate) fn game_window_active(
+    window: isize,
+    pid: u32,
+) -> Result<Option<super::WindowFocus>, String> {
+    use super::WindowFocus;
+
     let x = x11().ok_or_else(|| {
         "Cannot inspect the linked game window while X11 is unavailable.".to_string()
     })?;
@@ -726,13 +744,13 @@ pub(crate) fn game_window_active(window: isize, pid: u32) -> Result<Option<bool>
         .and_then(|cookie| cookie.reply().ok())
         .ok_or_else(|| "Cannot inspect linked game window attributes.".to_string())?;
     if attributes.map_state != MapState::VIEWABLE {
-        return Ok(Some(false));
+        return Ok(Some(WindowFocus::Inactive));
     }
     let states = x
         .window_states(window)
         .ok_or_else(|| "Cannot inspect linked game window state.".to_string())?;
     if states.contains(&x.atoms.hidden) {
-        return Ok(Some(false));
+        return Ok(Some(WindowFocus::Inactive));
     }
     let active = x
         .active_window()
@@ -743,9 +761,14 @@ pub(crate) fn game_window_active(window: isize, pid: u32) -> Result<Option<bool>
     let foreground_pid = x
         .window_pid(active)
         .ok_or_else(|| "Cannot inspect the foreground X11 process.".to_string())?;
-    Ok(Some(
-        foreground_pid == pid || foreground_pid == std::process::id(),
-    ))
+    let focus = if foreground_pid == pid {
+        WindowFocus::Game
+    } else if foreground_pid == std::process::id() {
+        WindowFocus::App
+    } else {
+        WindowFocus::Inactive
+    };
+    Ok(Some(focus))
 }
 
 /// A retained association with the linked game process.
@@ -762,6 +785,13 @@ impl Process {
         let start = process_start(std::path::Path::new(&format!("/proc/{pid}/stat")))?
             .ok_or_else(|| format!("Cannot inspect the linked game process {pid}."))?;
         Ok(Self { pid, start })
+    }
+
+    pub fn image_name(&self) -> Option<String> {
+        std::fs::read_to_string(format!("/proc/{}/comm", self.pid))
+            .ok()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
     }
 
     pub fn is_alive(&self) -> Result<bool, String> {

@@ -547,6 +547,11 @@ impl LootTracker {
         }
     }
 
+    /// Whether any pending loot bags are queued to be processed on the next tick.
+    pub fn has_pending_bags_for_tick(&self) -> bool {
+        self.detector.has_pending_bags_for_tick()
+    }
+
     pub fn on_tick(&mut self, time_ms: u64) -> Vec<ProcessedLootDrop> {
         self.tick_counter += 1;
         let map_seed = self.detector.map_seed();
@@ -560,7 +565,7 @@ impl LootTracker {
         if !pending_bags.is_empty() {
             self.total_bags_seen += pending_bags.len() as u64;
             tracing::trace!(
-                "[LOOT_TICK] Processing {} pending bags (total: {})",
+                "[LOOT] Processing {} pending bags (total: {})",
                 pending_bags.len(),
                 self.total_bags_seen
             );
@@ -579,7 +584,7 @@ impl LootTracker {
             // (high-tier bags always, shiny always, low-tier based on settings)
             if !bag.should_be_tracked_with_settings(&self.tracking_settings) {
                 tracing::trace!(
-                    "[LOOT_TICK] Skipping bag (not tracked): type={:?}",
+                    "[LOOT] Skipping bag (not tracked): type={:?}",
                     bag.bag_type()
                 );
                 continue;
@@ -587,24 +592,17 @@ impl LootTracker {
 
             let bag_type_for_log = bag.bag_type();
             if let Some(drop) = self.process_bag(bag, map_seed, time_ms) {
-                tracing::info!(
-                    "[LOOT] {} dropped {} - {} items (player: {}, class_id: {})",
+                tracing::debug!(
+                    "[LOOT] {} dropped {} - {} items (char_id={}, class_id={})",
                     drop.mob_name,
                     drop.bag_type.name(),
                     drop.items.len(),
-                    if drop.player.name.is_empty() {
-                        "unknown"
-                    } else {
-                        &drop.player.name
-                    },
+                    drop.player.char_id,
                     drop.player.class_id,
                 );
                 new_drops.push(drop);
             } else {
-                tracing::trace!(
-                    "[LOOT_TICK] Failed to process bag: type={:?}",
-                    bag_type_for_log
-                );
+                tracing::trace!("[LOOT] Failed to process bag: type={:?}", bag_type_for_log);
             }
         }
 
@@ -615,11 +613,13 @@ impl LootTracker {
         self.attribution.end_loot_tick();
         self.detector.end_tick();
 
-        // Store and notify
-        for drop in &new_drops {
-            self.store_drop(drop);
+        // Store in one batched transaction and notify callbacks.
+        if !new_drops.is_empty() {
+            self.store_drops(&new_drops);
             if let Some(callback) = &self.on_drop_callback {
-                callback(drop);
+                for drop in &new_drops {
+                    callback(drop);
+                }
             }
         }
 
@@ -1105,15 +1105,24 @@ impl LootTracker {
         // Any boss completion Mark is a guaranteed, exclusive drop of its
         // dungeon's main boss, so a bag holding one is definitively that boss's
         // drop even if proximity left it Unknown or pinned it to a nearby
-        // minion. The Mark itself proves the main boss died this instance;
-        // attribute the bag to the boss the combat tracker recorded killed here
-        // (variant-safe: e.g. Archdemon Malphas vs Malphas, Gilded Forgemaster),
-        // or -- since the Mark proves the kill -- to the escaped fight the tracker
-        // could not score as killed.
+        // minion. The Mark also names its own dungeon, which is more specific
+        // than the last boss that happened to die: the bag can be pinned to
+        // another member of the encounter (Ice Citadel's Munin) while the main
+        // boss's fight is still open and therefore in neither list. Resolve it
+        // first, then fall back to the recorded-kill heuristic.
         // Curated dungeons run their own Mark logic (Geb, Soulwarden) below, so
         // skip them here. Legacy bags with no recorded kill are handled by the
         // per-dungeon consensus migration instead.
         if !super::has_curated_boss_attribution(dungeon) && super::bag_has_boss_mark(item_ids) {
+            if let Some(hit) = Self::mark_main_boss(
+                dungeon,
+                item_ids,
+                recent_boss_kills,
+                escaped_boss_fights,
+                map_seed,
+            ) {
+                return Some(hit);
+            }
             if let Some(hit) = Self::select_last_boss_in_instance(recent_boss_kills, map_seed)
                 .or_else(|| Self::select_last_boss_in_instance(escaped_boss_fights, map_seed))
             {
@@ -1450,6 +1459,57 @@ impl LootTracker {
         Self::select_last_boss_where(kills, map_seed, |_| true)
     }
 
+    /// Resolve a bag that holds a boss Mark to the main boss the Mark names.
+    ///
+    /// The Mark itself identifies its dungeon's main boss, so this works even
+    /// while that boss's fight is still open. Ice Citadel is the motivating case:
+    /// proximity pins the bag to the summoned Munin, while Esben's own fight has
+    /// not finalized yet, so neither `recent_boss_kills` nor
+    /// `escaped_boss_fights` can name him. The recorded object type wins when the
+    /// boss already appears in either list, so reskin variants keep their own row.
+    fn mark_main_boss(
+        dungeon: &str,
+        item_ids: &[i32],
+        recent_boss_kills: &[RecentBossKill],
+        escaped_boss_fights: &[RecentBossKill],
+        map_seed: i32,
+    ) -> Option<(i32, String)> {
+        if map_seed == 0 {
+            return None;
+        }
+        for &item in item_ids {
+            let Some(mark_dungeon) = crate::assets::dungeon_for_mark_item(item) else {
+                continue;
+            };
+            if !mark_dungeon.eq_ignore_ascii_case(dungeon.trim()) {
+                continue;
+            }
+            let Some((main_type, fallback_name)) =
+                crate::assets::main_boss_for_dungeon(mark_dungeon)
+            else {
+                continue;
+            };
+            let recorded = recent_boss_kills
+                .iter()
+                .chain(escaped_boss_fights.iter())
+                .filter(|k| {
+                    k.map_seed == map_seed
+                        && crate::assets::same_boss_for_loot(k.object_type, main_type)
+                })
+                .max_by_key(|k| (k.ended_at_ms, k.started_at_ms));
+            return Some(match recorded {
+                Some(kill) => (kill.object_type, kill.name.clone()),
+                None => (
+                    main_type,
+                    get_asset_manager()
+                        .object_name(main_type)
+                        .unwrap_or_else(|| fallback_name.to_string()),
+                ),
+            });
+        }
+        None
+    }
+
     /// [`Self::select_last_boss_in_instance`] with an extra per-kill filter, for
     /// callers that can rule candidates out (e.g. a fight that began after the bag
     /// it would otherwise claim landed).
@@ -1583,36 +1643,44 @@ impl LootTracker {
         std::mem::take(&mut self.persistence_errors)
     }
 
-    /// Store a drop to recent list and database.
+    #[cfg(test)]
     fn store_drop(&mut self, drop: &ProcessedLootDrop) {
-        // Add to recent drops
-        self.recent_drops.insert(0, drop.clone());
-        if self.recent_drops.len() > self.max_recent {
-            self.recent_drops.pop();
+        self.store_drops(std::slice::from_ref(drop));
+    }
+
+    /// Store a batch of drops to the recent list and database in one transaction.
+    fn store_drops(&mut self, drops: &[ProcessedLootDrop]) {
+        for drop in drops {
+            self.recent_drops.insert(0, drop.clone());
+            if self.recent_drops.len() > self.max_recent {
+                self.recent_drops.pop();
+            }
         }
 
-        // Write to database
         if let Some(db) = &mut self.database {
-            let new_drop = NewLootDrop {
-                timestamp: drop.timestamp,
-                player: drop.player.clone(),
-                bag_type: drop.bag_type,
-                mob_type: drop.mob_type,
-                mob_name: drop.mob_name.clone(),
-                items: drop
-                    .items
-                    .iter()
-                    .map(|i| NewLootItem {
-                        slot: i.slot,
-                        item_id: i.item_id,
-                        item_name: i.item_name.clone(),
-                        enchant_ids: i.enchant_ids.clone(),
-                    })
-                    .collect(),
-            };
+            let batch: Vec<NewLootDrop> = drops
+                .iter()
+                .map(|drop| NewLootDrop {
+                    timestamp: drop.timestamp,
+                    player: drop.player.clone(),
+                    bag_type: drop.bag_type,
+                    mob_type: drop.mob_type,
+                    mob_name: drop.mob_name.clone(),
+                    items: drop
+                        .items
+                        .iter()
+                        .map(|i| NewLootItem {
+                            slot: i.slot,
+                            item_id: i.item_id,
+                            item_name: i.item_name.clone(),
+                            enchant_ids: i.enchant_ids.clone(),
+                        })
+                        .collect(),
+                })
+                .collect();
 
-            if let Err(e) = db.insert_loot_drop(&new_drop) {
-                tracing::error!("Failed to write loot drop to database: {}", e);
+            if let Err(e) = db.insert_loot_drops(&batch) {
+                tracing::error!("[LOOT] Failed to write loot drop batch to database: {}", e);
                 self.persistence_errors.push(e.to_string());
             }
         }
@@ -3091,6 +3159,43 @@ mod tests {
         assert_eq!(
             hit.as_ref().map(|(object_type, _)| *object_type),
             Some(30_026)
+        );
+    }
+
+    #[test]
+    fn mark_bag_names_the_main_boss_while_its_fight_is_still_open() {
+        // Ice Citadel: proximity pins the bag to Munin, but it holds the Mark of
+        // Esben and Esben's own fight has not finalized yet, so neither kill
+        // list can name him. The Mark's dungeon resolves the main boss.
+        let assets = crate::assets::get_asset_manager();
+        if let Some(dir) = crate::assets::find_assets_dir() {
+            assets.set_assets_dir(&dir);
+        }
+        let _ = assets.try_load();
+        let Some(mark) = assets.object_id_for_display_name("Mark of Esben") else {
+            eprintln!("skipping: game assets not available");
+            return;
+        };
+        if !assets.boss_mark_item_ids().contains(&mark) {
+            eprintln!("skipping: Mark of Esben is not indexed");
+            return;
+        }
+        let munin = kill(42, 40_177, "Munin", 10_000);
+        let hit = LootTracker::resolve_boss_override_with_fights(
+            &[munin],
+            &[],
+            LootBagType::White,
+            "Ice Citadel",
+            40_177,
+            &[mark],
+            42,
+            55_000,
+            false,
+        );
+        assert_eq!(
+            hit.as_ref().map(|(object_type, _)| *object_type),
+            Some(40_166),
+            "the Mark of Esben attributes the bag to Esben, not Munin"
         );
     }
 

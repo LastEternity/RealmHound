@@ -53,9 +53,16 @@ pub struct CombatManager {
     /// view only polls the fight count, so the processor drains these to tell it
     /// to re-read its summaries.
     pending_history_changes: Vec<FightSelection>,
+    pending_persisted_fights: bool,
     loot_path: Option<std::path::PathBuf>,
     totals_sync_cursor: Option<i32>,
     maintenance_log: crate::maintenance::MaintenanceLog,
+    /// True when unprocessed death broadcasts may exist (startup catch-up or new arrival).
+    has_unprocessed_death_broadcasts: bool,
+    /// Earliest timestamp (ms) to run the next remote-death repair pass (throttled to 1 s).
+    next_death_repair_at: i64,
+    /// Earliest timestamp (ms) for coarse hourly DB housekeeping (retention pruning).
+    next_housekeeping_at: i64,
 }
 
 /// Tracks the current dungeon run so its elapsed time can be accumulated into
@@ -92,9 +99,13 @@ impl CombatManager {
             pending_loot_completions: std::collections::HashSet::new(),
             pending_kill_proofs: std::collections::HashSet::new(),
             pending_history_changes: Vec::new(),
+            pending_persisted_fights: false,
             loot_path: None,
             totals_sync_cursor: Some(i32::MIN),
             maintenance_log: crate::maintenance::MaintenanceLog::default(),
+            has_unprocessed_death_broadcasts: false,
+            next_death_repair_at: 0,
+            next_housekeeping_at: 0,
         }
     }
 
@@ -108,7 +119,10 @@ impl CombatManager {
                 self.maintenance_log = crate::maintenance::MaintenanceLog::default();
                 self.database = Some(db);
                 self.loot_path = loot_path.map(std::path::Path::to_path_buf);
-                tracing::info!("[COMBAT] Combat history database opened");
+                self.has_unprocessed_death_broadcasts = true;
+                self.next_death_repair_at = 0;
+                self.next_housekeeping_at = 0;
+                tracing::debug!("[COMBAT] Combat history database opened");
             }
             Err(e) => {
                 tracing::error!("[COMBAT] Failed to open combat database: {}", e);
@@ -130,7 +144,10 @@ impl CombatManager {
         self.maintenance_log = crate::maintenance::MaintenanceLog::default();
         self.database = Some(db);
         self.loot_path = loot_path.map(std::path::Path::to_path_buf);
-        tracing::info!("[COMBAT] Combat history database opened (strict)");
+        self.has_unprocessed_death_broadcasts = true;
+        self.next_death_repair_at = 0;
+        self.next_housekeeping_at = 0;
+        tracing::debug!("[COMBAT] Combat history database opened (strict)");
         Ok(())
     }
 
@@ -169,6 +186,13 @@ impl CombatManager {
         self.pending_stat_awards.extend(batch.stat_awards);
         self.pending_close_call_totals.extend(batch.close_calls);
         if !batch.pending {
+            if db.read_compat_epoch().unwrap_or(0) < crate::compat::CURRENT_EPOCH
+                && db.pending_work().is_ok_and(|summary| summary.is_complete())
+            {
+                if let Err(err) = db.stamp_compat_epoch(crate::compat::CURRENT_EPOCH) {
+                    tracing::warn!("[COMPAT] Failed to stamp active combat DB: {err}");
+                }
+            }
             if let Some(cursor) = self.totals_sync_cursor {
                 let mut ids: Vec<_> = char_ids.iter().copied().filter(|id| *id > cursor).collect();
                 ids.sort_unstable();
@@ -211,13 +235,16 @@ impl CombatManager {
         }
     }
 
-    /// Reconcile the per-character lifetime close-call totals from the persisted
-    /// fight cards and stage them for the processor to backfill onto the
-    /// character cache (monotonic: raises a tally, never lowers it).
-    fn reconcile_close_calls(&mut self) {
+    /// Reconcile the per-character lifetime close-call totals for the affected
+    /// characters from the indexed `fight_close_calls` ledger and stage them
+    /// for the processor to backfill onto the character cache.
+    fn reconcile_close_calls_for_chars(&mut self, char_ids: &std::collections::HashSet<i32>) {
+        if char_ids.is_empty() {
+            return;
+        }
         if let Some(db) = self.database.as_ref() {
-            match db.reconcile_close_calls() {
-                Ok(totals) => self.pending_close_call_totals = totals,
+            match db.reconcile_close_calls_for_chars(char_ids) {
+                Ok(totals) => self.pending_close_call_totals.extend(totals),
                 Err(e) => tracing::error!("[COMBAT] Failed to reconcile close calls: {}", e),
             }
         }
@@ -483,6 +510,12 @@ impl CombatManager {
         std::mem::take(&mut self.pending_history_changes)
     }
 
+    /// Returns whether one or more fights were successfully persisted to the
+    /// combat database since the last call.
+    pub fn take_persisted_fights_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.pending_persisted_fights)
+    }
+
     /// Disconnected from the server.
     pub fn on_disconnect(&mut self, time_ms: i64) {
         let finished = self.tracker.on_disconnect(time_ms);
@@ -539,12 +572,20 @@ impl CombatManager {
         self.flush_dungeon_timer(time_ms);
     }
 
-    /// A remote player died, parsed from the server death broadcast (`s.death`).
-    /// Buffers the death by name so the finalizing fight marks that participant as
-    /// dead even when their gravestone couldn't be position-correlated; the raw
-    /// broadcast is persisted on the next tick (see `persist_death_broadcasts`).
-    pub fn on_remote_death(&mut self, player_name: &str, killer: &str, time_ms: i64) {
-        self.tracker.on_remote_death(player_name, killer, time_ms);
+    /// A remote player died, parsed from the server `PlayerDeath` notification
+    /// (`s.death`). `grave_type` is the notification's `picture_type`. Buffers
+    /// the death by name so the finalizing fight marks that participant as dead;
+    /// the raw notification is persisted on the next tick (see
+    /// `persist_death_broadcasts`).
+    pub fn on_remote_death(
+        &mut self,
+        player_name: &str,
+        killer: &str,
+        grave_type: i32,
+        time_ms: i64,
+    ) {
+        self.tracker
+            .on_remote_death(player_name, killer, grave_type, time_ms);
     }
 
     /// Incoming `DamagePacket`: `attacker_id` dealt `amount` to `target_id`.
@@ -639,15 +680,16 @@ impl CombatManager {
     /// Outgoing local `UseItem`: opens a Knight-shield damage-reduction window
     /// when the used item is a shield, and self-computes orb ability damage
     /// centered on the throw position `(x, y)`.
-    pub fn on_use_item(&mut self, item_id: i32, x: f32, y: f32, time_ms: i64) {
-        self.tracker.on_use_item(item_id, x, y, time_ms);
+    pub fn on_use_item(&mut self, item_id: i32, x: f32, y: f32, use_item_flag: i32, time_ms: i64) {
+        self.tracker
+            .on_use_item(item_id, x, y, use_item_flag, time_ms);
     }
 
     /// Periodic tick: finalize killed / timed-out fights.
     pub fn on_tick(&mut self, time_ms: i64) {
         #[cfg(feature = "latency-diagnostics")]
         let started = std::time::Instant::now();
-        self.persist_death_broadcasts();
+        self.persist_death_broadcasts(time_ms);
         let finished = self.tracker.on_tick(time_ms);
         #[cfg(feature = "latency-diagnostics")]
         let fight_count = finished.len();
@@ -680,67 +722,93 @@ impl CombatManager {
     /// deaths at the end of a clear can be announced in that gap. The repair pass
     /// corrects those rows, and running it per drain also keeps the live session
     /// consistent without waiting for a restart.
-    fn persist_death_broadcasts(&mut self) {
+    fn persist_death_broadcasts(&mut self, now_ms: i64) {
+        const DEATH_REPAIR_RETRY_MS: i64 = 1_000;
+        const HOUSEKEEPING_INTERVAL_MS: i64 = 60 * 60 * 1_000;
+
         // Broadcasts stay queued while no database is open so nothing is lost
         // before the account's history is available.
         let Some(db) = self.database.as_mut() else {
             return;
         };
         let pending = self.tracker.take_pending_death_broadcasts();
-        for broadcast in &pending {
-            if let Err(e) =
-                db.insert_death_broadcast(&broadcast.player, &broadcast.killer, broadcast.time)
-            {
-                tracing::error!("[COMBAT] Failed to persist death broadcast: {}", e);
+        if !pending.is_empty() {
+            let batch: Vec<(&str, &str, i32, i64)> = pending
+                .iter()
+                .map(|b| (b.player.as_str(), b.killer.as_str(), b.grave_type, b.time))
+                .collect();
+            if let Err(e) = db.insert_death_broadcasts(&batch) {
+                tracing::error!("[COMBAT] Failed to persist death broadcasts: {}", e);
                 return;
             }
+            self.has_unprocessed_death_broadcasts = true;
+            self.next_death_repair_at = 0;
         }
-        // Run even when this tick had no new broadcast: a previous session may
-        // have left unprocessed rows, and that is the bounded startup catch-up.
-        match db.repair_remote_deaths() {
-            Ok(0) => {}
-            Ok(repaired) => tracing::info!(
-                "[COMBAT] Applied {} stored death broadcast(s), repaired {} participant(s)",
-                pending.len(),
-                repaired
-            ),
-            Err(e) => tracing::error!("[COMBAT] Failed to repair remote deaths: {}", e),
+        if self.has_unprocessed_death_broadcasts && now_ms >= self.next_death_repair_at {
+            match db.repair_remote_deaths() {
+                Ok(repaired) => {
+                    if repaired > 0 {
+                        tracing::debug!(
+                            "[COMBAT] Applied {} stored death broadcast(s), repaired {} participant(s)",
+                            pending.len(),
+                            repaired
+                        );
+                    }
+                    self.has_unprocessed_death_broadcasts =
+                        db.has_unprocessed_death_broadcasts().unwrap_or(true);
+                    self.next_death_repair_at = now_ms.saturating_add(DEATH_REPAIR_RETRY_MS);
+                }
+                Err(e) => {
+                    tracing::error!("[COMBAT] Failed to repair remote deaths: {}", e);
+                    self.next_death_repair_at = now_ms.saturating_add(DEATH_REPAIR_RETRY_MS);
+                }
+            }
+        }
+        if now_ms >= self.next_housekeeping_at {
+            if let Err(e) = db.prune_old_death_broadcasts() {
+                tracing::error!("[COMBAT] Failed to prune old death broadcasts: {}", e);
+            }
+            self.next_housekeeping_at = now_ms.saturating_add(HOUSEKEEPING_INTERVAL_MS);
         }
     }
 
     fn persist(&mut self, fights: Vec<CompletedFight>) {
         let mut changed_cards = std::collections::HashSet::new();
+        let mut close_call_chars = std::collections::HashSet::new();
         for fight in fights {
             // Advance the current dungeon run's upper bound as real bosses die,
             // independent of whether the fight is tracked in Combat History.
             self.note_boss_death(&fight);
             let recorded = self.should_record(&fight);
             let outcome = if recorded { "recorded" } else { "untracked" };
-            tracing::info!(
-                "[COMBAT] Fight {}: boss='{}' dungeon='{}' killed={} duration={}s participants={} observed_dmg={} tracked={}",
-                outcome,
+            let (you_dmg, you_hits, provenance) = fight
+                .participants
+                .iter()
+                .find(|p| p.is_local)
+                .map(|me| (me.damage, me.hits, me.provenance.as_str()))
+                .unwrap_or((0, 0, "none"));
+            tracing::debug!(
+                "[COMBAT] Fight {outcome}: boss='{}' dungeon='{}' killed={} duration={}s participants={} total_dmg={} you_dmg={} hits={} provenance={} tracked={}",
                 fight.boss_name,
                 fight.dungeon,
                 fight.killed,
                 fight.duration_ms() / 1000,
                 fight.participant_count(),
                 fight.total_damage(),
+                you_dmg,
+                you_hits,
+                provenance,
                 recorded,
             );
-            if let Some(me) = fight.participants.iter().find(|p| p.is_local) {
-                tracing::info!(
-                    "[COMBAT]   You: damage={} hits={} provenance={}",
-                    me.damage,
-                    me.hits,
-                    me.provenance.as_str(),
-                );
-            }
             if !recorded {
                 continue;
             }
             if let Some(db) = self.database.as_mut() {
                 match db.insert_fight(&fight) {
                     Ok(fight_id) => {
+                        if fight.local_close_calls > 0 && fight.local_char_id != 0 {
+                            close_call_chars.insert(fight.local_char_id);
+                        }
                         let selection = fight
                             .encounter_run_id
                             .as_ref()
@@ -757,6 +825,7 @@ impl CombatManager {
         }
         // A newly recorded fight may complete a qualifying card; award it now.
         if !changed_cards.is_empty() {
+            self.pending_persisted_fights = true;
             // A buffered loot bag (Towering Perfection core) latches Completed on
             // the escaped segment run that was just persisted. Loot-completed
             // encounters are currently non-Exaltation; if that changes, include
@@ -765,7 +834,7 @@ impl CombatManager {
             self.apply_pending_kill_proofs();
             let changed_cards: Vec<FightSelection> = changed_cards.into_iter().collect();
             self.reconcile_awards_for_selections(&changed_cards);
-            self.reconcile_close_calls();
+            self.reconcile_close_calls_for_chars(&close_call_chars);
         }
     }
 
@@ -1071,6 +1140,61 @@ mod tests {
         );
     }
 
+    /// The live ordering that used to lose Ice Citadel's main boss: the Mark bag
+    /// lands while Esben's fight is still open, so there is nothing to complete
+    /// yet; the escaped row is persisted at the next map change and the buffered
+    /// proof must finish it then.
+    #[test]
+    fn a_buffered_mark_bag_completes_the_main_boss_persisted_later() {
+        const ESBEN: i32 = 40_166;
+        let assets = crate::assets::get_asset_manager();
+        if let Some(dir) = crate::assets::find_assets_dir() {
+            assets.set_assets_dir(&dir);
+        }
+        let _ = assets.try_load();
+        let Some(mark) = assets.object_id_for_display_name("Mark of Esben") else {
+            eprintln!("skipping: game assets not available");
+            return;
+        };
+        if !assets.boss_mark_item_ids().contains(&mark) {
+            eprintln!("skipping: Mark of Esben is not indexed");
+            return;
+        }
+        let mut m = CombatManager::new();
+        m.database = Some(super::super::database::CombatDatabase::open_in_memory().unwrap());
+
+        // The bag proves the kill while the fight is still open: no row yet.
+        m.on_boss_loot(ESBEN, 42, 55_000, &[mark]);
+        assert!(
+            m.database
+                .as_ref()
+                .unwrap()
+                .recent_fights(10)
+                .unwrap()
+                .is_empty(),
+            "the open fight has not been persisted"
+        );
+
+        // The map change finalizes the fight as Escaped and persists it.
+        let mut esben = fight("Ice Citadel", "Esben the Neurotic", false);
+        esben.map_seed = 42;
+        esben.boss_object_type = ESBEN;
+        esben.killed = false;
+        esben.reached_zero = false;
+        esben.started_at = 1_000;
+        esben.ended_at = 61_000;
+        esben.encounter_id = Some("ice_citadel".to_string());
+        esben.encounter_run_id = Some("ic-run".to_string());
+        m.persist(vec![esben]);
+
+        let fights = m.database.as_ref().unwrap().recent_fights(10).unwrap();
+        assert_eq!(fights.len(), 1);
+        assert!(
+            fights[0].killed,
+            "the buffered Mark bag completes the escaped main boss"
+        );
+    }
+
     /// The Head of Shaitan drops no Mark, so its guaranteed bag is what completes
     /// the fight the local player left before the killing blow.
     #[test]
@@ -1175,7 +1299,7 @@ mod tests {
         let id = m.database.as_ref().unwrap().recent_fights(1).unwrap()[0].id;
 
         // The broadcast for a death inside the fight's window lands afterwards.
-        m.on_remote_death("Ally", "Oryx the Mad God", 1_030_000);
+        m.on_remote_death("Ally", "Oryx the Mad God", 1837, 1_030_000);
         m.on_tick(1_040_000);
 
         let record = m
@@ -1192,8 +1316,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             ally.end_status,
-            ParticipantEndStatus::Died { grave_type: 0 },
-            "the stored row is corrected from the broadcast"
+            ParticipantEndStatus::Died { grave_type: 1837 },
+            "the stored row is corrected from the broadcast's exact grave"
         );
     }
 

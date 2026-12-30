@@ -3,7 +3,7 @@
 //! This panel consolidates the most important in-game events into a single, real-time feed.
 
 use crate::ui_ext::HoverTooltipExt;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText, ScrollArea, Ui};
@@ -12,6 +12,7 @@ use realmhound_core::{
     dungeon_modifiers::{ModDanger, ModType, OutlineKind},
     dust::{DustAmounts, DustState, DustType},
     loot::{LootBagType, LootDropRecord, LootItemRecord, ProcessedLootDrop, ProcessedLootItem},
+    thanks::{self, AreaUnlockKind},
 };
 
 use crate::panels::chat::ChatType;
@@ -32,6 +33,9 @@ use crate::tab_icons::{TabIconSprite, TAB_ICON_SIZE};
 const MAX_FEED_ENTRIES: usize = 100;
 const INACTIVE_CALLOUT_TEXT: Color32 = Color32::from_gray(120);
 const INACTIVE_CALLOUT_SPRITE: Color32 = Color32::from_gray(110);
+/// Green used for the right-aligned callout previews in the Live Feed, matching
+/// the dungeon and boss callout previews.
+const CALLOUT_PREVIEW_COLOR: Color32 = Color32::from_rgb(150, 230, 150);
 const CRYSTAL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Which hover tooltip a pinned warning row shows. The season row gets a rich
@@ -69,10 +73,14 @@ pub enum FeedEntry {
     BossCall(BossCallEntry),
     /// Kick alert for banned player in party
     KickAlert(KickAlertEntry),
+    /// Watchlist alert for watched player in party
+    WatchAlert(WatchAlertEntry),
     /// Dungeon entered (name + modifiers)
     Dungeon(DungeonEntry),
     /// A forge-dust type just reached capacity.
     DustFull(DustFullEntry),
+    /// Class exaltation progress increased.
+    Exaltation(ExaltationEntry),
     /// Direct message (whisper) received.
     DirectMessage(DmEntry),
     /// `/who` roster capture.
@@ -89,11 +97,16 @@ impl FeedEntry {
     /// Replace the row's display time (recovered rows keep the worker's time).
     fn set_timestamp(&mut self, timestamp: DateTime<Local>) {
         match self {
-            FeedEntry::Loot(entry) => entry.timestamp = timestamp,
+            FeedEntry::Loot(entry) => {
+                entry.timestamp = timestamp;
+                entry.record.timestamp = timestamp.timestamp_millis();
+            }
             FeedEntry::BossCall(entry) => entry.timestamp = timestamp,
             FeedEntry::KickAlert(entry) => entry.timestamp = timestamp,
+            FeedEntry::WatchAlert(entry) => entry.timestamp = timestamp,
             FeedEntry::Dungeon(entry) => entry.timestamp = timestamp,
             FeedEntry::DustFull(entry) => entry.timestamp = timestamp,
+            FeedEntry::Exaltation(entry) => entry.timestamp = timestamp,
             FeedEntry::DirectMessage(entry) => entry.timestamp = timestamp,
             FeedEntry::WhoRoster(entry) => entry.timestamp = timestamp,
             FeedEntry::Warning(entry) => entry.timestamp = timestamp,
@@ -117,85 +130,39 @@ pub struct LootEntry {
     pub timestamp: DateTime<Local>,
     /// Bag type
     pub bag_type: LootBagType,
-    /// Character ID
-    pub char_id: i32,
-    /// Character name at drop time
-    pub char_name: String,
-    /// Character class ID
-    pub class_id: i32,
-    /// Character skin ID (0 = default)
-    pub skin_id: i32,
-    /// Clothing dye/cloth texture
-    pub player_tex1: u32,
-    /// Accessory dye/cloth texture
-    pub player_tex2: u32,
-    /// Player's exalt bonus
-    pub player_exalt_bonus: i32,
-    /// Whether player is seasonal
-    pub player_is_seasonal: bool,
-    /// Player's fame at drop time
-    pub player_fame: i32,
-    /// Dungeon where the drop occurred
-    pub dungeon: String,
-    /// Mob type ID that dropped the bag
-    pub mob_type: i32,
-    /// Mob name
-    pub mob_name: String,
-    /// Items in the bag
+    /// Items in the bag (for `PropertyFilters::matches_items`)
     pub items: Vec<ProcessedLootItem>,
+    /// Precomputed `LootDropRecord` for the shared card renderer (zero per-frame cloning).
+    pub record: LootDropRecord,
 }
 
 impl LootEntry {
     /// Create a LootEntry from a ProcessedLootDrop.
     pub fn from_drop(drop: &ProcessedLootDrop) -> Self {
-        Self {
-            timestamp: chrono::DateTime::from_timestamp_millis(drop.timestamp)
-                .map(|utc| utc.with_timezone(&chrono::Local))
-                .unwrap_or_else(chrono::Local::now),
-            bag_type: drop.bag_type,
+        let timestamp = chrono::DateTime::from_timestamp_millis(drop.timestamp)
+            .map(|utc| utc.with_timezone(&chrono::Local))
+            .unwrap_or_else(chrono::Local::now);
+        let record = LootDropRecord {
+            id: 0,
+            timestamp: timestamp.timestamp_millis(),
+            dungeon: drop.player.dungeon.clone(),
+            map_seed: 0,
             char_id: drop.player.char_id,
             char_name: drop.player.name.clone(),
             class_id: drop.player.class_id,
             skin_id: drop.player.skin_id,
-            player_tex1: drop.player.tex1,
-            player_tex2: drop.player.tex2,
-            player_exalt_bonus: drop.player.exalt_bonus as i32,
-            player_is_seasonal: drop.player.is_seasonal,
-            player_fame: drop.player.fame,
-            dungeon: drop.player.dungeon.clone(),
-            mob_type: drop.mob_type,
-            mob_name: drop.mob_name.clone(),
-            items: drop.items.clone(),
-        }
-    }
-
-    /// Build a `LootDropRecord` view for the shared loot-card renderer. The DB
-    /// row ids are synthetic (0) because Live Feed entries are not persisted;
-    /// they are unused by the read-only renderer.
-    pub fn to_drop_record(&self) -> LootDropRecord {
-        LootDropRecord {
-            id: 0,
-            timestamp: self.timestamp.timestamp_millis(),
-            dungeon: self.dungeon.clone(),
-            map_seed: 0,
-            char_id: self.char_id,
-            char_name: self.char_name.clone(),
-            class_id: self.class_id,
-            skin_id: self.skin_id,
-            tex1: self.player_tex1,
-            tex2: self.player_tex2,
-            fame: self.player_fame,
-            is_seasonal: self.player_is_seasonal,
-            exalt_bonus: self.player_exalt_bonus,
+            tex1: drop.player.tex1,
+            tex2: drop.player.tex2,
+            fame: drop.player.fame,
+            is_seasonal: drop.player.is_seasonal,
+            exalt_bonus: drop.player.exalt_bonus as i32,
             loot_drop_active: false,
             loot_tier_active: false,
-            bag_type: self.bag_type.id(),
-            mob_type: self.mob_type,
-            // A live entry is the encounter's most recent observation by
-            // definition, so it is its own display variant.
-            display_object_type: self.mob_type,
-            mob_name: self.mob_name.clone(),
-            items: self
+            bag_type: drop.bag_type.id(),
+            mob_type: drop.mob_type,
+            display_object_type: drop.mob_type,
+            mob_name: drop.mob_name.clone(),
+            items: drop
                 .items
                 .iter()
                 .map(|it| LootItemRecord {
@@ -209,6 +176,12 @@ impl LootEntry {
                     parsed_enchant_ids: it.enchant_ids.clone(),
                 })
                 .collect(),
+        };
+        Self {
+            timestamp,
+            bag_type: drop.bag_type,
+            items: drop.items.clone(),
+            record,
         }
     }
 }
@@ -318,6 +291,32 @@ impl KickAlertEntry {
     }
 }
 
+/// Watchlist alert entry data.
+#[derive(Debug, Clone)]
+pub struct WatchAlertEntry {
+    pub timestamp: DateTime<Local>,
+    pub player_name: String,
+    pub is_join_request: bool,
+}
+
+impl WatchAlertEntry {
+    pub fn new(player_name: String) -> Self {
+        Self {
+            timestamp: Local::now(),
+            player_name,
+            is_join_request: false,
+        }
+    }
+
+    pub fn join_request(player_name: String) -> Self {
+        Self {
+            timestamp: Local::now(),
+            player_name,
+            is_join_request: true,
+        }
+    }
+}
+
 /// Dust-full notification entry: a forge-dust type just reached capacity.
 #[derive(Debug, Clone)]
 pub struct DustFullEntry {
@@ -346,6 +345,82 @@ impl DustFullEntry {
         } else {
             "Regular"
         }
+    }
+}
+
+/// Exaltation progress gain notification entry.
+#[derive(Debug, Clone)]
+pub struct ExaltationEntry {
+    /// Timestamp when the exaltation update was observed.
+    pub timestamp: DateTime<Local>,
+    /// Class object type ID (e.g., 798 for Knight).
+    pub class_type: i32,
+    /// The stat that increased.
+    pub stat: realmhound_core::api::ExaltationStat,
+    /// Capped raw completions after the gain (0..=75).
+    pub current: u32,
+    /// Effective capped completions gained (>= 1).
+    pub delta: u32,
+    /// True when this gain crossed into a new exaltation tier (1/5..=5/5).
+    pub is_milestone: bool,
+}
+
+impl ExaltationEntry {
+    pub fn new(
+        class_type: i32,
+        stat: realmhound_core::api::ExaltationStat,
+        current: u32,
+        delta: u32,
+        is_milestone: bool,
+    ) -> Self {
+        Self {
+            timestamp: Local::now(),
+            class_type,
+            stat,
+            current,
+            delta,
+            is_milestone,
+        }
+    }
+
+    /// Sprite object ID: stat potion on a milestone, Exaltation Banner otherwise.
+    pub fn icon_item_id(&self) -> i32 {
+        if self.is_milestone {
+            self.stat.potion_item_id()
+        } else {
+            self.stat.banner_item_id()
+        }
+    }
+
+    /// Format the text segments: `(prefix, progress_text, delta_text, is_exalted)`.
+    /// Incremental: `"{Class}: {Stat} progress {level}/5"`, `"{num}/{total}"`, `"(+{delta})"`.
+    /// Milestone: `"{Class}: {Stat} increased! {level}/5"`, `"{num}/{total}"` or `"EXALTED"`, `"(+{delta})"`.
+    pub fn format_parts(&self) -> (String, String, String, bool) {
+        let class_name =
+            realmhound_core::api::CharacterClass::from_id(self.class_type as u16).name();
+        let (level, progress, max_progress) =
+            realmhound_core::stats::exalt_proficiency::stat_tier_progress(self.current);
+        let exalted = level >= 5;
+        let kind = if self.is_milestone {
+            "increased!"
+        } else {
+            "progress"
+        };
+        let prefix = format!("{class_name}: {} {kind} {level}/5", self.stat.label());
+        let progress_text = if exalted {
+            "EXALTED".to_string()
+        } else {
+            format!("{progress}/{max_progress}")
+        };
+        let delta_text = format!("(+{})", self.delta);
+        (prefix, progress_text, delta_text, exalted)
+    }
+
+    /// Plain-text summary of the entry.
+    #[cfg(test)]
+    pub fn format_summary(&self) -> String {
+        let (prefix, progress_text, delta_text, _) = self.format_parts();
+        format!("{prefix} {progress_text} {delta_text}")
     }
 }
 
@@ -420,52 +495,82 @@ impl KeyPopEntry {
         }
     }
 
-    /// The "Thanks <opener> for the key!" clipboard callout, or `None` when the
-    /// local player opened the key.
-    pub fn callout(&self) -> Option<String> {
+    /// The custom "Thanks <opener> for the key!" clipboard callout, or `None`
+    /// when the local player opened the key.
+    pub fn callout(&self, template: &str) -> Option<String> {
         self.thankable
-            .then(|| format!("Thanks {} for the key!", self.opener))
+            .then(|| thanks::assemble_single(template, thanks::DEFAULT_KEY_POP, &self.opener))
+            .flatten()
+            .filter(|text| !text.is_empty())
     }
 }
 
 /// Special "area unlock" entry: an immediate single-item pop (Wine Cellar
 /// Incantation or Vial of Pure Darkness) or the combined Lost Halls Rune
 /// monuments shown on Oryx's Sanctuary entry. Renders each contribution's item
-/// icon next to its popper and carries a ready-made clipboard callout.
+/// icon next to its popper and assembles the current custom thanks message on
+/// demand.
 #[derive(Debug, Clone)]
 pub struct AreaUnlockEntry {
     /// Timestamp when the entry was created.
     pub timestamp: DateTime<Local>,
     /// Entry title (e.g. "Wine Cellar unlocked", "Sanctuary runes").
     pub title: String,
+    /// Which custom "thank you" template this entry uses.
+    pub kind: AreaUnlockKind,
     /// One `(item_id, popper)` per contributing pop, in display order.
     pub contributions: Vec<(i32, String)>,
-    /// Ready-made clipboard callout ("Thanks <name> for the <item>"). Empty when
-    /// the local player was the (only) opener, so there is no one to thank.
-    pub callout: String,
+    /// Non-local contributors as `(rune type, popper)`, in pop order. Empty when
+    /// the local player was the (only) opener, so there is nobody to thank.
+    pub thanks: Vec<(String, String)>,
 }
 
 impl AreaUnlockEntry {
     /// Create a new area-unlock entry. These never expire so the thanks callout
     /// stays copyable indefinitely.
-    pub fn new(title: String, contributions: Vec<(i32, String)>, callout: String) -> Self {
+    pub fn new(
+        title: String,
+        kind: AreaUnlockKind,
+        contributions: Vec<(i32, String)>,
+        thanks: Vec<(String, String)>,
+    ) -> Self {
         Self {
             timestamp: Local::now(),
             title,
+            kind,
             contributions,
-            callout,
+            thanks,
         }
     }
 
-    /// The clipboard callout text.
-    pub fn callout(&self) -> String {
-        self.callout.clone()
+    /// Whether this entry has somebody to thank.
+    pub fn has_thanks(&self) -> bool {
+        !self.thanks.is_empty()
     }
 
-    /// Whether this entry has a copyable thanks callout.
-    pub fn has_callout(&self) -> bool {
-        !self.callout.is_empty()
+    /// Assemble the clipboard callout from the current custom templates.
+    /// `None` when the local player popped the unlock alone.
+    pub fn callout(&self, messages: &AreaUnlockThanks<'_>) -> Option<String> {
+        match self.kind {
+            AreaUnlockKind::Inc => {
+                thanks::assemble_single(messages.inc, thanks::DEFAULT_INC, &self.thanks.first()?.1)
+            }
+            AreaUnlockKind::Vial => thanks::assemble_single(
+                messages.vial,
+                thanks::DEFAULT_VIAL,
+                &self.thanks.first()?.1,
+            ),
+            AreaUnlockKind::Runes => thanks::assemble_runes(messages.runes, &self.thanks),
+        }
     }
+}
+
+/// Borrowed custom "thank you" templates used to assemble an area-unlock
+/// message.
+pub struct AreaUnlockThanks<'a> {
+    pub inc: &'a str,
+    pub vial: &'a str,
+    pub runes: &'a str,
 }
 
 /// Parse a `/who` reply into a sorted, de-duplicated player list.
@@ -497,11 +602,10 @@ pub(crate) fn parse_who_roster(text: &str) -> Option<Vec<String>> {
 /// Parse a `/server` reply into `(server_name, optional_realm_name)`.
 ///
 /// The in-game `/server` command prints one line identifying the current server
-/// and location, e.g. `EUWest NexusPortal.Meridian` inside a realm or
-/// `EUWest Nexus` in the Nexus / Vault / hub. The location half mirrors the
-/// `realm_name_field` from MapInfo, so a realm portal reads `NexusPortal.<Realm>`
-/// and any hub reads `Nexus`. Returns `None` for any line that is not a
-/// recognizable `/server` reply.
+/// and location, e.g. `EUWest {"k":"NexusPortal.Horizon"}` in a realm or
+/// `EUWest {"k":"Nexus"}` in the Nexus / Vault / hub. Legacy/plain replies use
+/// `EUWest NexusPortal.Meridian`, `EUWest Nexus`, or `USNorthWest Reverie`.
+/// Returns `None` for any line that is not a recognizable `/server` reply.
 fn parse_server_command(text: &str) -> Option<(String, Option<String>)> {
     let trimmed = text.trim();
     // Exactly a "<Server> <Location>" pair split on the first whitespace.
@@ -514,6 +618,15 @@ fn parse_server_command(text: &str) -> Option<(String, Option<String>)> {
     if server.is_empty() || !server.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
+    // Current client replies wrap the location in a localized JSON key:
+    // `{"k":"NexusPortal.Horizon"}`. Use the key value as the location.
+    let location: String = if location.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(location).ok()?;
+        value.get("k")?.as_str()?.trim().to_string()
+    } else {
+        location.to_string()
+    };
+    let location = location.trim();
     if location == "Nexus" {
         Some((server.to_string(), None))
     } else if let Some(realm) = location.strip_prefix("NexusPortal.") {
@@ -523,6 +636,18 @@ fn parse_server_command(text: &str) -> Option<(String, Option<String>)> {
         } else {
             Some((server.to_string(), Some(realm.to_string())))
         }
+    } else if let Some(canonical_server) =
+        realmhound_core::protocol::servers::canonical_server_name(server)
+    {
+        // Plain "<Server> <Realm>" form: require a single capitalized
+        // alphanumeric realm token and a known server so ordinary lines such as
+        // "EUWest is popping right now" or "Hello there" are still ignored.
+        let plain_realm = location
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+            && location.chars().all(|c| c.is_ascii_alphanumeric());
+        plain_realm.then(|| (canonical_server.to_string(), Some(location.to_string())))
     } else {
         None
     }
@@ -537,11 +662,14 @@ fn parse_server_command(text: &str) -> Option<(String, Option<String>)> {
 pub(crate) fn parse_server_command_packet(
     packet: &realmhound_core::protocol::TextPacket,
 ) -> Option<(String, Option<String>)> {
-    let is_system = packet.recipient.is_empty() && (packet.object_id < 0 || packet.name.is_empty());
-    if !is_system {
-        return None;
-    }
-    parse_server_command(&packet.text)
+    let parsed =
+        parse_server_command(&packet.text).or_else(|| parse_server_command(&packet.clean_text))?;
+    let system_sender = packet.object_id < 0
+        || packet.name.is_empty()
+        || packet.name.eq_ignore_ascii_case("Server")
+        || packet.name.eq_ignore_ascii_case("#Server");
+    let is_system = packet.recipient.is_empty() && system_sender;
+    is_system.then_some(parsed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -662,6 +790,41 @@ pub(crate) const NEXUS_ORIGIN_WINDOW: std::time::Duration = std::time::Duration:
 /// mid-session is recognized a few runs in, so a handful of spawns is enough.
 const MAX_LEARN_EVENT_MOD_SETS: usize = 10;
 
+/// How long a learned event-mod tag stays removed from callouts without
+/// contradicting dungeon data (two weeks).
+pub const EVENT_MOD_TAG_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(14 * 24 * 60 * 60);
+
+/// A modifier identified as applied by an event to a dungeon, with the wall-clock
+/// time it was removed from callouts (used for the two-week expiry).
+#[derive(Debug, Clone)]
+pub struct EventModTag {
+    pub token: String,
+    pub removed_at: std::time::SystemTime,
+}
+
+/// Active learned event-mod tags per dungeon.
+pub type EventModTagsByDungeon = std::collections::HashMap<String, Vec<EventModTag>>;
+
+fn event_mod_tag_expired(tag: &EventModTag, now: std::time::SystemTime) -> bool {
+    now.duration_since(tag.removed_at)
+        .is_ok_and(|age| age > EVENT_MOD_TAG_MAX_AGE)
+}
+
+/// Convert an `Instant` (used by feed-entry clocks and tests) to the wall-clock
+/// `SystemTime` scale used for event-mod tag expiry.
+fn system_time_from_instant(instant: std::time::Instant) -> std::time::SystemTime {
+    let now_instant = std::time::Instant::now();
+    let now_wall = std::time::SystemTime::now();
+    if let Some(ahead) = instant.checked_duration_since(now_instant) {
+        now_wall + ahead
+    } else {
+        now_wall
+            .checked_sub(now_instant.saturating_duration_since(instant))
+            .unwrap_or(now_wall)
+    }
+}
+
 /// Whether two modifier tokens name the same mod (wire ids vary by separators).
 fn same_modifier(a: &str, b: &str) -> bool {
     realmhound_core::dungeon_modifiers::canonical(a)
@@ -716,6 +879,156 @@ pub(crate) fn select_learned_mods(
             .any(|set| set.len() == 1 && same_modifier(&set[0], modifier))
     });
     candidates
+}
+
+/// Learn and expire the event-mod tags for one new dungeon instance.
+///
+/// Active tags are returned to normal callouts when this instance spawns
+/// without a previously identified guaranteed mod (the event ended), or once
+/// they are older than [`EVENT_MOD_TAG_MAX_AGE`]. On expiry the learning
+/// history is cleared too, so stale event runs cannot immediately re-tag the
+/// same mod.
+pub(crate) fn remember_dungeon_mods_tracked(
+    sets_by_dungeon: &mut std::collections::HashMap<String, Vec<Vec<String>>>,
+    tags_by_dungeon: &mut EventModTagsByDungeon,
+    dungeon: &str,
+    modifier_tokens: &[String],
+    now: std::time::SystemTime,
+    learn_enabled: bool,
+    runs: usize,
+) {
+    let skip_learning;
+    {
+        let tags = tags_by_dungeon.entry(dungeon.to_string()).or_default();
+        let before = tags.len();
+        tags.retain(|tag| !event_mod_tag_expired(tag, now));
+        let expired = tags.len() != before;
+        if expired {
+            tags.clear();
+            if let Some(sets) = sets_by_dungeon.get_mut(dungeon) {
+                sets.clear();
+            }
+        }
+        let ended = tags.iter().any(|tag| {
+            !modifier_tokens
+                .iter()
+                .any(|token| same_modifier(token, &tag.token))
+        });
+        if ended {
+            tags.clear();
+            if let Some(sets) = sets_by_dungeon.get_mut(dungeon) {
+                sets.clear();
+            }
+        }
+        skip_learning = expired || ended;
+    }
+    remember_dungeon_mods(sets_by_dungeon, dungeon, modifier_tokens);
+    if learn_enabled && !skip_learning {
+        let learned = select_learned_mods(true, runs.max(1), sets_by_dungeon, dungeon);
+        if !learned.is_empty() {
+            let tags = tags_by_dungeon.entry(dungeon.to_string()).or_default();
+            for token in learned {
+                if !tags.iter().any(|tag| same_modifier(&tag.token, &token)) {
+                    tags.push(EventModTag {
+                        token,
+                        removed_at: now,
+                    });
+                }
+            }
+        }
+    }
+    if tags_by_dungeon.get(dungeon).is_some_and(Vec::is_empty) {
+        tags_by_dungeon.remove(dungeon);
+    }
+}
+
+/// The event mods currently removed from callouts for `dungeon` under the
+/// current learning settings.
+///
+/// A stored tag entry keeps its active tokens filtered to what the current
+/// `runs` window recognizes; an expired entry returns nothing rather than
+/// falling back to stale learning history. When no entry exists, the current
+/// history is evaluated directly (e.g. after re-enabling the feature).
+pub(crate) fn effective_event_mods(
+    sets_by_dungeon: &std::collections::HashMap<String, Vec<Vec<String>>>,
+    tags_by_dungeon: &EventModTagsByDungeon,
+    dungeon: &str,
+    enabled: bool,
+    runs: usize,
+    now: std::time::SystemTime,
+) -> Vec<String> {
+    if !enabled {
+        return Vec::new();
+    }
+    let learned = select_learned_mods(true, runs.max(1), sets_by_dungeon, dungeon);
+    let Some(tags) = tags_by_dungeon.get(dungeon) else {
+        return learned;
+    };
+    if tags.iter().any(|tag| event_mod_tag_expired(tag, now)) {
+        return Vec::new();
+    }
+    tags.iter()
+        .filter(|tag| {
+            learned
+                .iter()
+                .any(|modifier| same_modifier(modifier, &tag.token))
+        })
+        .map(|tag| tag.token.clone())
+        .collect()
+}
+
+/// Recompute every dungeon's active event-mod tags after a learning-setting
+/// change (e.g. a new `learn_event_mods_runs` window), preserving timestamps of
+/// tags that remain active.
+pub(crate) fn reconcile_event_mod_tags(
+    sets_by_dungeon: &mut std::collections::HashMap<String, Vec<Vec<String>>>,
+    tags_by_dungeon: &mut EventModTagsByDungeon,
+    now: std::time::SystemTime,
+    learn_enabled: bool,
+    runs: usize,
+) {
+    let dungeons: std::collections::HashSet<String> = sets_by_dungeon
+        .keys()
+        .chain(tags_by_dungeon.keys())
+        .cloned()
+        .collect();
+    for dungeon in dungeons {
+        let expired = tags_by_dungeon
+            .get(&dungeon)
+            .is_some_and(|tags| tags.iter().any(|tag| event_mod_tag_expired(tag, now)));
+        if expired {
+            tags_by_dungeon.remove(&dungeon);
+            if let Some(sets) = sets_by_dungeon.get_mut(&dungeon) {
+                sets.clear();
+            }
+            continue;
+        }
+        if !learn_enabled {
+            tags_by_dungeon.remove(&dungeon);
+            continue;
+        }
+        let learned = select_learned_mods(true, runs.max(1), sets_by_dungeon, &dungeon);
+        if learned.is_empty() {
+            tags_by_dungeon.remove(&dungeon);
+            continue;
+        }
+        let existing = tags_by_dungeon.remove(&dungeon).unwrap_or_default();
+        let mut next = Vec::with_capacity(learned.len());
+        for token in learned {
+            if let Some(tag) = existing
+                .iter()
+                .find(|tag| same_modifier(&tag.token, &token))
+            {
+                next.push(tag.clone());
+            } else {
+                next.push(EventModTag {
+                    token,
+                    removed_at: now,
+                });
+            }
+        }
+        tags_by_dungeon.insert(dungeon, next);
+    }
 }
 
 /// Whether a MapInfo map name is a hub space whose portals are Nexus portals:
@@ -926,6 +1239,32 @@ pub struct ActiveEncounter {
 }
 
 /// Live feed panel state and UI.
+/// Filter signature for [`FeedLayoutCache`]. Any change invalidates the
+/// cached visible-entry list.
+#[derive(PartialEq)]
+struct FeedFilterKey {
+    entries_rev: u64,
+    loot_filters: LootFilters,
+    prop_filters: PropertyFilters,
+    show_loot_drops: bool,
+    show_dms: bool,
+    show_dms_filter: bool,
+    show_who_roster: bool,
+    show_dungeon_entries: bool,
+    show_boss_calls: bool,
+    show_realm_warnings: bool,
+    show_dust_full: bool,
+    show_exaltations: bool,
+}
+
+/// Cached filtered indices + per-row heights for `ScrollArea::show_viewport`
+/// virtualization in `LiveFeedPanel`.
+struct FeedLayoutCache {
+    key: FeedFilterKey,
+    visible_indices: Vec<usize>,
+    row_heights: Vec<f32>,
+}
+
 pub struct LiveFeedPanel {
     /// Feed entries (newest at front)
     entries: VecDeque<FeedEntry>,
@@ -947,6 +1286,19 @@ pub struct LiveFeedPanel {
     active_encounters: HashMap<i32, ActiveEncounter>,
     /// Highest recovered Live Feed event id from the worker window.
     recovered_event_seq: u64,
+    /// Bumps whenever `entries` changes structurally (push/clear/dismiss/mod update).
+    entries_rev: u64,
+    /// Monotonic entry ids parallel to `entries`, used to preserve measured row
+    /// heights across `push_entry` / eviction without scroll jitter.
+    entry_ids: VecDeque<u64>,
+    next_entry_id: u64,
+    measured_heights: HashMap<u64, f32>,
+    /// Last `available_width` (rounded to whole px) used to measure row heights.
+    measured_width_px: i32,
+    /// Cached filtered indices & measured row heights so `entry_passes_filter`
+    /// (which locks `AssetManager`) is not re-evaluated 2-3x per frame and
+    /// off-screen feed cards are skipped via `ScrollArea::show_viewport`.
+    layout_cache: Option<FeedLayoutCache>,
     /// Whether older entries were trimmed from the displayed window.
     trimmed_history: bool,
     /// Original time of the event currently being recovered.
@@ -1095,6 +1447,9 @@ pub struct LiveFeedPanel {
     /// applies to every instance of a dungeon during an event, which the game
     /// files cannot mark (see `EVENT_PRESET_MODS`).
     dungeon_mod_sets: HashMap<String, Vec<Vec<String>>>,
+    /// Learned event-mod tags currently removed from callouts, keyed by the
+    /// dungeon's display name with the time each was removed.
+    dungeon_event_tags: EventModTagsByDungeon,
     /// How the realm a dungeon was entered from is named. Mirrors
     /// `Settings.live_feed.realm_status`.
     realm_status: realmhound_core::settings::RealmStatusMode,
@@ -1114,6 +1469,10 @@ pub struct LiveFeedPanel {
     dungeon_name_overrides: std::collections::BTreeMap<String, String>,
     /// Event short-name overrides. Mirrors `Settings.live_feed.event_name_overrides`.
     event_name_overrides: std::collections::BTreeMap<String, String>,
+    /// Emote object ids owned by the account, shared from `AccountData` each
+    /// frame. Used to decide whether `:code:` emote tags in callout previews
+    /// render as sprites or raw code with a warning.
+    owned_wardrobe_ids: std::sync::Arc<Vec<i32>>,
     /// Alien Invasion callout prefixes / options. Mirror the matching
     /// `Settings.live_feed.alien_*` fields.
     alien_adept_prefix: String,
@@ -1148,6 +1507,18 @@ pub struct LiveFeedPanel {
     show_key_pops: bool,
     /// Whether area-unlock entries are shown (mirrors `LiveFeedSettings::show_area_unlocks`).
     show_area_unlocks: bool,
+    /// Custom key-pop "thank you" template. Mirrors
+    /// `LiveFeedSettings::key_pop_thanks`.
+    key_pop_thanks: String,
+    /// Custom Wine Cellar Incantation "thank you" template. Mirrors
+    /// `LiveFeedSettings::area_unlock_inc_thanks`.
+    area_unlock_inc_thanks: String,
+    /// Custom Vial of Pure Darkness "thank you" template. Mirrors
+    /// `LiveFeedSettings::area_unlock_vial_thanks`.
+    area_unlock_vial_thanks: String,
+    /// Custom Lost Halls rune "thank you" template. Mirrors
+    /// `LiveFeedSettings::area_unlock_runes_thanks`.
+    area_unlock_runes_thanks: String,
     /// Whether dungeon-entry callouts are shown (mirrors `LiveFeedSettings::show_dungeon_entries`).
     show_dungeon_entries: bool,
     /// Whether realm event / boss callouts are shown (mirrors `LiveFeedSettings::show_boss_calls`).
@@ -1158,6 +1529,8 @@ pub struct LiveFeedPanel {
     show_realm_warnings: bool,
     /// Whether forge-dust cap warnings are shown (mirrors `LiveFeedSettings::show_dust_full`).
     show_dust_full: bool,
+    /// Whether exaltation gain notifications are shown (mirrors `LiveFeedSettings::show_exaltations`).
+    show_exaltations: bool,
     /// User-configurable quick-clipboard buttons (mirrors `LiveFeedSettings::custom_clip_buttons`).
     custom_clip_buttons: Vec<realmhound_core::settings::QuickClipButton>,
     /// Set when custom clip buttons are edited and need persisting.
@@ -1175,6 +1548,8 @@ pub struct LiveFeedPanel {
     /// Pending actions to be picked up by `show()` and returned to the app.
     pending_actions: Vec<super::AppAction>,
     discovery_scope: u64,
+    /// Unmatched dungeon modifier token sets already warned on this session.
+    seen_unmatched_mods: HashSet<Vec<String>>,
 }
 
 impl Default for LiveFeedPanel {
@@ -1200,6 +1575,12 @@ impl LiveFeedPanel {
             has_captured_connection: false,
             active_encounters: HashMap::new(),
             recovered_event_seq: 0,
+            entries_rev: 0,
+            entry_ids: VecDeque::with_capacity(MAX_FEED_ENTRIES),
+            next_entry_id: 1,
+            measured_heights: HashMap::new(),
+            measured_width_px: 0,
+            layout_cache: None,
             // Realm status bar state
             server_name: None,
             realm_name: None,
@@ -1240,6 +1621,7 @@ impl LiveFeedPanel {
             learn_event_mods: true,
             learn_event_mods_runs: realmhound_core::settings::LEARN_EVENT_MOD_RUNS_DEFAULT,
             dungeon_mod_sets: HashMap::new(),
+            dungeon_event_tags: HashMap::new(),
             realm_status: realmhound_core::settings::RealmStatusMode::default(),
             realm_status_threshold: 33,
             nexus_marker: realmhound_core::settings::NexusMarker::None,
@@ -1247,6 +1629,7 @@ impl LiveFeedPanel {
             reward_mods: realmhound_core::settings::default_reward_mods(),
             dungeon_name_overrides: std::collections::BTreeMap::new(),
             event_name_overrides: std::collections::BTreeMap::new(),
+            owned_wardrobe_ids: std::sync::Arc::new(Vec::new()),
             alien_adept_prefix: "adept wave".to_string(),
             alien_veteran_prefix: "veteran wave".to_string(),
             alien_wave4_boss: true,
@@ -1261,11 +1644,16 @@ impl LiveFeedPanel {
             show_who_roster: true,
             show_key_pops: true,
             show_area_unlocks: true,
+            key_pop_thanks: thanks::DEFAULT_KEY_POP.to_string(),
+            area_unlock_inc_thanks: thanks::DEFAULT_INC.to_string(),
+            area_unlock_vial_thanks: thanks::DEFAULT_VIAL.to_string(),
+            area_unlock_runes_thanks: thanks::DEFAULT_RUNES.to_string(),
             show_dungeon_entries: true,
             show_boss_calls: true,
             show_loot_drops: true,
             show_realm_warnings: true,
             show_dust_full: true,
+            show_exaltations: true,
             custom_clip_buttons: Default::default(),
             pending_clip_buttons_save: false,
             season_warnings: realmhound_core::settings::SeasonWarningSettings::default(),
@@ -1275,6 +1663,7 @@ impl LiveFeedPanel {
             battlepass_reset: None,
             pending_actions: Vec::new(),
             discovery_scope: 0,
+            seen_unmatched_mods: HashSet::new(),
         }
     }
 
@@ -1288,6 +1677,8 @@ impl LiveFeedPanel {
     ) {
         // Detect whether callout-affecting settings changed (so existing feed
         // entries can be re-rendered).
+        let event_mod_learning_changed = self.learn_event_mods != settings.learn_event_mods
+            || self.learn_event_mods_runs != settings.learn_event_mods_runs;
         let callout_settings_changed = self.dungeon_name_style != settings.dungeon_name_style
             || self.loot_label != settings.loot_label
             || self.dust_label != settings.dust_label
@@ -1345,17 +1736,42 @@ impl LiveFeedPanel {
         self.show_who_roster = settings.show_who_roster;
         self.show_key_pops = settings.show_key_pops;
         self.show_area_unlocks = settings.show_area_unlocks;
+        self.key_pop_thanks = settings.key_pop_thanks.clone();
+        self.area_unlock_inc_thanks = settings.area_unlock_inc_thanks.clone();
+        self.area_unlock_vial_thanks = settings.area_unlock_vial_thanks.clone();
+        self.area_unlock_runes_thanks = settings.area_unlock_runes_thanks.clone();
         self.show_dungeon_entries = settings.show_dungeon_entries;
         self.show_boss_calls = settings.show_boss_calls;
         self.show_loot_drops = settings.show_loot_drops;
         self.show_realm_warnings = settings.show_realm_warnings;
         self.show_dust_full = settings.show_dust_full;
+        self.show_exaltations = settings.show_exaltations;
         self.custom_clip_buttons = settings.custom_clip_buttons.clone();
         self.season_warnings = settings.season_warnings.clone();
 
+        if event_mod_learning_changed {
+            let now = self.event_mod_now();
+            let runs = self.learn_event_mods_runs.clamp(
+                *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.start(),
+                *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.end(),
+            ) as usize;
+            reconcile_event_mod_tags(
+                &mut self.dungeon_mod_sets,
+                &mut self.dungeon_event_tags,
+                now,
+                self.learn_event_mods,
+                runs,
+            );
+        }
         if callout_settings_changed {
             self.recompute_dungeon_callouts();
         }
+    }
+
+    fn event_mod_now(&self) -> std::time::SystemTime {
+        self.event_instant
+            .map(system_time_from_instant)
+            .unwrap_or_else(std::time::SystemTime::now)
     }
 
     /// Apply the shared season / battlepass config, parsing
@@ -1403,7 +1819,14 @@ impl LiveFeedPanel {
             *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.start(),
             *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.end(),
         ) as usize;
-        select_learned_mods(self.learn_event_mods, runs, &self.dungeon_mod_sets, dungeon)
+        effective_event_mods(
+            &self.dungeon_mod_sets,
+            &self.dungeon_event_tags,
+            dungeon,
+            self.learn_event_mods,
+            runs,
+            self.event_mod_now(),
+        )
     }
 
     /// Adopt the worker-owned learned modifier sets.
@@ -1415,10 +1838,29 @@ impl LiveFeedPanel {
         self.learned_from_worker = true;
     }
 
+    /// Adopt the worker-owned active event-mod tags.
+    pub fn set_learned_event_tags(&mut self, tags: EventModTagsByDungeon) {
+        self.dungeon_event_tags = tags;
+        self.learned_from_worker = true;
+    }
+
     /// Record a dungeon entry's modifier set locally; the worker's published
     /// set replaces this on the next feed revision.
     fn remember_dungeon_mods(&mut self, dungeon: &str, modifier_tokens: &[String]) {
-        remember_dungeon_mods(&mut self.dungeon_mod_sets, dungeon, modifier_tokens);
+        let runs = self.learn_event_mods_runs.clamp(
+            *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.start(),
+            *realmhound_core::settings::LEARN_EVENT_MOD_RUNS_RANGE.end(),
+        ) as usize;
+        let now = self.event_mod_now();
+        remember_dungeon_mods_tracked(
+            &mut self.dungeon_mod_sets,
+            &mut self.dungeon_event_tags,
+            dungeon,
+            modifier_tokens,
+            now,
+            self.learn_event_mods,
+            runs,
+        );
     }
 
     /// Borrow the current dungeon-callout formatting parameters from the panel's
@@ -1635,7 +2077,7 @@ impl LiveFeedPanel {
                     && entry.entered_at.elapsed() < NEXUS_ORIGIN_WINDOW =>
             {
                 entry.entered_from_nexus = true;
-                tracing::info!(
+                tracing::debug!(
                     "[LIVE_FEED] '{}' is hosted on a hub server: naming it as opened in the nexus",
                     entry.dungeon_name
                 );
@@ -1764,7 +2206,7 @@ impl LiveFeedPanel {
         self.nexus_parent_dungeon =
             !in_realm && !self.map_is_hub && realm_field_is_hub(realm_name_field);
         if !in_realm && !self.map_is_hub && crate::processing::health::pipeline_logs_enabled() {
-            tracing::info!(
+            tracing::debug!(
                 "[LIVE_FEED] entering '{display_name}': realm field '{realm_name_field}' \
                  (came from realm={}, hub={})",
                 self.left_from_realm,
@@ -2275,6 +2717,9 @@ impl LiveFeedPanel {
                             && (object_type == CRYSTAL_TYPE || d.object_id == object_id)))
         });
         let mut boss = if let Some(index) = existing {
+            if let Some(id) = self.entry_ids.remove(index) {
+                self.measured_heights.remove(&id);
+            }
             let Some(FeedEntry::BossCall(boss)) = self.entries.remove(index) else {
                 return false;
             };
@@ -2325,12 +2770,19 @@ impl LiveFeedPanel {
         self.stamp_pending_event(&mut entry);
         // Add to front (newest first)
         self.entries.push_front(entry);
+        let id = self.next_entry_id;
+        self.next_entry_id = self.next_entry_id.wrapping_add(1);
+        self.entry_ids.push_front(id);
 
         // Evict oldest if over capacity; the worker still keeps the full session.
         while self.entries.len() > MAX_FEED_ENTRIES {
             self.entries.pop_back();
+            if let Some(evicted_id) = self.entry_ids.pop_back() {
+                self.measured_heights.remove(&evicted_id);
+            }
             self.trimmed_history = true;
         }
+        self.entries_rev = self.entries_rev.wrapping_add(1);
 
         // Trigger scroll to top if auto-scroll is enabled
         if self.auto_scroll {
@@ -2353,6 +2805,77 @@ impl LiveFeedPanel {
         self.push_entry(FeedEntry::Loot(LootEntry::from_drop(drop)));
     }
 
+    fn current_filter_key(&self) -> FeedFilterKey {
+        FeedFilterKey {
+            entries_rev: self.entries_rev,
+            loot_filters: self.loot_filters.clone(),
+            prop_filters: self.prop_filters,
+            show_loot_drops: self.show_loot_drops,
+            show_dms: self.show_dms,
+            show_dms_filter: self.show_dms_filter,
+            show_who_roster: self.show_who_roster,
+            show_dungeon_entries: self.show_dungeon_entries,
+            show_boss_calls: self.show_boss_calls,
+            show_realm_warnings: self.show_realm_warnings,
+            show_dust_full: self.show_dust_full,
+            show_exaltations: self.show_exaltations,
+        }
+    }
+
+    fn estimated_entry_height(entry: &FeedEntry) -> f32 {
+        match entry {
+            FeedEntry::Loot(_) => 45.0,
+            FeedEntry::BossCall(_) => 52.0,
+            FeedEntry::Dungeon(d) => {
+                if d.mods.is_empty() {
+                    40.0
+                } else {
+                    54.0
+                }
+            }
+            _ => 40.0,
+        }
+    }
+
+    fn refresh_layout_cache(&mut self, avail_w_px: i32) {
+        let width_changed = avail_w_px != self.measured_width_px;
+        if width_changed {
+            self.measured_width_px = avail_w_px;
+            self.measured_heights.clear();
+        }
+        let key = self.current_filter_key();
+        if let Some(cache) = self.layout_cache.as_mut() {
+            if cache.key == key {
+                if width_changed {
+                    for (slot, &idx) in cache.row_heights.iter_mut().zip(&cache.visible_indices) {
+                        if let Some(entry) = self.entries.get(idx) {
+                            *slot = Self::estimated_entry_height(entry);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        let mut visible_indices = Vec::with_capacity(self.entries.len());
+        let mut row_heights = Vec::with_capacity(self.entries.len());
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if self.entry_passes_filter(entry) {
+                visible_indices.push(idx);
+                let h = self
+                    .entry_ids
+                    .get(idx)
+                    .and_then(|id| self.measured_heights.get(id).copied())
+                    .unwrap_or_else(|| Self::estimated_entry_height(entry));
+                row_heights.push(h);
+            }
+        }
+        self.layout_cache = Some(FeedLayoutCache {
+            key,
+            visible_indices,
+            row_heights,
+        });
+    }
+
     /// Whether an entry is shown under the active feed filters. Loot entries are
     /// filtered by bag type and item properties; each notification/warning
     /// category (DMs, who, dungeons, boss calls, loot, realm warnings, dust)
@@ -2370,6 +2893,7 @@ impl LiveFeedPanel {
             FeedEntry::BossCall(_) => self.show_boss_calls,
             FeedEntry::Warning(_) => self.show_realm_warnings,
             FeedEntry::DustFull(_) => self.show_dust_full,
+            FeedEntry::Exaltation(_) => self.show_exaltations,
             _ => true,
         }
     }
@@ -2428,10 +2952,10 @@ impl LiveFeedPanel {
                 }
                 // Scope dedup to the current realm so an identical boss in a
                 // different realm entered within the window still notifies.
-                if existing.boss_id == boss_id
-                    && existing.boss_name == boss_name
-                    && existing.realm_name == realm
-                {
+                // Match on display name rather than id so encounters that
+                // share a name across variant object ids (e.g. the Permafrost
+                // Lord spawn variants 3871 / 8174) collapse into one entry.
+                if existing.boss_name == boss_name && existing.realm_name == realm {
                     return false;
                 }
             }
@@ -2471,6 +2995,18 @@ impl LiveFeedPanel {
         )));
     }
 
+    /// Push a watchlist alert entry.
+    pub fn push_watch_alert(&mut self, player_name: String) {
+        self.push_entry(FeedEntry::WatchAlert(WatchAlertEntry::new(player_name)));
+    }
+
+    /// Push a join request alert for a watched player trying to join.
+    pub fn push_watch_join_request_alert(&mut self, player_name: String) {
+        self.push_entry(FeedEntry::WatchAlert(WatchAlertEntry::join_request(
+            player_name,
+        )));
+    }
+
     /// Push a direct-message entry.
     pub fn push_dm(&mut self, sender: String, text: String) {
         self.push_entry(FeedEntry::DirectMessage(DmEntry::new(sender, text)));
@@ -2501,14 +3037,31 @@ impl LiveFeedPanel {
     pub fn push_area_unlock(
         &mut self,
         title: String,
+        kind: AreaUnlockKind,
         contributions: Vec<(i32, String)>,
-        callout: String,
+        thanks: Vec<(String, String)>,
     ) {
         self.push_entry(FeedEntry::AreaUnlock(AreaUnlockEntry::new(
             title,
+            kind,
             contributions,
-            callout,
+            thanks,
         )));
+    }
+
+    /// The custom area-unlock "thank you" templates currently in effect.
+    fn area_unlock_thanks(&self) -> AreaUnlockThanks<'_> {
+        AreaUnlockThanks {
+            inc: &self.area_unlock_inc_thanks,
+            vial: &self.area_unlock_vial_thanks,
+            runes: &self.area_unlock_runes_thanks,
+        }
+    }
+
+    /// Assemble an area-unlock entry's clipboard message from the current
+    /// templates, or `None` when the local player popped it alone.
+    fn area_unlock_callout(&self, unlock: &AreaUnlockEntry) -> Option<String> {
+        unlock.callout(&self.area_unlock_thanks())
     }
 
     pub fn push_warning(&mut self, text: String, severity: WarningSeverity, copyable: bool) {
@@ -2668,18 +3221,22 @@ impl LiveFeedPanel {
         grade: Option<String>,
         origin: Option<&crate::processing::contract::DungeonOrigin>,
     ) {
-        // Log any modifier tokens that don't resolve in the bonus table so the
-        // table can be extended with their exact raw form.
-        let unmatched: Vec<&String> = modifier_tokens
+        // Warn once per unique unmatched modifier token set per session.
+        let mut unmatched: Vec<String> = modifier_tokens
             .iter()
             .filter(|t| realmhound_core::dungeon_modifiers::modifier_info(t).is_none())
+            .cloned()
             .collect();
         if !unmatched.is_empty() {
-            tracing::info!(
-                "[DUNGEON_MOD_UNMATCHED] dungeon='{}' tokens={:?}",
-                dungeon_name,
-                unmatched
-            );
+            unmatched.sort();
+            unmatched.dedup();
+            if self.seen_unmatched_mods.insert(unmatched.clone()) {
+                tracing::warn!(
+                    "[LIVE_FEED] Unmatched dungeon modifiers for '{}': {:?}",
+                    dungeon_name,
+                    unmatched
+                );
+            }
         }
 
         let portal_id = get_dungeon_portal_map().get_portal_id(dungeon_name);
@@ -2731,7 +3288,7 @@ impl LiveFeedPanel {
             .is_some_and(|at| at.elapsed() < NEXUS_ORIGIN_WINDOW);
         if hub_hosted {
             self.hub_host_hint = None;
-            tracing::info!(
+            tracing::debug!(
                 "[LIVE_FEED] connected to a hub host just before '{display_name}': naming it as opened in the nexus"
             );
         }
@@ -2740,7 +3297,7 @@ impl LiveFeedPanel {
         // [`Self::nexus_parent_dungeon`]).
         let nexus_parent = std::mem::take(&mut self.nexus_parent_dungeon);
         if nexus_parent {
-            tracing::info!(
+            tracing::debug!(
                 "[LIVE_FEED] '{display_name}' names no realm of its own: naming it as opened in the nexus"
             );
         }
@@ -2869,6 +3426,9 @@ impl LiveFeedPanel {
     /// Clear all entries from the feed.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.entry_ids.clear();
+        self.measured_heights.clear();
+        self.entries_rev = self.entries_rev.wrapping_add(1);
     }
 
     /// Recover Live Feed events the UI missed while it was not painting. The
@@ -2933,10 +3493,16 @@ impl LiveFeedPanel {
                 }
                 LiveEventView::AreaUnlock {
                     title,
+                    kind,
                     contributions,
-                    callout,
+                    thanks,
                 } => {
-                    self.push_area_unlock(title.clone(), contributions.clone(), callout.clone());
+                    self.push_area_unlock(
+                        title.clone(),
+                        *kind,
+                        contributions.clone(),
+                        thanks.clone(),
+                    );
                 }
                 LiveEventView::Warning {
                     text,
@@ -2983,11 +3549,32 @@ impl LiveFeedPanel {
                         *dust_type,
                     )));
                 }
+                LiveEventView::Exaltation {
+                    class_type,
+                    stat,
+                    current,
+                    delta,
+                    is_milestone,
+                } => {
+                    self.push_entry(FeedEntry::Exaltation(ExaltationEntry::new(
+                        *class_type,
+                        *stat,
+                        *current,
+                        *delta,
+                        *is_milestone,
+                    )));
+                }
                 LiveEventView::KickAlert { name } => {
                     self.push_kick_alert(name.clone());
                 }
                 LiveEventView::JoinRequestAlert { name } => {
                     self.push_join_request_alert(name.clone());
+                }
+                LiveEventView::WatchAlert { name } => {
+                    self.push_watch_alert(name.clone());
+                }
+                LiveEventView::WatchJoinRequestAlert { name } => {
+                    self.push_watch_join_request_alert(name.clone());
                 }
             }
             self.event_time = None;
@@ -3214,13 +3801,13 @@ impl LiveFeedPanel {
         F: Fn(i32) -> Option<String>,
         G: Fn(i32) -> Option<(i32, u32, u32)>,
     {
-        // Entry visibility under the current loot filters (loot bags can be
-        // hidden; tracking is unaffected).
+        // Entry visibility under the current filters, cached across frames.
+        let avail_w_px = ui.available_width().round() as i32;
+        self.refresh_layout_cache(avail_w_px);
         let mut visible_count = self
-            .entries
-            .iter()
-            .filter(|e| self.entry_passes_filter(e))
-            .count();
+            .layout_cache
+            .as_ref()
+            .map_or(0, |c| c.visible_indices.len());
         let mut hidden_count = self.entries.len() - visible_count;
 
         // Loot filter bar (line 1): hides matching bags from the feed display
@@ -3399,11 +3986,11 @@ impl LiveFeedPanel {
             || self.show_dms_filter != dm_filter_before
         {
             self.pending_filter_settings_save = true;
+            self.refresh_layout_cache(avail_w_px);
             visible_count = self
-                .entries
-                .iter()
-                .filter(|e| self.entry_passes_filter(e))
-                .count();
+                .layout_cache
+                .as_ref()
+                .map_or(0, |c| c.visible_indices.len());
         }
 
         if status_clicked {
@@ -3541,98 +4128,147 @@ impl LiveFeedPanel {
             self.needs_scroll_to_top = false;
         }
 
-        scroll.show(ui, |ui| {
+        self.refresh_layout_cache(avail_w_px);
+        let mut layout_cache = self.layout_cache.take();
+        let item_spacing_y = ui.spacing().item_spacing.y;
+
+        scroll.show_viewport(ui, |ui, viewport| {
             let now = std::time::Instant::now();
             let mut name_to_copy: Option<String> = None;
             let mut boss_callout_to_copy: Option<String> = None;
             let mut dungeon_callout_to_copy: Option<String> = None;
-            let mut alert_to_dismiss: Option<DateTime<Local>> = None;
+            let mut alert_to_dismiss: Option<(DateTime<Local>, String, bool)> = None;
             let mut dm_reply_to_copy: Option<String> = None;
             let mut dm_view_chat: Option<String> = None;
             let mut warning_to_copy: Option<String> = None;
             let mut who_names_to_copy: Option<Vec<String>> = None;
             let mut callout_to_copy: Option<String> = None;
-            for entry in self.entries.iter() {
-                if !self.entry_passes_filter(entry) {
-                    continue;
+
+            if let Some(cache) = layout_cache.as_mut() {
+                let n = cache.visible_indices.len();
+                let mut y = 0.0_f32;
+                let mut first = n;
+                let mut top_spacer = 0.0_f32;
+                for i in 0..n {
+                    let h = cache.row_heights[i];
+                    if y + h >= viewport.min.y - 60.0 {
+                        first = i;
+                        top_spacer = y;
+                        break;
+                    }
+                    y += h;
                 }
-                match entry {
-                    FeedEntry::Loot(loot) => {
-                        // Reuse the Loot History card renderer in read-only mode
-                        // (no select checkbox, sprites non-clickable). The small
-                        // left bleed lines the card border up with the outlined
-                        // dungeon/boss rows above it.
-                        let record = loot.to_drop_record();
-                        crate::panels::loot::LootPanel::render_loot_card(
-                            ui,
-                            &record,
-                            sprite_renderer,
-                            shadcn,
-                            &get_label,
-                            &get_appearance,
-                            None,
-                            false,
-                            false,
-                            2.0,
-                        );
+                if top_spacer > 0.0 {
+                    ui.add_space(top_spacer);
+                }
+                let mut cur_y = top_spacer;
+                let mut last_rendered = first;
+                for i in first..n {
+                    if cur_y > viewport.max.y + 60.0 {
+                        break;
                     }
-                    FeedEntry::BossCall(boss) => {
-                        if self.render_boss_entry(ui, boss, sprite_renderer) {
-                            let body = self.build_event_body(boss);
-                            boss_callout_to_copy = Some(self.assemble_callout(
-                                &body,
-                                boss.server_name.as_deref(),
-                                boss.realm_name.as_deref(),
-                                self.event_join_position,
-                            ));
+                    let entry_idx = cache.visible_indices[i];
+                    let start_y = ui.cursor().top();
+                    if let Some(entry) = self.entries.get(entry_idx) {
+                        match entry {
+                            FeedEntry::Loot(loot) => {
+                                crate::panels::loot::LootPanel::render_loot_card(
+                                    ui,
+                                    &loot.record,
+                                    sprite_renderer,
+                                    shadcn,
+                                    &get_label,
+                                    &get_appearance,
+                                    None,
+                                    false,
+                                    false,
+                                    2.0,
+                                );
+                            }
+                            FeedEntry::BossCall(boss) => {
+                                if self.render_boss_entry(ui, boss, sprite_renderer) {
+                                    let body = self.build_event_body(boss);
+                                    boss_callout_to_copy = Some(self.assemble_callout(
+                                        &body,
+                                        boss.server_name.as_deref(),
+                                        boss.realm_name.as_deref(),
+                                        self.event_join_position,
+                                    ));
+                                }
+                            }
+                            FeedEntry::KickAlert(alert) => {
+                                let (name, dismiss) = self.render_kick_alert(ui, alert, shadcn);
+                                if let Some(n) = name {
+                                    name_to_copy = Some(n);
+                                }
+                                if dismiss {
+                                    alert_to_dismiss =
+                                        Some((alert.timestamp, alert.player_name.clone(), false));
+                                }
+                            }
+                            FeedEntry::WatchAlert(alert) => {
+                                if self.render_watch_alert(ui, alert, shadcn) {
+                                    alert_to_dismiss =
+                                        Some((alert.timestamp, alert.player_name.clone(), true));
+                                }
+                            }
+                            FeedEntry::Dungeon(dungeon) => {
+                                if let Some(callout) =
+                                    self.render_dungeon_entry(ui, dungeon, sprite_renderer, now)
+                                {
+                                    dungeon_callout_to_copy = Some(callout);
+                                }
+                            }
+                            FeedEntry::DustFull(dust) => {
+                                self.render_dust_full_entry(ui, dust, sprite_renderer);
+                            }
+                            FeedEntry::Exaltation(exalt) => {
+                                self.render_exaltation_entry(ui, exalt, sprite_renderer);
+                            }
+                            FeedEntry::DirectMessage(dm) => {
+                                let action = self.render_dm_entry(ui, dm, sprite_renderer);
+                                match action {
+                                    DmAction::CopyReply(name) => dm_reply_to_copy = Some(name),
+                                    DmAction::ViewChat(name) => dm_view_chat = Some(name),
+                                    DmAction::None => {}
+                                }
+                            }
+                            FeedEntry::Warning(warning) => {
+                                if self.render_warning_entry(ui, warning) {
+                                    warning_to_copy = Some(warning.text.clone());
+                                }
+                            }
+                            FeedEntry::WhoRoster(roster) => {
+                                if self.render_who_roster_entry(ui, roster) {
+                                    who_names_to_copy = Some(roster.names.clone());
+                                }
+                            }
+                            FeedEntry::KeyPop(keypop) => {
+                                if self.render_key_pop_entry(ui, keypop, sprite_renderer) {
+                                    callout_to_copy = keypop.callout(&self.key_pop_thanks);
+                                }
+                            }
+                            FeedEntry::AreaUnlock(unlock) => {
+                                if self.render_area_unlock_entry(ui, unlock, sprite_renderer) {
+                                    callout_to_copy = self.area_unlock_callout(unlock);
+                                }
+                            }
                         }
                     }
-                    FeedEntry::KickAlert(alert) => {
-                        let (name, dismiss) = self.render_kick_alert(ui, alert, shadcn);
-                        if let Some(n) = name {
-                            name_to_copy = Some(n);
-                        }
-                        if dismiss {
-                            alert_to_dismiss = Some(alert.timestamp);
+                    let actual_step = (ui.cursor().top() - start_y).max(item_spacing_y);
+                    if (actual_step - cache.row_heights[i]).abs() > 0.5 {
+                        cache.row_heights[i] = actual_step;
+                        if let Some(&id) = self.entry_ids.get(entry_idx) {
+                            self.measured_heights.insert(id, actual_step);
                         }
                     }
-                    FeedEntry::Dungeon(dungeon) => {
-                        if let Some(callout) =
-                            self.render_dungeon_entry(ui, dungeon, sprite_renderer, now)
-                        {
-                            dungeon_callout_to_copy = Some(callout);
-                        }
-                    }
-                    FeedEntry::DustFull(dust) => {
-                        self.render_dust_full_entry(ui, dust, sprite_renderer);
-                    }
-                    FeedEntry::DirectMessage(dm) => {
-                        let action = self.render_dm_entry(ui, dm, sprite_renderer);
-                        match action {
-                            DmAction::CopyReply(name) => dm_reply_to_copy = Some(name),
-                            DmAction::ViewChat(name) => dm_view_chat = Some(name),
-                            DmAction::None => {}
-                        }
-                    }
-                    FeedEntry::Warning(warning) => {
-                        if self.render_warning_entry(ui, warning) {
-                            warning_to_copy = Some(warning.text.clone());
-                        }
-                    }
-                    FeedEntry::WhoRoster(roster) => {
-                        if self.render_who_roster_entry(ui, roster) {
-                            who_names_to_copy = Some(roster.names.clone());
-                        }
-                    }
-                    FeedEntry::KeyPop(keypop) => {
-                        if self.render_key_pop_entry(ui, keypop, sprite_renderer) {
-                            callout_to_copy = keypop.callout();
-                        }
-                    }
-                    FeedEntry::AreaUnlock(unlock) => {
-                        if self.render_area_unlock_entry(ui, unlock, sprite_renderer) {
-                            callout_to_copy = Some(unlock.callout());
-                        }
+                    cur_y += actual_step;
+                    last_rendered = i + 1;
+                }
+                if last_rendered < n {
+                    let bottom_spacer: f32 = cache.row_heights[last_rendered..n].iter().sum();
+                    if bottom_spacer > 0.0 {
+                        ui.add_space(bottom_spacer);
                     }
                 }
             }
@@ -3687,14 +4323,28 @@ impl LiveFeedPanel {
             }
 
             // Handle alert dismiss
-            if let Some(ts) = alert_to_dismiss {
-                self.entries.retain(|e| {
-                    if let FeedEntry::KickAlert(alert) = e {
-                        alert.timestamp != ts
+            if let Some((ts, name, is_watch)) = alert_to_dismiss {
+                let mut i = 0;
+                while i < self.entries.len() {
+                    let remove = match &self.entries[i] {
+                        FeedEntry::KickAlert(alert) if !is_watch => {
+                            alert.timestamp == ts && alert.player_name == name
+                        }
+                        FeedEntry::WatchAlert(alert) if is_watch => {
+                            alert.timestamp == ts && alert.player_name == name
+                        }
+                        _ => false,
+                    };
+                    if remove {
+                        self.entries.remove(i);
+                        if let Some(id) = self.entry_ids.remove(i) {
+                            self.measured_heights.remove(&id);
+                        }
                     } else {
-                        true
+                        i += 1;
                     }
-                });
+                }
+                self.entries_rev = self.entries_rev.wrapping_add(1);
             }
 
             // Handle DM reply copy (left click)
@@ -3710,6 +4360,7 @@ impl LiveFeedPanel {
                     .push(super::AppAction::ViewChatWith { sender: name });
             }
         });
+        self.layout_cache = layout_cache;
     }
 
     fn callout_row_clicked(ui: &Ui, response: &egui::Response, active: bool) -> bool {
@@ -3880,7 +4531,7 @@ impl LiveFeedPanel {
                 egui::FontId::monospace(12.0),
                 if dimmed { expired_grey } else { Color32::GRAY },
             );
-            if !stopped {
+            if !stopped && ui.is_rect_visible(row_rect) {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_secs(1));
             }
@@ -4044,6 +4695,56 @@ impl LiveFeedPanel {
         (name_to_copy, dismiss)
     }
 
+    /// Render a watchlist alert entry. Returns `true` if dismissed.
+    fn render_watch_alert(&self, ui: &mut Ui, alert: &WatchAlertEntry, shadcn: &Shadcn) -> bool {
+        let mut dismiss = false;
+
+        let alert_bg = Color32::from_rgb(75, 60, 18);
+        let alert_text_color = Color32::from_rgb(255, 210, 80);
+        let row_height = 32.0;
+
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_height),
+            egui::Sense::click(),
+        );
+
+        ui.painter().rect_filled(rect, 4.0, alert_bg);
+
+        let text_pos = egui::pos2(rect.left() + 10.0, rect.center().y);
+        let time_str = Self::format_timestamp(alert.timestamp);
+        ui.painter().text(
+            text_pos,
+            egui::Align2::LEFT_CENTER,
+            &time_str,
+            egui::FontId::monospace(12.0),
+            Color32::GRAY,
+        );
+
+        let alert_text = if alert.is_join_request {
+            format!("Watched player requesting to join: {}", alert.player_name)
+        } else {
+            format!("Watched player in party: {}", alert.player_name)
+        };
+        ui.painter().text(
+            egui::pos2(rect.left() + 80.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &alert_text,
+            egui::FontId::proportional(14.0),
+            alert_text_color,
+        );
+
+        response.context_menu(|ui| {
+            if shadcn.btn(ui, "Dismiss").clicked() {
+                dismiss = true;
+                ui.close();
+            }
+        });
+
+        ui.add_space(4.0);
+
+        dismiss
+    }
+
     /// Render a dust-full notification entry: red-outlined row with the dust
     /// sprite and an `<account> <type> dust is full!` message.
     fn render_dust_full_entry(
@@ -4104,6 +4805,108 @@ impl LiveFeedPanel {
             egui::FontId::proportional(14.0),
             red,
         );
+
+        ui.add_space(4.0);
+    }
+
+    /// Render an exaltation gain entry: banner for incremental progress, stat
+    /// potion + highlighted card for tier milestones (1/5..=5/5).
+    fn render_exaltation_entry(
+        &self,
+        ui: &mut Ui,
+        entry: &ExaltationEntry,
+        sprite_renderer: &mut SpriteRenderer,
+    ) {
+        use super::exalt_view::exalt_colors;
+
+        let (prefix, progress_text, delta_text, exalted) = entry.format_parts();
+        let (bg, outline) = if exalted {
+            (Color32::from_rgb(26, 46, 28), exalt_colors::GREEN)
+        } else if entry.is_milestone {
+            (
+                Color32::from_rgb(52, 44, 20),
+                Color32::from_rgb(225, 185, 70),
+            )
+        } else {
+            (Color32::TRANSPARENT, exalt_colors::BLUE)
+        };
+        let row_height = 32.0;
+
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_height),
+            egui::Sense::hover(),
+        );
+
+        ui.painter().rect_filled(rect, 4.0, bg);
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            4.0,
+            egui::Stroke::new(1.5_f32, outline),
+            egui::StrokeKind::Outside,
+        );
+
+        let cy = rect.center().y;
+
+        let time_str = Self::format_timestamp(entry.timestamp);
+        ui.painter().text(
+            egui::pos2(rect.left() + 10.0, cy),
+            egui::Align2::LEFT_CENTER,
+            &time_str,
+            egui::FontId::monospace(12.0),
+            Color32::GRAY,
+        );
+
+        let icon_size = 28.0;
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 76.0, cy - icon_size / 2.0),
+            egui::vec2(icon_size, icon_size),
+        );
+        let mut text_left = rect.left() + 80.0;
+        if sprite_renderer.draw_outlined_sprite_in_rect_tinted(
+            ui,
+            entry.icon_item_id(),
+            icon_rect,
+            Color32::WHITE,
+        ) {
+            text_left = icon_rect.right() + 8.0;
+        }
+
+        let font = egui::FontId::proportional(16.0);
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &format!("{prefix} "),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: Color32::WHITE,
+                ..Default::default()
+            },
+        );
+        job.append(
+            &format!("{progress_text} "),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: if exalted {
+                    exalt_colors::BLUE
+                } else {
+                    exalt_colors::GRAYTXT
+                },
+                ..Default::default()
+            },
+        );
+        job.append(
+            &delta_text,
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: exalt_colors::GREEN,
+                ..Default::default()
+            },
+        );
+        let galley = ui.painter().layout_job(job);
+        let text_pos = egui::pos2(text_left, cy - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, Color32::WHITE);
 
         ui.add_space(4.0);
     }
@@ -4730,9 +5533,10 @@ impl LiveFeedPanel {
         keypop: &KeyPopEntry,
         sprite_renderer: &mut SpriteRenderer,
     ) -> bool {
-        let row_height = 32.0;
-        // Self-opened keys have no one to thank, so the row is inert (no copy).
         let clickable = keypop.thankable;
+        // Self-opened keys have no one to thank, so the row is inert (no copy).
+        let callout = keypop.callout(&self.key_pop_thanks);
+        let row_height = 32.0;
 
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), row_height),
@@ -4808,21 +5612,56 @@ impl LiveFeedPanel {
 
         // "Opened by <player>".
         let opener_text = format!("Opened by {}", keypop.opener);
-        ui.painter().text(
-            egui::pos2(text_left + name_width + 12.0, cy),
-            egui::Align2::LEFT_CENTER,
-            &opener_text,
+        let opener_galley = ui.painter().layout_no_wrap(
+            opener_text,
             egui::FontId::proportional(14.0),
             opener_color,
         );
+        let opener_width = opener_galley.size().x;
+        ui.painter().galley(
+            egui::pos2(
+                text_left + name_width + 12.0,
+                cy - opener_galley.size().y / 2.0,
+            ),
+            opener_galley,
+            opener_color,
+        );
 
-        if let Some(callout) = keypop.callout() {
+        if let Some(callout) = &callout {
+            // Right-aligned green preview, mirroring the dungeon/boss callouts.
+            let content_right = text_left + name_width + 12.0 + opener_width;
+            let preview_right = rect.right() - 10.0;
+            let avail = (preview_right - content_right - 20.0).max(0.0);
+            if avail > 24.0 {
+                let preview = Self::ellipsize_to_width(&format!("\u{1F4CB} {callout}"), avail);
+                ui.painter().text(
+                    egui::pos2(preview_right, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    preview,
+                    egui::FontId::monospace(12.0),
+                    CALLOUT_PREVIEW_COLOR,
+                );
+            }
             response
                 .clone()
                 .hover_tip(format!("Click to copy: {}", callout));
         }
         ui.add_space(4.0);
         clickable && response.clicked()
+    }
+
+    /// Truncate `text` to fit `width` at the 12 px monospace preview size,
+    /// appending an ellipsis when it had to be cut.
+    fn ellipsize_to_width(text: &str, width: f32) -> String {
+        const CHAR_WIDTH: f32 = 7.2;
+        let max_chars = (width / CHAR_WIDTH).floor().max(0.0) as usize;
+        if text.chars().count() <= max_chars {
+            return text.to_string();
+        }
+        let keep = max_chars.saturating_sub(1);
+        let mut out: String = text.chars().take(keep).collect();
+        out.push('…');
+        out
     }
 
     /// Render a special area-unlock entry: for each contribution draw the popped
@@ -4836,7 +5675,8 @@ impl LiveFeedPanel {
         unlock: &AreaUnlockEntry,
         sprite_renderer: &mut SpriteRenderer,
     ) -> bool {
-        let clickable = unlock.has_callout();
+        let callout = self.area_unlock_callout(unlock);
+        let clickable = unlock.has_thanks();
         let row_height = 32.0;
 
         let sense = if clickable {
@@ -4863,10 +5703,6 @@ impl LiveFeedPanel {
                     Color32::from_rgba_unmultiplied(230, 190, 90, 16),
                 );
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if ui.is_rect_visible(rect) {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(200));
             }
         }
 
@@ -4935,10 +5771,23 @@ impl LiveFeedPanel {
             x += popper_w + 14.0;
         }
 
-        if clickable {
+        if let Some(callout) = &callout {
+            // Right-aligned green preview, mirroring the dungeon/boss callouts.
+            let preview_right = rect.right() - 10.0;
+            let avail = (preview_right - x - 20.0).max(0.0);
+            if avail > 24.0 {
+                let preview = Self::ellipsize_to_width(&format!("\u{1F4CB} {callout}"), avail);
+                ui.painter().text(
+                    egui::pos2(preview_right, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    preview,
+                    egui::FontId::monospace(12.0),
+                    CALLOUT_PREVIEW_COLOR,
+                );
+            }
             response
                 .clone()
-                .hover_tip(format!("Click to copy: {}", unlock.callout()));
+                .hover_tip(format!("Click to copy: {}", callout));
         }
         ui.add_space(4.0);
         clickable && response.clicked()
@@ -5055,12 +5904,22 @@ impl LiveFeedPanel {
 
         // Keep the countdown ticking even when not capturing, but only for rows
         // that are actually on screen so off-screen entries don't force repaints.
-        // Also keep repainting while the run timer is still live, so it ticks up
-        // even after the join window has expired.
+        // During the 30s join countdown pie, keep 100ms for smooth pie updates;
+        // once expired, only the whole-second run timer ticks, so sleep until
+        // the next whole-second boundary (cuts repaints by ~10x during runs).
         let timer_running = dungeon.frozen_elapsed_ms.is_none();
-        if (!expired || timer_running) && ui.is_rect_visible(rect) {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
+        if ui.is_rect_visible(rect) {
+            if !expired {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            } else if timer_running {
+                let run_elapsed = dungeon.run_elapsed(now);
+                let rem_ms = 1000u64.saturating_sub(u64::from(run_elapsed.subsec_millis()));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(
+                        rem_ms.clamp(16, 1000),
+                    ));
+            }
         }
 
         let clicked = Self::callout_row_clicked(ui, &response, callout_active);
@@ -5229,21 +6088,40 @@ impl LiveFeedPanel {
         let mut timer_right = content_right;
         if callout_active {
             if let Some(body) = &dungeon.callout {
-                let callout_rect = ui.painter().text(
-                    egui::pos2(content_right, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    format!(
-                        "📋 {}",
-                        self.assemble_callout(
-                            body,
-                            dungeon.server_name.as_deref(),
-                            dungeon.realm_name.as_deref(),
-                            self.dungeon_join_position
-                        )
-                    ),
-                    egui::FontId::monospace(12.0),
-                    callout_color,
+                let callout = self.assemble_callout(
+                    body,
+                    dungeon.server_name.as_deref(),
+                    dungeon.realm_name.as_deref(),
+                    self.dungeon_join_position,
                 );
+                let callout_rect = if emotes::has_emote_codes(&callout) {
+                    let catalog = emotes::emote_catalog();
+                    emotes::draw_callout_text_right_aligned(
+                        ui,
+                        sprite_renderer,
+                        egui::Id::new((
+                            "lf_callout",
+                            dungeon.timestamp.timestamp_micros(),
+                            &dungeon.dungeon_name,
+                        )),
+                        content_right,
+                        rect.center().y,
+                        "📋 ",
+                        &callout,
+                        callout_color,
+                        egui::FontId::monospace(12.0),
+                        &catalog,
+                        &self.owned_wardrobe_ids,
+                    )
+                } else {
+                    ui.painter().text(
+                        egui::pos2(content_right, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("📋 {}", callout),
+                        egui::FontId::monospace(12.0),
+                        callout_color,
+                    )
+                };
                 timer_right = callout_rect.left() - 12.0;
             }
         }
@@ -5582,6 +6460,7 @@ impl Panel for LiveFeedPanel {
         self.awaiting_first_map = !self.has_captured_connection;
         let labels = ctx.labels;
         let account_data = ctx.account_data;
+        self.owned_wardrobe_ids = std::sync::Arc::clone(&account_data.owned_wardrobe_ids);
         let get_label = |char_id: i32| -> Option<String> { labels.get(&char_id).cloned() };
         let get_appearance = |char_id: i32| -> Option<(i32, u32, u32)> {
             crate::panels::character_appearance(account_data, char_id)
@@ -6233,6 +7112,7 @@ fn draw_chain_link(ui: &mut Ui, dim: bool) {
 mod tests {
     use super::*;
     use realmhound_core::settings::NexusMarker;
+    use realmhound_core::thanks::AreaUnlockKind;
 
     fn combined_variant(
         mark_id: i32,
@@ -6240,6 +7120,50 @@ mod tests {
         dungeon_runs: i32,
     ) -> crate::panels::taskbar::CombinedVariant {
         combined_variant_marks(&[(mark_id, mark_count)], dungeon_runs)
+    }
+
+    #[test]
+    fn exaltation_entry_formats_progress_and_exalted_and_respects_filter() {
+        use realmhound_core::api::ExaltationStat;
+        use realmhound_core::loot::class_ids;
+
+        let in_progress =
+            ExaltationEntry::new(class_ids::PALADIN, ExaltationStat::Wisdom, 38, 1, false);
+        assert_eq!(
+            in_progress.format_summary(),
+            "Paladin: WIS progress 3/5 8/20 (+1)"
+        );
+        assert_eq!(
+            in_progress.icon_item_id(),
+            ExaltationStat::Wisdom.banner_item_id()
+        );
+
+        let milestone =
+            ExaltationEntry::new(class_ids::PALADIN, ExaltationStat::Wisdom, 50, 1, true);
+        assert_eq!(
+            milestone.format_summary(),
+            "Paladin: WIS increased! 4/5 0/25 (+1)"
+        );
+        assert_eq!(
+            milestone.icon_item_id(),
+            ExaltationStat::Wisdom.potion_item_id()
+        );
+
+        let maxed = ExaltationEntry::new(class_ids::PALADIN, ExaltationStat::Wisdom, 75, 1, true);
+        assert_eq!(
+            maxed.format_summary(),
+            "Paladin: WIS increased! 5/5 EXALTED (+1)"
+        );
+        assert_eq!(
+            maxed.icon_item_id(),
+            ExaltationStat::Wisdom.potion_item_id()
+        );
+
+        let mut panel = LiveFeedPanel::new();
+        let entry = FeedEntry::Exaltation(in_progress);
+        assert!(panel.entry_passes_filter(&entry));
+        panel.show_exaltations = false;
+        assert!(!panel.entry_passes_filter(&entry));
     }
 
     fn combined_variant_marks(
@@ -6427,8 +7351,117 @@ mod tests {
         assert_eq!(entry.dungeon_name, "Snake Pit");
         assert_eq!(entry.key_id, 1234);
         assert_eq!(
-            entry.callout(),
+            entry.callout(&panel.key_pop_thanks),
             Some("Thanks Alice for the key!".to_string())
+        );
+    }
+
+    fn newest_area_unlock(panel: &LiveFeedPanel) -> &AreaUnlockEntry {
+        panel
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                FeedEntry::AreaUnlock(unlock) => Some(unlock),
+                _ => None,
+            })
+            .expect("area unlock entry present")
+    }
+
+    #[test]
+    fn key_pop_uses_the_custom_thanks_template() {
+        let mut panel = LiveFeedPanel::new();
+        panel.key_pop_thanks = "Ty [Name]!".to_string();
+        panel.push_key_pop(1234, "Snake Pit".to_string(), "Alice".to_string(), true);
+        let entry = panel
+            .entries
+            .iter()
+            .find_map(|e| match e {
+                FeedEntry::KeyPop(k) => Some(k),
+                _ => None,
+            })
+            .expect("key pop entry present");
+        assert_eq!(
+            entry.callout(&panel.key_pop_thanks),
+            Some("Ty Alice!".to_string())
+        );
+    }
+
+    #[test]
+    fn area_unlock_uses_the_custom_thanks_templates() {
+        let mut panel = LiveFeedPanel::new();
+        panel.area_unlock_inc_thanks = "Cheers [Name]!".to_string();
+        panel.push_area_unlock(
+            "Wine Cellar unlocked".to_string(),
+            AreaUnlockKind::Inc,
+            vec![(1, "Alice".to_string())],
+            vec![(String::new(), "Alice".to_string())],
+        );
+        assert_eq!(
+            newest_area_unlock(&panel).callout(&panel.area_unlock_thanks()),
+            Some("Cheers Alice!".to_string())
+        );
+    }
+
+    #[test]
+    fn area_unlock_defaults_keep_the_shipped_messages() {
+        let mut panel = LiveFeedPanel::new();
+        panel.push_area_unlock(
+            "Sanctuary runes".to_string(),
+            AreaUnlockKind::Runes,
+            vec![(1, "Greenmun".to_string())],
+            vec![("sword".to_string(), "Greenmun".to_string())],
+        );
+        assert_eq!(
+            newest_area_unlock(&panel).callout(&panel.area_unlock_thanks()),
+            Some("Thanks Greenmun for the sword rune!".to_string())
+        );
+    }
+
+    #[test]
+    fn area_unlock_without_non_local_poppers_has_no_thanks() {
+        let mut panel = LiveFeedPanel::new();
+        panel.push_area_unlock(
+            "The Void unlocked".to_string(),
+            AreaUnlockKind::Vial,
+            vec![(1, "Lovens".to_string())],
+            Vec::new(),
+        );
+        let unlock = newest_area_unlock(&panel);
+        assert!(!unlock.has_thanks());
+        assert_eq!(unlock.callout(&panel.area_unlock_thanks()), None);
+    }
+
+    #[test]
+    fn recovered_area_unlock_uses_current_templates_without_replaying() {
+        use crate::processing::contract::{LiveEventEntry, LiveEventView, LiveEventWindow};
+
+        let mut panel = LiveFeedPanel::new();
+        panel.area_unlock_inc_thanks = "Cheers [Name]!".to_string();
+        let window = LiveEventWindow {
+            events: vec![LiveEventEntry {
+                seq: 1,
+                at: chrono::Utc::now(),
+                event: LiveEventView::AreaUnlock {
+                    title: "Wine Cellar unlocked".to_string(),
+                    kind: AreaUnlockKind::Inc,
+                    contributions: vec![(1, "Alice".to_string())],
+                    thanks: vec![(String::new(), "Alice".to_string())],
+                },
+            }],
+            dropped_before_seq: 0,
+            rev: 1,
+        };
+        panel.recover_live_events(&window);
+        assert_eq!(
+            panel.area_unlock_callout(newest_area_unlock(&panel)),
+            Some("Cheers Alice!".to_string())
+        );
+        panel.area_unlock_inc_thanks = "Ty [Name]!".to_string();
+        panel.recover_live_events(&window);
+        assert_eq!(panel.entries.len(), 1);
+        assert_eq!(
+            panel.area_unlock_callout(newest_area_unlock(&panel)),
+            Some("Ty Alice!".to_string())
         );
     }
 
@@ -6726,6 +7759,7 @@ mod tests {
         panel.realm_name = Some("Mesa".to_string());
         assert!(panel.push_boss_call(22128, "Beer God".to_string()));
         assert!(!panel.push_boss_call(22128, "Beer God".to_string()));
+        assert!(!panel.push_boss_call(22129, "Beer God".to_string()));
         assert_eq!(boss_call_count(&panel), 1);
         panel.apply_realm_discovery(DiscoveryEvent::CrystalMessage {
             object_id: Some(123),
@@ -7938,6 +8972,97 @@ mod tests {
     }
 
     #[test]
+    fn learned_event_mods_skip_the_first_natural_instance_then_clear() {
+        let _assets = crate::test_support::modifier_assets();
+        let mut panel = LiveFeedPanel::new();
+        panel.call_event_mods = false;
+
+        for seed in [1, 2, 3] {
+            panel.push_dungeon(seed, "Snake Pit", &["GENEROUS".to_string()], None);
+        }
+        assert_eq!(panel.learned_event_mods("Snake Pit"), ["GENEROUS"]);
+
+        // The event ends: the natural occurrence alongside a seasonal mod still
+        // omits the learned tag for this run.
+        panel.push_dungeon(
+            4,
+            "Snake Pit",
+            &["GENEROUS".to_string(), "KEYFAIRY".to_string()],
+            None,
+        );
+        assert_eq!(panel.learned_event_mods("Snake Pit"), ["GENEROUS"]);
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake keyf"));
+
+        // The next natural instance without the event mod resolves the tag.
+        panel.push_dungeon(5, "Snake Pit", &["KEYFAIRY".to_string()], None);
+        assert!(panel.learned_event_mods("Snake Pit").is_empty());
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake keyf"));
+
+        // A later event-mod run is called normally while relearning.
+        panel.push_dungeon(6, "Snake Pit", &["GENEROUS".to_string()], None);
+        assert!(panel.learned_event_mods("Snake Pit").is_empty());
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake generous"));
+    }
+
+    #[test]
+    fn learned_event_mods_recompute_when_run_count_changes() {
+        let _assets = crate::test_support::modifier_assets();
+        let mut settings = realmhound_core::settings::LiveFeedSettings {
+            call_event_mods: false,
+            learn_event_mods: true,
+            learn_event_mods_runs: 3,
+            ..Default::default()
+        };
+        let mut panel = LiveFeedPanel::new();
+        panel.apply_live_feed_settings(&settings);
+        for seed in [1, 2, 3] {
+            panel.push_dungeon(seed, "Snake Pit", &["GENEROUS".to_string()], None);
+        }
+        assert_eq!(panel.learned_event_mods("Snake Pit"), ["GENEROUS"]);
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake"));
+
+        // Raising the run requirement above the three observed runs immediately
+        // returns the mod to existing callouts.
+        settings.learn_event_mods_runs = 4;
+        panel.apply_live_feed_settings(&settings);
+        assert!(panel.learned_event_mods("Snake Pit").is_empty());
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake generous"));
+
+        // Lowering it back re-identifies the mod from the same history.
+        settings.learn_event_mods_runs = 2;
+        panel.apply_live_feed_settings(&settings);
+        assert_eq!(panel.learned_event_mods("Snake Pit"), ["GENEROUS"]);
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake"));
+    }
+
+    #[test]
+    fn learned_event_mods_expire_two_weeks_after_removal() {
+        let _assets = crate::test_support::modifier_assets();
+        let mut panel = LiveFeedPanel::new();
+        panel.call_event_mods = false;
+        let start = std::time::Instant::now();
+        panel.event_instant = Some(start);
+        for seed in [1, 2, 3] {
+            panel.push_dungeon(seed, "Snake Pit", &["GENEROUS".to_string()], None);
+        }
+        assert_eq!(panel.learned_event_mods("Snake Pit"), ["GENEROUS"]);
+
+        // No new dungeon data arrives for two weeks: the tag expires and the
+        // callout gets the mod back.
+        let later = start + EVENT_MOD_TAG_MAX_AGE + std::time::Duration::from_secs(1);
+        panel.event_instant = Some(later);
+        assert!(panel.learned_event_mods("Snake Pit").is_empty());
+        panel.recompute_dungeon_callouts();
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake generous"));
+
+        // A run after expiry is called normally instead of re-learning from the
+        // stale event history.
+        panel.push_dungeon(4, "Snake Pit", &["GENEROUS".to_string()], None);
+        assert!(panel.learned_event_mods("Snake Pit").is_empty());
+        assert_eq!(newest_callout(&panel).as_deref(), Some("snake generous"));
+    }
+
+    #[test]
     fn learned_event_mods_need_equal_tokens_across_runs() {
         let _assets = crate::test_support::modifier_assets();
         let mut panel = LiveFeedPanel::new();
@@ -8375,6 +9500,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_server_command_plain_realm_format() {
+        let (server, realm) = parse_server_command("USNorthWest Reverie").unwrap();
+        assert_eq!(server, "USNorthWest");
+        assert_eq!(realm.as_deref(), Some("Reverie"));
+        let (server, realm) = parse_server_command("EUWest Meridian").unwrap();
+        assert_eq!(server, "EUWest");
+        assert_eq!(realm.as_deref(), Some("Meridian"));
+    }
+
+    #[test]
+    fn parse_server_command_localized_json_location() {
+        let (server, realm) =
+            parse_server_command(r#"EUWest {"k":"NexusPortal.Horizon"}"#).unwrap();
+        assert_eq!(server, "EUWest");
+        assert_eq!(realm.as_deref(), Some("Horizon"));
+
+        let (server, realm) = parse_server_command(r#"EUWest {"k":"Nexus"}"#).unwrap();
+        assert_eq!(server, "EUWest");
+        assert_eq!(realm, None);
+    }
+
+    #[test]
     fn parse_server_command_nexus_has_no_realm() {
         let (server, realm) = parse_server_command("EUWest Nexus").unwrap();
         assert_eq!(server, "EUWest");
@@ -8395,6 +9542,9 @@ mod tests {
         assert!(parse_server_command("Hello there").is_none());
         assert!(parse_server_command("EUWest NexusPortal.").is_none());
         assert!(parse_server_command("EU-West Nexus").is_none());
+        assert!(parse_server_command("EUWest test").is_none());
+        assert!(parse_server_command("UnknownServer Reverie").is_none());
+        assert!(parse_server_command("USNorthWest").is_none());
     }
 
     #[test]
@@ -8469,6 +9619,31 @@ mod tests {
         let (server, realm) = parse_server_command_packet(&p).unwrap();
         assert_eq!(server, "EUWest");
         assert_eq!(realm.as_deref(), Some("Meridian"));
+    }
+
+    #[test]
+    fn server_command_packet_accepts_plain_realm_system_message() {
+        let p = text_packet("", -1, "", "USNorthWest Reverie");
+        let (server, realm) = parse_server_command_packet(&p).unwrap();
+        assert_eq!(server, "USNorthWest");
+        assert_eq!(realm.as_deref(), Some("Reverie"));
+    }
+
+    #[test]
+    fn server_command_packet_uses_clean_text_when_display_text_differs() {
+        let mut p = text_packet("", -1, "", "");
+        p.clean_text = "EUWest Meridian".into();
+        let (server, realm) = parse_server_command_packet(&p).unwrap();
+        assert_eq!(server, "EUWest");
+        assert_eq!(realm.as_deref(), Some("Meridian"));
+    }
+
+    #[test]
+    fn server_command_packet_accepts_localized_realm_reply() {
+        let p = text_packet("", -1, "", r#"EUWest {"k":"NexusPortal.Horizon"}"#);
+        let (server, realm) = parse_server_command_packet(&p).unwrap();
+        assert_eq!(server, "EUWest");
+        assert_eq!(realm.as_deref(), Some("Horizon"));
     }
 
     #[test]
@@ -8550,5 +9725,44 @@ mod tests {
             rev: 2,
         });
         assert_eq!(panel.entries.len(), 4, "seq 1 is not replayed");
+    }
+
+    #[test]
+    fn unmatched_modifiers_warn_once_per_unique_token_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("live_feed.log");
+        let output = std::fs::File::create(&log_path).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || output.try_clone().unwrap())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut panel = LiveFeedPanel::default();
+            let set_a = vec![
+                "UNMATCHED_MOD_ONE".to_string(),
+                "UNMATCHED_MOD_TWO".to_string(),
+            ];
+            let set_a_reordered = vec![
+                "UNMATCHED_MOD_TWO".to_string(),
+                "UNMATCHED_MOD_ONE".to_string(),
+            ];
+            let set_b = vec!["UNMATCHED_MOD_THREE".to_string()];
+
+            panel.push_dungeon(1, "Snake Pit", &set_a, None);
+            panel.push_dungeon(2, "Undead Lair", &set_a, None);
+            panel.push_dungeon(3, "Abyss of Demons", &set_a_reordered, None);
+            panel.push_dungeon(4, "Spider Den", &set_b, None);
+        });
+
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let warn_lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(warn_lines.len(), 2, "got: {logged}");
+        assert!(warn_lines[0].contains("WARN") && warn_lines[0].contains("[LIVE_FEED]"));
+        assert!(warn_lines[0].contains("UNMATCHED_MOD_ONE"));
+        assert!(warn_lines[1].contains("WARN") && warn_lines[1].contains("[LIVE_FEED]"));
+        assert!(warn_lines[1].contains("UNMATCHED_MOD_THREE"));
     }
 }

@@ -10,6 +10,7 @@ const JOBS: &[&str] = &[
     "local-nexus-v1",
     "stat-awards-v1",
     "close-calls-v1",
+    "history-cards-v1",
 ];
 
 pub(super) const PROGRESS_SCHEMA: &str = "
@@ -20,7 +21,9 @@ pub(super) const PROGRESS_SCHEMA: &str = "
         seed_cursor INTEGER NOT NULL DEFAULT -2147483649,
         time_cursor INTEGER NOT NULL DEFAULT -9223372036854775808,
         complete INTEGER NOT NULL DEFAULT 0,
-        text_cursor TEXT NOT NULL DEFAULT ''
+        text_cursor TEXT NOT NULL DEFAULT '',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT
     );
 ";
 
@@ -51,7 +54,8 @@ pub(super) const SCHEMA: &str = "
         char_id INTEGER NOT NULL,
         total INTEGER NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_fight_close_calls_char ON fight_close_calls(char_id);
+    CREATE INDEX IF NOT EXISTS idx_fight_close_calls_char
+        ON fight_close_calls(char_id, fight_id) WHERE total > 0;
     CREATE INDEX IF NOT EXISTS idx_stat_awards_char ON stat_awards(char_id);
     CREATE INDEX IF NOT EXISTS idx_fights_repair_order ON fights(map_seed, started_at, id);
     CREATE TRIGGER IF NOT EXISTS queue_inserted_stat_card AFTER INSERT ON fights BEGIN
@@ -128,7 +132,7 @@ impl CombatDatabase {
         self.conn.query_row(
             "SELECT COUNT(*)=3 FROM historical_repairs
              WHERE repair_id IN ('curated-loot-completion-v1',
-                 'asset-loot-completion-v1','ivory-completion-v1') AND complete=1",
+                 'asset-loot-completion-v1','ivory-completion-v1') AND complete!=0",
             [],
             |r| r.get(0),
         )
@@ -147,15 +151,17 @@ impl CombatDatabase {
         log: &mut MaintenanceLog,
     ) -> SqlResult<RepairBatch> {
         log.begin_batch("combat-maintenance");
+        let mut active_repair: Option<String> = None;
         let result = (|| {
             self.conn.busy_timeout(std::time::Duration::ZERO)?;
             self.conn
                 .execute_batch("SAVEPOINT historical_repair_batch")?;
-            if let Some(batch) = self.legacy_combat_repair_batch(log)? {
+            if let Some(batch) = self.legacy_combat_repair_batch(log, &mut active_repair)? {
                 return Ok(batch);
             }
             log.task("combat-maintenance");
-            let mut batch = self.historical_repair_batch_inner(loot_path, log)?;
+            let mut batch =
+                self.historical_repair_batch_inner(loot_path, log, &mut active_repair)?;
             log.task("death-reconciliation");
             batch.history_changed |= self.repair_remote_deaths()? > 0;
             if crate::assets::get_asset_manager().is_loaded() {
@@ -171,6 +177,12 @@ impl CombatDatabase {
                 batch.close_calls.extend(recovered.close_calls);
                 batch.pending |= recovered.pending;
             }
+            if self.history_cards_ready()? {
+                log.task("pending-history-cards");
+                let flushed = self.flush_pending_history_cards(BATCH_SIZE)?;
+                batch.history_changed |= flushed > 0;
+                batch.pending |= flushed >= BATCH_SIZE as usize;
+            }
             Ok(batch)
         })();
         let result = result.and_then(|batch| {
@@ -185,6 +197,14 @@ impl CombatDatabase {
                 tracing::error!("[COMBAT] Historical repair rollback failed: {rollback}");
             }
         }
+        if let Err(ref err) = result {
+            if !crate::compat::is_transient_sqlite_error(err) {
+                if let Some(repair_id) = active_repair.as_deref() {
+                    let _ = self.conn.busy_timeout(std::time::Duration::from_secs(5));
+                    self.record_historical_repair_failure(repair_id, &err.to_string());
+                }
+            }
+        }
         log.finish(&result);
         let timeout = self.conn.busy_timeout(std::time::Duration::from_secs(5));
         match (result, timeout) {
@@ -194,10 +214,42 @@ impl CombatDatabase {
         }
     }
 
+    fn record_historical_repair_failure(&self, repair_id: &str, error_msg: &str) {
+        let updated = self.conn.query_row(
+            "UPDATE historical_repairs
+             SET retry_count = retry_count + 1,
+                 last_error = ?2,
+                 complete = CASE
+                     WHEN retry_count + 1 >= ?3 THEN ?4
+                     ELSE complete
+                 END
+             WHERE repair_id = ?1 AND complete = 0
+             RETURNING retry_count, complete",
+            params![
+                repair_id,
+                error_msg,
+                crate::compat::MAX_REPAIR_RETRIES,
+                crate::compat::REPAIR_STATUS_ABANDONED,
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        );
+        if let Ok((retries, status)) = updated {
+            if status == crate::compat::REPAIR_STATUS_ABANDONED {
+                tracing::warn!(
+                    repair_id,
+                    retries,
+                    error = error_msg,
+                    "[COMPAT] Abandoning poison combat historical repair row after retry cap"
+                );
+            }
+        }
+    }
+
     fn historical_repair_batch_inner(
         &mut self,
         loot_path: Option<&Path>,
         log: &mut MaintenanceLog,
+        active_repair: &mut Option<String>,
     ) -> SqlResult<RepairBatch> {
         let cutoff: i64 =
             self.conn
@@ -238,7 +290,7 @@ impl CombatDatabase {
         }
         let mut deferred = false;
         for job in JOBS {
-            let progress: Option<(i64, i64, i64, i64, bool)> = self
+            let progress: Option<(i64, i64, i64, i64, i64)> = self
                 .conn
                 .query_row(
                     "SELECT cutoff, cursor, seed_cursor, time_cursor, complete
@@ -247,7 +299,7 @@ impl CombatDatabase {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((cutoff, cursor, seed, time, false)) = progress else {
+            let Some((cutoff, cursor, seed, time, 0)) = progress else {
                 if progress.is_none() {
                     log.deferred(job, "waiting for the paired Loot database");
                     deferred = true;
@@ -276,7 +328,27 @@ impl CombatDatabase {
                 cutoff,
                 cursor != 0 || seed != -2147483649 || time != i64::MIN,
             );
+            *active_repair = Some((*job).to_string());
             let (next, complete) = match *job {
+                "history-cards-v1" => {
+                    let text_cursor: String = self
+                        .conn
+                        .query_row(
+                            "SELECT text_cursor FROM historical_repairs WHERE repair_id=?1",
+                            params![job],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_default();
+                    let (next_cursor, next_seed, next_text, done) =
+                        self.backfill_history_cards_batch(cursor, seed, &text_cursor, 256)?;
+                    self.conn.execute(
+                        "UPDATE historical_repairs
+                         SET seed_cursor=?2, text_cursor=?3
+                         WHERE repair_id=?1",
+                        params![job, next_seed, next_text],
+                    )?;
+                    (next_cursor, done)
+                }
                 "encounter-grouping-v1" => {
                     let (next, complete, seed, time, changed) =
                         self.repair_encounter_groups(cutoff, cursor, seed, time)?;
@@ -438,13 +510,30 @@ impl CombatDatabase {
             "DELETE FROM historical_repair_groups WHERE rowid IN
              (SELECT rowid FROM historical_repair_groups LIMIT ?1)
              AND EXISTS(SELECT 1 FROM historical_repairs
-                        WHERE repair_id='encounter-grouping-v1' AND complete=1)",
+                        WHERE repair_id='encounter-grouping-v1' AND complete!=0)",
             params![BATCH_SIZE],
         )?;
         if deleted > 0 {
             log.start("encounter-grouping-cleanup", 0, 0, false);
         } else {
             log.complete("encounter-grouping-cleanup", 0);
+        }
+        if !deferred {
+            let unknown: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT repair_id FROM historical_repairs
+                     WHERE complete = 0 AND repair_id != 'live-loot-proofs-v1'
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(unknown_id) = unknown {
+                tracing::error!("[COMBAT] Unrecognized historical repair: {unknown_id}");
+                *active_repair = Some(unknown_id);
+                return Err(rusqlite::Error::InvalidQuery);
+            }
         }
         Ok(RepairBatch {
             pending: deferred,
@@ -456,7 +545,36 @@ impl CombatDatabase {
         let loot = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         // Maintenance yields rather than blocking the packet worker on a lock.
         loot.busy_timeout(std::time::Duration::ZERO)?;
+        loot.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;",
+        )?;
         Ok(loot)
+    }
+
+    fn cached_loot_reader(&mut self, path: &Path) -> SqlResult<&Connection> {
+        let needs_open = match &self.loot_reader {
+            Some((cached_path, _)) => cached_path != path,
+            None => true,
+        };
+        if needs_open {
+            let conn = Self::repair_loot_reader(path)?;
+            self.loot_reader = Some((path.to_path_buf(), conn));
+        }
+        Ok(&self.loot_reader.as_ref().unwrap().1)
+    }
+
+    fn cached_boss_mark_ids_json(&mut self) -> SqlResult<String> {
+        if let Some(json) = &self.boss_mark_ids_json {
+            return Ok(json.clone());
+        }
+        let marks = crate::assets::get_asset_manager().boss_mark_item_ids();
+        let json = serde_json::to_string(&marks)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        if crate::assets::get_asset_manager().is_loaded() {
+            self.boss_mark_ids_json = Some(json.clone());
+        }
+        Ok(json)
     }
 
     fn apply_stored_loot_proof(
@@ -496,27 +614,28 @@ impl CombatDatabase {
             )
             .optional()?;
         if let (Some(cursor), Some(path)) = (cursor, path.filter(|p| p.exists())) {
-            let loot = Self::repair_loot_reader(path)?;
-            let marks = crate::assets::get_asset_manager().boss_mark_item_ids();
-            let marks = serde_json::to_string(&marks)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let mut stmt = loot.prepare(
-                "SELECT d.id, d.map_seed, d.mob_type, d.timestamp,
-                        EXISTS(SELECT 1 FROM loot_items i WHERE i.drop_id=d.id
-                               AND i.item_id IN (SELECT value FROM json_each(?2)))
-                 FROM loot_drops d WHERE d.id>?1 ORDER BY d.id LIMIT ?3",
-            )?;
-            let rows = stmt
-                .query_map(params![cursor, marks, BATCH_SIZE], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i32>(1)?,
-                        r.get::<_, i32>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, bool>(4)?,
-                    ))
-                })?
-                .collect::<SqlResult<Vec<_>>>()?;
+            let marks = self.cached_boss_mark_ids_json()?;
+            let rows = {
+                let loot = self.cached_loot_reader(path)?;
+                let mut stmt = loot.prepare(
+                    "SELECT d.id, d.map_seed, d.mob_type, d.timestamp,
+                            EXISTS(SELECT 1 FROM loot_items i WHERE i.drop_id=d.id
+                                   AND i.item_id IN (SELECT value FROM json_each(?2)))
+                     FROM loot_drops d WHERE d.id>?1 ORDER BY d.id LIMIT ?3",
+                )?;
+                let res = stmt
+                    .query_map(params![cursor, marks, BATCH_SIZE], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i32>(1)?,
+                            r.get::<_, i32>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, bool>(4)?,
+                        ))
+                    })?
+                    .collect::<SqlResult<Vec<_>>>()?;
+                res
+            };
             for &(_, seed, mob, time, mark) in &rows {
                 if seed == 0 || mob <= 0 {
                     continue;
@@ -653,12 +772,15 @@ impl CombatDatabase {
         Ok((next.0, complete, next.1, next.2, changed))
     }
 
-    fn close_call_ledger_totals(&self, chars: &HashSet<i32>) -> SqlResult<HashMap<i32, i64>> {
+    pub(super) fn close_call_ledger_totals(
+        &self,
+        chars: &HashSet<i32>,
+    ) -> SqlResult<HashMap<i32, i64>> {
         let mut totals = HashMap::new();
         for &char_id in chars {
             if char_id != 0 {
                 let total = self.conn.query_row(
-                    "SELECT COALESCE(SUM(total), 0) FROM fight_close_calls WHERE char_id=?1",
+                    "SELECT COALESCE(SUM(total), 0) FROM fight_close_calls WHERE char_id=?1 AND total > 0",
                     params![char_id],
                     |r| r.get(0),
                 )?;

@@ -275,9 +275,50 @@ enum QuestStatusTimer {
 }
 
 /// Space reserved on the right of a card for the Hide button, the (always
-/// reserved) compass slot, and a gap -- the right boundary the card grid must
-/// end before, so cards with and without a compass still align.
-const TIMER_PILL_RIGHT_RESERVE: f32 = 77.0;
+/// reserved) compass + "Find items" button slots, and gaps -- the right
+/// boundary the card grid must end before, so cards align across sections.
+const TIMER_PILL_RIGHT_RESERVE: f32 = 164.0;
+
+/// True when `quest` is a mark quest (any Daily Quest Chest, or any quest whose
+/// requirements include a dungeon mark).
+fn is_mark_quest(quest: &QuestData) -> bool {
+    if QuestSection::for_quest(quest) == QuestSection::DailyChests {
+        return true;
+    }
+    let am = get_asset_manager();
+    quest.requirements.iter().any(|&id| {
+        am.object_name(id).is_some_and(|name| {
+            realmhound_core::assets::dungeon_for_mark_name(&name).is_some()
+                || name.to_ascii_lowercase().starts_with("mark of ")
+        })
+    })
+}
+
+/// True when the player owns at least one copy of any item required by `quest`
+/// (restricted to Seasonal storage when `seasonal_only` is true).
+fn quest_has_any_owned(
+    quest: &QuestData,
+    item_counts: &HashMap<i32, (u32, u32)>,
+    seasonal_only: bool,
+) -> bool {
+    quest.requirements.iter().any(|id| {
+        item_counts
+            .get(id)
+            .is_some_and(|&(s, r)| if seasonal_only { s > 0 } else { s > 0 || r > 0 })
+    })
+}
+
+/// Unique required item IDs for `quest`, preserving first-seen order.
+fn unique_requirement_ids(quest: &QuestData) -> Vec<i32> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for &id in &quest.requirements {
+        if id > 0 && seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
+}
 
 /// Whether a chest quest can be turned in right now: every required mark is
 /// fully collected on the Seasonal side, or fully on the Regular side.
@@ -536,15 +577,24 @@ impl QuestPanel {
 
     /// Build the Live Feed Taskbar tasks for the tracked Daily Quest Chests.
     /// Returns an empty list when the Taskbar is disabled. Mark progress follows
-    /// the "Prioritize seasonal mark progress" setting.
+    /// the "Prioritize seasonal mark progress" setting. Reuses `item_counts_memo`
+    /// keyed by `(inventory_epoch, quests_revision)` so the taskbar does not
+    /// perform a second full-inventory scan.
     pub fn taskbar_quest_tasks(
-        &self,
+        &mut self,
         account_data: &AccountData,
+        inventory_epoch: u64,
     ) -> Vec<crate::panels::taskbar::QuestTask> {
         if !self.taskbar.enabled {
             return Vec::new();
         }
-        let counts = Self::build_item_counts_cache(&self.quests, account_data);
+        let key = (inventory_epoch, self.quests_revision);
+        self.item_counts_memo.update(key, || {
+            Self::build_item_counts_cache(&self.quests, account_data)
+        });
+        let Some(counts) = self.item_counts_memo.get() else {
+            return Vec::new();
+        };
         self.quests
             .iter()
             .filter(|q| q.should_display())
@@ -583,12 +633,12 @@ impl QuestPanel {
         match realmhound_core::storage::load_json_at::<CachedQuests>(path) {
             Ok(realmhound_core::storage::LoadOutcome::Primary(cached))
             | Ok(realmhound_core::storage::LoadOutcome::RecoveredBackup(cached)) => {
-                tracing::info!("[QUEST_PANEL] Loaded cached quests");
+                tracing::debug!("[QUEST] Loaded cached quests");
                 Some(cached)
             }
             Ok(realmhound_core::storage::LoadOutcome::Missing) => None,
             Err(e) => {
-                tracing::debug!("[QUEST_PANEL] Failed to read quest cache: {}", e);
+                tracing::debug!("[QUEST] Failed to read quest cache: {}", e);
                 None
             }
         }
@@ -608,8 +658,8 @@ impl QuestPanel {
             &cached,
             realmhound_core::storage::BackupPolicy::Single,
         ) {
-            Ok(()) => tracing::debug!("[QUEST_PANEL] Saved quests to cache"),
-            Err(e) => tracing::warn!("[QUEST_PANEL] Failed to save cache: {}", e),
+            Ok(()) => tracing::debug!("[QUEST] Saved quests to cache"),
+            Err(e) => tracing::warn!("[QUEST] Failed to save cache: {}", e),
         }
     }
 
@@ -658,7 +708,7 @@ impl QuestPanel {
         // Save to cache
         self.save_cache();
 
-        tracing::info!("[QUEST_PANEL] Updated with {} quests", self.quests.len());
+        tracing::debug!("[QUEST] Updated with {} quests", self.quests.len());
     }
 
     /// Get quests that should be displayed (filters based on settings).
@@ -1119,11 +1169,12 @@ impl QuestPanel {
         let mut to_hide: Vec<String> = Vec::new();
         let mut to_unhide: Vec<String> = Vec::new();
         let mut toggle_track: Option<String> = None;
+        let mut find_in_treasury: Option<(Vec<i32>, bool)> = None;
         let collapsed = &self.collapsed;
         let disabled = &self.disabled;
         let taskbar = &self.taskbar;
 
-        let mut any_timer = false;
+        let mut next_timer_repaint_secs: Option<i64> = None;
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1160,6 +1211,18 @@ impl QuestPanel {
                             let text = if expired {
                                 "0h 0m".to_string()
                             } else {
+                                let rem = (exp - now).num_seconds();
+                                // Schedule the next repaint when the displayed
+                                // minute/hour string actually rolls over.
+                                let wait = if rem >= 86_400 {
+                                    (rem % 3_600).max(1)
+                                } else if rem >= 60 {
+                                    (rem % 60).max(1)
+                                } else {
+                                    rem.max(1)
+                                };
+                                next_timer_repaint_secs =
+                                    Some(next_timer_repaint_secs.map_or(wait, |cur| cur.min(wait)));
                                 format_remaining_short(exp, now)
                             };
                             if is_daily_reset_section(QuestSection::for_quest(quest)) {
@@ -1168,11 +1231,6 @@ impl QuestPanel {
                                 QuestStatusTimer::Ends { text, expired }
                             }
                         });
-                        // A live per-card timer keeps the panel repainting so
-                        // the countdown ticks.
-                        if card_timer.is_some() {
-                            any_timer = true;
-                        }
                         quest_card(
                             ui,
                             quest,
@@ -1187,6 +1245,8 @@ impl QuestPanel {
                             taskbar.enabled && *section == QuestSection::DailyChests,
                             taskbar.quest_tracked(&quest.id),
                             &mut toggle_track,
+                            taskbar.prioritize_seasonal_mark_progress && is_mark_quest(quest),
+                            &mut find_in_treasury,
                             card_timer,
                             daily_stale && is_daily_reset_section(QuestSection::for_quest(quest)),
                         );
@@ -1195,9 +1255,9 @@ impl QuestPanel {
                 }
             });
 
-        if any_timer {
+        if let Some(secs) = next_timer_repaint_secs {
             ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs(1));
+                .request_repaint_after(std::time::Duration::from_secs(secs as u64));
         }
 
         for id in collapse_toggles {
@@ -1232,6 +1292,12 @@ impl QuestPanel {
         }
         if taskbar_changed {
             actions.push(AppAction::SaveTaskbarSettings(self.taskbar.clone()));
+        }
+        if let Some((item_ids, seasonal_only)) = find_in_treasury {
+            actions.push(AppAction::ViewItemsInTreasury {
+                item_ids,
+                seasonal_only,
+            });
         }
         actions
     }
@@ -1832,6 +1898,8 @@ fn quest_card(
     show_compass: bool,
     tracked: bool,
     toggle_track: &mut Option<String>,
+    treasury_seasonal_only: bool,
+    find_in_treasury: &mut Option<(Vec<i32>, bool)>,
     timer: Option<QuestStatusTimer>,
     stale: bool,
 ) {
@@ -1993,10 +2061,11 @@ fn quest_card(
 
     // Compass toggle (left of Hide) to add/remove this daily-quest chest from
     // the Live Feed Taskbar.
+    let mut left_edge = btn_rect.left();
     if show_compass {
         let cs = 20.0;
         let comp_rect = egui::Rect::from_min_size(
-            egui::pos2(btn_rect.left() - 5.0 - cs, btn_rect.center().y - cs * 0.5),
+            egui::pos2(left_edge - 5.0 - cs, btn_rect.center().y - cs * 0.5),
             egui::vec2(cs, cs),
         );
         let r = crate::panels::missions::taskbar_compass_button(
@@ -2013,6 +2082,39 @@ fn quest_card(
         };
         if r.hover_tip(tip).clicked() {
             *toggle_track = Some(quest.id.clone());
+        }
+        left_edge = comp_rect.left();
+    }
+
+    // "Find items" button (left of Compass/Hide), shown whenever the player
+    // owns at least one copy of any required item (on Seasonal only when
+    // "Prioritize seasonal mark progress" applies to this mark quest).
+    if quest_has_any_owned(quest, item_counts, treasury_seasonal_only) {
+        let ready = !stale
+            && chest_completable_for_mode(
+                quest,
+                item_counts,
+                if treasury_seasonal_only {
+                    QuestChestHeaderMode::Seasonal
+                } else {
+                    QuestChestHeaderMode::Any
+                },
+            );
+        let r = treasury_find_button(
+            ui,
+            sr,
+            left_edge - 5.0,
+            btn_rect.center().y,
+            ui.id().with(("qtreasury", quest.id.as_str())),
+            ready,
+        );
+        let tip = if treasury_seasonal_only {
+            "Find required items in Treasury (Seasonal)"
+        } else {
+            "Find required items in Treasury"
+        };
+        if r.hover_tip(tip).clicked() {
+            *find_in_treasury = Some((unique_requirement_ids(quest), treasury_seasonal_only));
         }
     }
 
@@ -2063,6 +2165,96 @@ fn quest_card(
     ui.add_space(CARD_GAP);
 }
 
+/// Draw the "Find items" button right-aligned to `right_x` and vertically
+/// centred at `center_y`, pairing the crisp Treasury sprite with a short label.
+/// Gold-accented when all required items are ready to turn in; muted at rest
+/// and brightened on hover otherwise.
+fn treasury_find_button(
+    ui: &mut egui::Ui,
+    sr: &mut SpriteRenderer,
+    right_x: f32,
+    center_y: f32,
+    id: egui::Id,
+    ready: bool,
+) -> egui::Response {
+    const LABEL: &str = "Show items";
+    const ICON_SIZE: f32 = 16.0;
+    const PAD_X: f32 = 6.0;
+    const ICON_GAP: f32 = 4.0;
+    const HEIGHT: f32 = 20.0;
+
+    let font = egui::FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(LABEL.to_string(), font.clone(), Color32::WHITE);
+    let width = PAD_X + ICON_SIZE + ICON_GAP + galley.size().x + PAD_X;
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(right_x - width, center_y - HEIGHT * 0.5),
+        egui::vec2(width, HEIGHT),
+    );
+
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    let hovered = resp.hovered();
+    let gold = Color32::from_rgb(235, 205, 70);
+    let bg = if ready {
+        if hovered {
+            Color32::from_rgba_unmultiplied(92, 82, 28, 225)
+        } else {
+            Color32::from_rgba_unmultiplied(70, 62, 20, 205)
+        }
+    } else if hovered {
+        Color32::from_black_alpha(130)
+    } else {
+        Color32::from_black_alpha(80)
+    };
+    ui.painter().rect_filled(rect, 4.0, bg);
+
+    let tint = if ready || hovered {
+        Color32::WHITE
+    } else {
+        Color32::from_white_alpha(185)
+    };
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + PAD_X, rect.center().y - ICON_SIZE * 0.5),
+        egui::vec2(ICON_SIZE, ICON_SIZE),
+    );
+    if let crate::tab_icons::TabIconSprite::ObjectId(icon_id) =
+        crate::tab_icons::get_tab_icon(crate::panels::ActiveTab::Treasury)
+    {
+        sr.draw_sprite_in_rect_tinted(ui, icon_id, icon_rect, tint);
+    }
+
+    let text_color = if ready {
+        if hovered {
+            Color32::WHITE
+        } else {
+            gold
+        }
+    } else if hovered {
+        Color32::from_gray(235)
+    } else {
+        Color32::from_gray(175)
+    };
+    ui.painter().text(
+        egui::pos2(icon_rect.right() + ICON_GAP, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        LABEL,
+        font,
+        text_color,
+    );
+
+    let stroke = if ready {
+        egui::Stroke::new(1.5_f32, gold)
+    } else if hovered {
+        egui::Stroke::new(1.0_f32, Color32::from_gray(120))
+    } else {
+        egui::Stroke::new(1.0_f32, Color32::from_black_alpha(110))
+    };
+    ui.painter()
+        .rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Outcome of a section header interaction this frame.
 struct HeaderActions {
     toggle_collapse: bool,
@@ -2103,6 +2295,28 @@ fn section_header(
         );
     });
     acts
+}
+
+#[cfg(test)]
+impl QuestPanel {
+    pub(crate) fn bench_seed_expired_quest(&mut self) {
+        let past_exp = (chrono::Utc::now().timestamp() - 3600).to_string();
+        self.quests = vec![QuestData {
+            id: "bench_expired".to_string(),
+            name: "Expired Bench Quest".to_string(),
+            description: "Bench".to_string(),
+            expiration: past_exp,
+            category: 0,
+            unknown_int: 0,
+            requirements: vec![2600],
+            rewards: vec![2601],
+            completed: false,
+            item_of_choice: false,
+            repeatable: false,
+        }];
+        self.has_data = true;
+        self.quests_revision = self.quests_revision.wrapping_add(1);
+    }
 }
 
 impl Panel for QuestPanel {
@@ -2448,5 +2662,34 @@ mod tests {
     fn section_ids_are_stable_and_unique() {
         let ids: Vec<u8> = QuestSection::ALL.iter().map(|s| s.id()).collect();
         assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn quest_has_any_owned_checks_both_sides() {
+        let mut q = mk("Test", 0);
+        q.requirements = vec![100, 200, 100];
+
+        let empty = HashMap::new();
+        assert!(!quest_has_any_owned(&q, &empty, false));
+        assert!(!quest_has_any_owned(&q, &empty, true));
+
+        let zero = HashMap::from([(100, (0, 0)), (200, (0, 0))]);
+        assert!(!quest_has_any_owned(&q, &zero, false));
+        assert!(!quest_has_any_owned(&q, &zero, true));
+
+        let seasonal_only = HashMap::from([(200, (1, 0))]);
+        assert!(quest_has_any_owned(&q, &seasonal_only, false));
+        assert!(quest_has_any_owned(&q, &seasonal_only, true));
+
+        let regular_only = HashMap::from([(100, (0, 2))]);
+        assert!(quest_has_any_owned(&q, &regular_only, false));
+        assert!(!quest_has_any_owned(&q, &regular_only, true));
+    }
+
+    #[test]
+    fn unique_requirement_ids_deduplicates_and_preserves_order() {
+        let mut q = mk("Test", 0);
+        q.requirements = vec![300, 100, 300, 0, -1, 200, 100];
+        assert_eq!(unique_requirement_ids(&q), vec![300, 100, 200]);
     }
 }

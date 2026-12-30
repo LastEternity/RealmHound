@@ -274,6 +274,10 @@ pub static ALL_DUNGEONS: &[Dungeon] = &[
         get_count: |s| s.plagued_nest,
     },
     Dungeon {
+        name: "Primordial Cavern",
+        get_count: |s| s.primordial_cavern,
+    },
+    Dungeon {
         name: "Puppet Master's Encore",
         get_count: |s| s.puppet_masters_encore,
     },
@@ -1049,3 +1053,24 @@ pub static DUNGEON_COLLECTIONS: &[DungeonCollection] = &[
         fame_flat: 10000,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primordial_cavern_is_listed_and_tracked() {
+        let dungeon = ALL_DUNGEONS
+            .iter()
+            .find(|d| d.name == "Primordial Cavern")
+            .expect("Primordial Cavern in ALL_DUNGEONS");
+        let mut stats = DungeonStats::default();
+        stats.primordial_cavern = 7;
+        assert_eq!((dungeon.get_count)(&stats), 7);
+        assert!(dungeon_tracked("Primordial Cavern"));
+        assert!(dungeon_tracked("Fungal Cavern"));
+        assert!(get_dungeon_list(&stats)
+            .iter()
+            .any(|(name, count)| *name == "Primordial Cavern" && *count == 7));
+    }
+}

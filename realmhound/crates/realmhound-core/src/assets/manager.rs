@@ -17,7 +17,7 @@
 //! }
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -294,6 +294,7 @@ const CURATED_NON_BOSS_TYPES: &[i32] = &[
     34504, // Lethal Cure A (Effect) -- The Plague Doctor add, routed to the cure row
     34505, // Lethal Cure B (Effect) -- The Plague Doctor add, routed to the cure row
     34506, // Lethal Cure C (Effect) -- The Plague Doctor add, routed to the cure row
+    34520, // Jewel Angler -- Sunken Treasure add, routed to the aggregated Jewel Angler row
     34546, // World's Pearl -- World's Oyster add, routed to the pearl row
     34547, // World's Oyster Coral (Spawner) -- World's Oyster add, no labels
     34552, // Goblin Patriarch Villager ("Goblin Villager") -- Goblin Patriarch Adept Encounter minion, event-scaled HP, no labels
@@ -569,13 +570,20 @@ const MODIFIER_SPAWN_BOSS_TYPES: &[i32] = &[
     49743, // Black Blade Ozuchi (Syndicate Takeover IV)
 ];
 
+/// Seasonal Ice Sculpture event bosses that spawn after the dungeon's main
+/// boss is defeated: Easy in Adept dungeons (`0x9b94`) and Hard in Exaltation
+/// dungeons (`0x9bac`). Both share the DisplayId "Ice Sculpture" and must not
+/// headline the run.
+const ICE_SCULPTURE_EVENT_TYPES: &[i32] = &[0x9b94, 0x9bac];
+
 /// Whether `id` is an appended post-boss spawn (a Prismimic mirror half, an
-/// event Wanderer, Dimitus, or a Syndicate Takeover mercenary) that must not
-/// hijack a run's headline.
+/// event Wanderer, Dimitus, a Syndicate Takeover mercenary, or a seasonal Ice
+/// Sculpture) that must not hijack a run's headline.
 pub fn is_post_boss_bonus_type(id: i32) -> bool {
     PRISMIMIC_TYPES.contains(&id)
         || WANDERER_EVENT_TYPES.contains(&id)
         || MODIFIER_SPAWN_BOSS_TYPES.contains(&id)
+        || ICE_SCULPTURE_EVENT_TYPES.contains(&id)
 }
 
 /// Optional secondary bosses that share a dungeon with its true main boss and
@@ -906,19 +914,21 @@ const BOSS_LOOT_CORRELATION_GROUPS: &[&[i32]] = &[
 /// history. The UI then labels the encounter by whatever was actually detected
 /// most recently, and matches history under any variant name.
 const ENCOUNTER_RESKIN_GROUPS: &[&[i32]] = &[
-    &[3412, 22000],        // Grand Sphinx / Withered Sphinx
-    &[3417, 22009],        // Cube God / Calcium God
-    &[3414, 22003, 22006], // Skull Shrine / Pumpkin Shrine (+ "New Skull Shrine")
-    &[3639, 22042],        // Ghost Ship / The Flying Dutchman
-    &[3425, 22023],        // Hermit God / Reanimated Hermit God
-    &[3428, 22026],        // Hermit God Tentacle / Reanimated Hermit God Tentacle
-    &[28619, 22149],       // Jade Statue / Blue Oni
-    &[28618, 22150],       // Garnet Statue / Red Oni
-    &[3448, 46390],        // Stone Guardian (right) / Infested
-    &[3449, 46391],        // Stone Guardian (left) / Infested
-    &[8200, 46385],        // Janus the Doorwarden / Infested
-    &[5952, 45973],        // Oryx the Mad God 1 / Infested
-    &[2354, 28989],        // Oryx the Mad God 2 / Infested
+    &[3412, 22000],        // Grand Sphinx / Withered Sphinx / Jolly Sphinx
+    &[3417, 22009, 48027], // Cube God / Calcium God / Ice Cube God (+ Cube God Rework)
+    &[3414, 22003, 22006], // Skull Shrine / Pumpkin Shrine / Snow Shrine (+ "New Skull Shrine")
+    &[3639, 22042],        // Ghost Ship / The Flying Dutchman / Frozen Ship
+    &[3425, 22023],        // Hermit God / Reanimated Hermit God / Hat God
+    &[3428, 22026], // Hermit God Tentacle / Reanimated Hermit God Tentacle / Hat God Tentacle
+    &[3423, 22019], // Pentaract / Frostaract
+    &[45521, 21983], // Rock Dragon / Wrapped Dragon
+    &[28619, 22149], // Jade Statue / Blue Oni
+    &[28618, 22150], // Garnet Statue / Red Oni
+    &[3448, 46390], // Stone Guardian (right) / Infested
+    &[3449, 46391], // Stone Guardian (left) / Infested
+    &[8200, 46385], // Janus the Doorwarden / Infested
+    &[5952, 45973], // Oryx the Mad God 1 / Infested
+    &[2354, 28989], // Oryx the Mad God 2 / Infested
 ];
 
 /// Stable, season-independent names for the encounters in
@@ -932,12 +942,18 @@ const ENCOUNTER_RESKIN_GROUPS: &[&[i32]] = &[
 /// baked in for search only — they never change what is displayed (see
 /// [`encounter_display_variant`]).
 const ENCOUNTER_RESKIN_NAMES: &[&[&str]] = &[
-    &["Grand Sphinx", "Withered Sphinx"],
-    &["Cube God", "Calcium God"],
-    &["Skull Shrine", "Pumpkin Shrine"],
-    &["Ghost Ship", "The Flying Dutchman"],
-    &["Hermit God", "Reanimated Hermit God"],
-    &["Hermit God Tentacle", "Reanimated Hermit God Tentacle"],
+    &["Grand Sphinx", "Withered Sphinx", "Jolly Sphinx"],
+    &["Cube God", "Calcium God", "Ice Cube God"],
+    &["Skull Shrine", "Pumpkin Shrine", "Snow Shrine"],
+    &["Ghost Ship", "The Flying Dutchman", "Frozen Ship"],
+    &["Hermit God", "Reanimated Hermit God", "Hat God"],
+    &[
+        "Hermit God Tentacle",
+        "Reanimated Hermit God Tentacle",
+        "Hat God Tentacle",
+    ],
+    &["Pentaract", "Frostaract"],
+    &["Rock Dragon", "Wrapped Dragon"],
     &["Jade Statue", "Blue Oni"],
     &["Garnet Statue", "Red Oni"],
     &[
@@ -999,6 +1015,34 @@ pub fn encounter_display_variant(observed: impl IntoIterator<Item = (i32, i64)>)
         .into_iter()
         .max_by_key(|(_, recency)| *recency)
         .map(|(object_type, _)| object_type)
+}
+
+/// All known display names (classic, seasonal, and live asset names) for
+/// `object_type`'s reskin group. Returns just the live asset name if
+/// `object_type` is not part of a known reskin group.
+pub fn encounter_alias_names(object_type: i32) -> Vec<String> {
+    let manager = get_asset_manager();
+    let mut names: Vec<String> = Vec::new();
+    if let Some((group, stable)) = ENCOUNTER_RESKIN_GROUPS
+        .iter()
+        .copied()
+        .zip(ENCOUNTER_RESKIN_NAMES.iter().copied())
+        .find(|(group, _)| group.contains(&object_type))
+    {
+        for n in stable {
+            names.push((*n).to_string());
+        }
+        for id in group {
+            if let Some(name) = manager.object_name(*id) {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    names.push(name);
+                }
+            }
+        }
+    } else if let Some(name) = manager.object_name(object_type) {
+        names.push(name);
+    }
+    names
 }
 
 /// Display names of every reskin encounter one of whose variant names contains
@@ -1238,6 +1282,8 @@ const SPECIAL_BOSS_TYPES: &[i32] = &[
     38282, // Pitchfork Pete
     38283, // Sticky Fudgefoot
     38284, // Crackjaw Gregg
+    39828, // Ice Sculpture (Easy, seasonal post-boss)
+    39852, // Ice Sculpture (Hard, seasonal post-boss)
     42255, // The Hemomancer
     42371, // Jotunn
     44020, // The Glitch
@@ -1801,6 +1847,18 @@ const ENCOUNTERS: &[Encounter] = &[
             34599, // Dragon's Treasure
         ],
     },
+    // Sunken Treasure (Adept/Veteran Hero of Oryx realm mini-boss): the Treasure
+    // is the real boss; its Jewel Anglers are add-ons aggregated into one summary
+    // row inside its card and never form standalone cards.
+    Encounter {
+        id: "sunken_treasure",
+        display_name: "Sunken Treasure",
+        anchor_type: 34519, // Shipwreck Sunken Treasure
+        member_types: &[
+            34519, // Shipwreck Sunken Treasure (anchor)
+            34520, // Jewel Angler (summary representative)
+        ],
+    },
     // Assembled Giant: its Head, Body and Arm parts are shown as separate phase
     // rows in one card. The Body is the anchor -> the card is killed if the Body
     // was killed.
@@ -2350,6 +2408,16 @@ const AUX_TARGETS: &[(&[i32], AuxTarget)] = &[
             repr_type: 23961,
         },
     ),
+    // Sunken Treasure: every Jewel Angler is an add-on summed into one row
+    // inside the Sunken Treasure card.
+    (
+        &[34520],
+        AuxTarget {
+            category: "jewel_angler",
+            display_name: "Jewel Angler",
+            repr_type: 34520,
+        },
+    ),
 ];
 
 /// Classify a damaged object type as an aggregated summary target, if any.
@@ -2468,6 +2536,7 @@ const REALM_ENCOUNTERS: &[&str] = &[
     "pentaract",
     "assembled_giant",
     "slumbering_dragon",
+    "sunken_treasure",
     "animal_merchant",
     "hornets_nest",
     "legion_missionary",
@@ -2585,6 +2654,30 @@ pub fn encounter_ids_matching_name(text: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// Immutable snapshot of all loaded asset tables.
+///
+/// Stored behind a single `RwLock<Option<LoadedAssets>>` on [`AssetManager`] so
+/// every steady-state lookup acquires one read lock (eliminating the old
+/// `initialized.read()` + per-table `RwLock::read()` double-lock and any
+/// cross-table lock-ordering hazards) and reloads swap all tables atomically.
+#[derive(Debug)]
+struct LoadedAssets {
+    /// True when the full asset pack (including `ObjectID.list`) loaded.
+    /// Partial loads (e.g. unit tests providing only `mods.xml`) still populate
+    /// optional tables while keeping `complete = false` so `is_loaded()` stays
+    /// false and `try_load()` retries after `FAILED_LOAD_RETRY`.
+    complete: bool,
+    objects: Option<ObjectList>,
+    tiles: Option<TileList>,
+    sprites: Option<SpriteAtlas>,
+    enchantments: Option<EnchantmentList>,
+    modifiers: Option<ModifierTable>,
+    dungeon_data: DungeonData,
+    dungeon_categories: std::sync::OnceLock<std::sync::Arc<Vec<DungeonCategory>>>,
+    categorizer: std::sync::OnceLock<std::sync::Arc<ItemCategorizer>>,
+    portal_lookup_cache: RwLock<HashMap<String, Option<i32>>>,
+}
+
 /// Asset manager for RotMG game assets.
 ///
 /// Provides lazy-loaded, cached access to:
@@ -2596,22 +2689,8 @@ pub fn encounter_ids_matching_name(text: &str) -> Vec<&'static str> {
 pub struct AssetManager {
     /// Base directory for asset files
     assets_dir: RwLock<Option<PathBuf>>,
-    /// Object list (lazy loaded)
-    objects: RwLock<Option<ObjectList>>,
-    /// Tile list (lazy loaded)
-    tiles: RwLock<Option<TileList>>,
-    /// Sprite atlas (lazy loaded)
-    sprites: RwLock<Option<SpriteAtlas>>,
-    /// Enchantment list (lazy loaded)
-    enchantments: RwLock<Option<EnchantmentList>>,
-    /// Dungeon modifier table from mods.xml (lazy loaded)
-    modifiers: RwLock<Option<ModifierTable>>,
-    /// Dungeon difficulty + item-dungeon mapping (lazy loaded)
-    dungeon_data: RwLock<Option<DungeonData>>,
-    /// Forge/tooltip categories derived from `collectionIcon` (lazy, cached)
-    dungeon_categories: RwLock<Option<std::sync::Arc<Vec<DungeonCategory>>>>,
-    /// Whether assets have been initialized
-    initialized: RwLock<bool>,
+    /// Unified immutable snapshot of all loaded asset tables.
+    loaded: RwLock<Option<LoadedAssets>>,
     /// Error from last load attempt
     last_error: RwLock<Option<String>>,
     load_lock: Mutex<()>,
@@ -2649,9 +2728,17 @@ fn merge_equipment_xml_files(list: &mut ObjectList, assets_dir: &Path) -> usize 
         match list.merge_equipment_xml(&path) {
             Ok(count) => {
                 merged += count;
-                tracing::info!("Merged equipment data for {} items from {:?}", count, path);
+                tracing::debug!(
+                    "[ASSETS] Merged equipment data for {} items from {}",
+                    count,
+                    crate::logging::redact_path(&path)
+                );
             }
-            Err(e) => tracing::warn!("Failed to merge equipment XML {:?}: {}", path, e),
+            Err(e) => tracing::warn!(
+                "[ASSETS] Failed to merge equipment XML {}: {}",
+                crate::logging::redact_path(&path),
+                e
+            ),
         }
     }
     merged
@@ -2662,14 +2749,7 @@ impl AssetManager {
     pub fn new() -> Self {
         Self {
             assets_dir: RwLock::new(None),
-            objects: RwLock::new(None),
-            tiles: RwLock::new(None),
-            sprites: RwLock::new(None),
-            enchantments: RwLock::new(None),
-            modifiers: RwLock::new(None),
-            dungeon_data: RwLock::new(None),
-            dungeon_categories: RwLock::new(None),
-            initialized: RwLock::new(false),
+            loaded: RwLock::new(None),
             last_error: RwLock::new(None),
             load_lock: Mutex::new(()),
             failed_at: RwLock::new(None),
@@ -2687,27 +2767,28 @@ impl AssetManager {
     /// - assets/xml/enchantments.xml
     pub fn set_assets_dir<P: AsRef<Path>>(&self, path: P) {
         let path = path.as_ref();
-        let mut dir = self.assets_dir.write().unwrap();
+        // Fast check without taking load_lock when directory is unchanged.
+        if self.assets_dir.read().unwrap().as_deref() == Some(path) {
+            return;
+        }
 
-        // Re-pointing at the directory already in use must not discard what is
-        // loaded. Call sites "ensure" the directory before every use, so wiping
-        // the cache here makes a concurrent lookup elsewhere miss. Re-extraction
-        // invalidates explicitly and does not rely on this.
+        // Serialize directory changes with try_load() so an in-flight load
+        // from the old directory cannot publish stale tables afterwards.
+        let _attempt = match self.load_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let mut dir = self.assets_dir.write().unwrap();
         if dir.as_deref() == Some(path) {
             return;
         }
 
         *dir = Some(path.to_path_buf());
+        drop(dir);
 
-        // Reset loaded state
-        *self.initialized.write().unwrap() = false;
-        *self.objects.write().unwrap() = None;
-        *self.tiles.write().unwrap() = None;
-        *self.sprites.write().unwrap() = None;
-        *self.enchantments.write().unwrap() = None;
-        *self.modifiers.write().unwrap() = None;
-        *self.dungeon_data.write().unwrap() = None;
-        *self.dungeon_categories.write().unwrap() = None;
+        // Reset loaded state atomically
+        *self.loaded.write().unwrap() = None;
         *self.last_error.write().unwrap() = None;
         *self.failed_at.write().unwrap() = None;
     }
@@ -2719,7 +2800,59 @@ impl AssetManager {
 
     /// Check if assets have been loaded.
     pub fn is_loaded(&self) -> bool {
-        *self.initialized.read().unwrap()
+        self.loaded
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|a| a.complete)
+    }
+
+    /// Run `f` against the loaded asset snapshot under a single read lock.
+    /// Triggers `try_load()` only on the cold path when no complete snapshot is loaded.
+    #[inline]
+    fn with_loaded<R>(&self, f: impl FnOnce(&LoadedAssets) -> R) -> Option<R> {
+        {
+            let guard = self.loaded.read().unwrap();
+            if let Some(assets) = guard.as_ref() {
+                if assets.complete {
+                    return Some(f(assets));
+                }
+            }
+        }
+        self.try_load();
+        let guard = self.loaded.read().unwrap();
+        guard.as_ref().map(f)
+    }
+
+    #[inline]
+    fn with_objects<R>(&self, f: impl FnOnce(&ObjectList) -> R) -> Option<R> {
+        self.with_loaded(|a| a.objects.as_ref().map(f)).flatten()
+    }
+
+    #[inline]
+    fn with_enchantments<R>(&self, f: impl FnOnce(&EnchantmentList) -> R) -> Option<R> {
+        self.with_loaded(|a| a.enchantments.as_ref().map(f))
+            .flatten()
+    }
+
+    #[inline]
+    fn with_tiles<R>(&self, f: impl FnOnce(&TileList) -> R) -> Option<R> {
+        self.with_loaded(|a| a.tiles.as_ref().map(f)).flatten()
+    }
+
+    #[inline]
+    fn with_sprites<R>(&self, f: impl FnOnce(&SpriteAtlas) -> R) -> Option<R> {
+        self.with_loaded(|a| a.sprites.as_ref().map(f)).flatten()
+    }
+
+    #[inline]
+    fn with_modifiers<R>(&self, f: impl FnOnce(&ModifierTable) -> R) -> Option<R> {
+        self.with_loaded(|a| a.modifiers.as_ref().map(f)).flatten()
+    }
+
+    #[inline]
+    fn with_dungeon_data<R>(&self, f: impl FnOnce(&DungeonData) -> R) -> Option<R> {
+        self.with_loaded(|a| f(&a.dungeon_data))
     }
 
     /// Get the last error from loading.
@@ -2733,7 +2866,7 @@ impl AssetManager {
     ///
     /// A failed attempt is not retried until [`FAILED_LOAD_RETRY`] has elapsed.
     pub fn try_load(&self) -> bool {
-        if *self.initialized.read().unwrap() {
+        if self.is_loaded() {
             return true;
         }
 
@@ -2745,7 +2878,7 @@ impl AssetManager {
         };
 
         // Another thread may have loaded while we waited.
-        if *self.initialized.read().unwrap() {
+        if self.is_loaded() {
             return true;
         }
 
@@ -2763,183 +2896,218 @@ impl AssetManager {
             }
         }
 
-        let mut success = true;
-        let mut errors = Vec::new();
-
-        // Load object list
-        let object_path = assets_dir.join("ObjectID.list");
-        match ObjectList::load_from_file(&object_path) {
-            // Only the built-in `Unknown` placeholder parsed.
-            Ok(list) if list.len() <= 1 => {
-                errors.push(format!(
-                    "ObjectID.list has no objects: {}",
-                    object_path.display()
-                ));
-                success = false;
-            }
-            Ok(mut list) => {
-                tracing::info!("Loaded {} objects from {:?}", list.len(), object_path);
+        // Load independent asset tables in parallel across scoped threads:
+        // - Thread 1: ObjectList + allies/equip/cosmetic XMLs + XML index sidecar
+        // - Thread 2: SpriteAtlas (13.8 MB FlatBuffer)
+        // - Thread 3: TileList + EnchantmentList + ModifierTable
+        let (objects_res, sprites_res, aux_res) = std::thread::scope(|s| {
+            let dir_obj = &assets_dir;
+            let obj_handle = s.spawn(move || -> Result<ObjectList, String> {
+                let object_path = dir_obj.join("ObjectID.list");
+                let mut list = ObjectList::load_from_file(&object_path)
+                    .map_err(|e| format!("ObjectID.list: {}", e))?;
+                if list.len() <= 1 {
+                    return Err(format!(
+                        "ObjectID.list has no objects: {}",
+                        object_path.display()
+                    ));
+                }
+                tracing::debug!(
+                    "[ASSETS] Loaded {} objects from {}",
+                    list.len(),
+                    crate::logging::redact_path(&object_path)
+                );
 
                 // Enrich Summon-class objects with projectile display metadata
-                // (displayId, ignoreOnTooltip) before equipment XML merge, so
-                // SpawnCreep resolution can filter to visible variants.
-                let allies_xml_path = assets_dir.join("xml").join("allies.xml");
+                // before equipment XML merge.
+                let allies_xml_path = dir_obj.join("xml").join("allies.xml");
                 if allies_xml_path.exists() {
                     match list.merge_allies_xml(&allies_xml_path) {
-                        Ok(count) => {
-                            tracing::info!(
-                                "Enriched {} summon projectiles from {:?}",
-                                count,
-                                allies_xml_path
-                            );
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed to merge allies XML: {}", e);
-                        }
+                        Ok(count) => tracing::debug!(
+                            "[ASSETS] Enriched {} summon projectiles from {}",
+                            count,
+                            crate::logging::redact_path(&allies_xml_path)
+                        ),
+                        Err(e) => tracing::warn!("[ASSETS] Failed to merge allies XML: {}", e),
                     }
                 }
 
-                // Merge equipment XML data (tier, feed_power, fame_bonus,
-                // bag_type, subattack tables). The game splits newer items into
-                // `equip_lo.xml`; without it those items have no `<Subattack>`
-                // mapping, and a multi-pattern weapon disables self-compute for
-                // the map on its first non-zero pattern.
-                merge_equipment_xml_files(&mut list, &assets_dir);
+                merge_equipment_xml_files(&mut list, dir_obj);
 
-                // Index the objects whose HP the game keeps off zero. Their
-                // catalogs are not merged here, so their HP refills used to
-                // be booked as healing (see the method's docs).
-                let aphi = list.index_always_positive_health(&assets_dir.join("xml"));
-                tracing::info!("Indexed {} always-positive-health objects", aphi);
+                // Load always-positive-health & summon-source indexes from the
+                // versioned JSON sidecar, or build and persist it on miss.
+                let (aphi, summon_count) = list.load_or_build_xml_index(dir_obj);
+                tracing::debug!(
+                    "[ASSETS] Indexed {} always-positive-health objects, {} summon source link(s)",
+                    aphi,
+                    summon_count
+                );
 
-                // Index which items spawn which summoned creatures, so a credited
-                // summon can be traced back to its source (Pocket Rat, Summoner
-                // maces, Flowering Kimono, ...). Reads the item files plus
-                // allies.xml, where the summoned entities themselves live.
-                let summon_paths: Vec<PathBuf> = ["equip.xml", "token.xml", "allies.xml"]
-                    .iter()
-                    .map(|name| assets_dir.join("xml").join(name))
-                    .filter(|path| path.exists())
-                    .collect();
-                match list.merge_summon_sources_xml(&summon_paths) {
-                    Ok(count) => tracing::info!("Indexed {} item -> summon source link(s)", count),
-                    Err(e) => tracing::warn!("Failed to index summon sources: {}", e),
-                }
-
-                // Merge cosmetic unlock targets: skin items (equipSkins.xml) and
-                // pet stones (pets.xml). Neither file is read above, and both
-                // map an unlocker item to a different cosmetic object, the same
-                // way blueprints map to the item they unlock.
                 for name in ["equipSkins.xml", "pets.xml"] {
-                    let path = assets_dir.join("xml").join(name);
+                    let path = dir_obj.join("xml").join(name);
                     if !path.exists() {
                         continue;
                     }
                     match list.merge_cosmetic_unlocks(&path) {
-                        Ok(count) => {
-                            tracing::info!(
-                                "Merged {} cosmetic unlock targets from {:?}",
-                                count,
-                                path
-                            );
-                        }
+                        Ok(count) => tracing::debug!(
+                            "[ASSETS] Merged {} cosmetic unlock targets from {}",
+                            count,
+                            crate::logging::redact_path(&path)
+                        ),
                         Err(e) => {
-                            tracing::warn!("Failed to merge cosmetic unlocks: {}", e);
+                            tracing::warn!("[ASSETS] Failed to merge cosmetic unlocks: {}", e)
                         }
                     }
                 }
 
-                *self.objects.write().unwrap() = Some(list);
+                Ok(list)
+            });
+
+            let dir_spr = &assets_dir;
+            let spr_handle = s.spawn(move || {
+                let sprite_path = dir_spr.join("flatbuffer").join("spritesheetf");
+                match SpriteAtlas::load_from_file(&sprite_path) {
+                    Ok(atlas) => {
+                        tracing::debug!(
+                            "[ASSETS] Loaded sprite atlas: {} sheets, {} sprites",
+                            atlas.sheet_count(),
+                            atlas.sprite_count()
+                        );
+                        Ok(atlas)
+                    }
+                    Err(e) => Err(format!("spritesheetf: {}", e)),
+                }
+            });
+
+            let dir_aux = &assets_dir;
+            let aux_handle = s.spawn(move || {
+                let tile_path = dir_aux.join("TileID.list");
+                let tiles = match TileList::load_from_file(&tile_path) {
+                    Ok(list) => {
+                        tracing::debug!(
+                            "[ASSETS] Loaded {} tiles from {}",
+                            list.len(),
+                            crate::logging::redact_path(&tile_path)
+                        );
+                        Ok(list)
+                    }
+                    Err(e) => Err(format!("TileID.list: {}", e)),
+                };
+
+                let enchant_path = dir_aux.join("xml").join("enchantments.xml");
+                let enchantments = match EnchantmentList::load_from_file(&enchant_path) {
+                    Ok(list) => {
+                        tracing::debug!(
+                            "[ASSETS] Loaded {} enchantments from {}",
+                            list.len(),
+                            crate::logging::redact_path(&enchant_path)
+                        );
+                        Some(list)
+                    }
+                    Err(e) => {
+                        tracing::warn!("[ASSETS] Failed to load enchantments: {}", e);
+                        None
+                    }
+                };
+
+                let mods_path = dir_aux.join("xml").join("mods.xml");
+                let modifiers = match ModifierTable::load_from_file(&mods_path) {
+                    Ok(table) => {
+                        tracing::debug!(
+                            "[ASSETS] Loaded {} dungeon modifiers from {}",
+                            table.len(),
+                            crate::logging::redact_path(&mods_path)
+                        );
+                        Some(table)
+                    }
+                    Err(e) => {
+                        tracing::warn!("[ASSETS] Failed to load dungeon modifiers: {}", e);
+                        None
+                    }
+                };
+
+                (tiles, enchantments, modifiers)
+            });
+
+            (
+                obj_handle.join().expect("object loader thread panicked"),
+                spr_handle.join().expect("sprite loader thread panicked"),
+                aux_handle.join().expect("aux loader thread panicked"),
+            )
+        });
+
+        let mut errors = Vec::new();
+        let (tiles_res, enchantments, modifiers) = aux_res;
+        let tiles = match tiles_res {
+            Ok(t) => Some(t),
+            Err(e) => {
+                errors.push(e);
+                None
+            }
+        };
+        let sprites = match sprites_res {
+            Ok(s) => Some(s),
+            Err(e) => {
+                errors.push(e);
+                None
+            }
+        };
+
+        match objects_res {
+            Ok(objects) => {
+                let dungeon_data = DungeonData::build(Some(&objects));
+                tracing::debug!("[ASSETS] Built dungeon data: item-dungeon mappings loaded");
+                let snapshot = LoadedAssets {
+                    complete: true,
+                    objects: Some(objects),
+                    tiles,
+                    sprites,
+                    enchantments,
+                    modifiers,
+                    dungeon_data,
+                    dungeon_categories: std::sync::OnceLock::new(),
+                    categorizer: std::sync::OnceLock::new(),
+                    portal_lookup_cache: RwLock::new(HashMap::new()),
+                };
+                *self.loaded.write().unwrap() = Some(snapshot);
+                *self.last_error.write().unwrap() = None;
+                *self.failed_at.write().unwrap() = None;
+                true
             }
             Err(e) => {
-                errors.push(format!("ObjectID.list: {}", e));
-                success = false;
-            }
-        }
-
-        // Load tile list
-        let tile_path = assets_dir.join("TileID.list");
-        match TileList::load_from_file(&tile_path) {
-            Ok(list) => {
-                tracing::info!("Loaded {} tiles from {:?}", list.len(), tile_path);
-                *self.tiles.write().unwrap() = Some(list);
-            }
-            Err(e) => {
-                errors.push(format!("TileID.list: {}", e));
-                // Tiles are optional, don't fail
-            }
-        }
-
-        // Load sprite atlas
-        let sprite_path = assets_dir.join("flatbuffer").join("spritesheetf");
-        match SpriteAtlas::load_from_file(&sprite_path) {
-            Ok(atlas) => {
-                tracing::info!(
-                    "Loaded sprite atlas: {} sheets, {} sprites",
-                    atlas.sheet_count(),
-                    atlas.sprite_count()
+                errors.insert(0, e);
+                let message = errors.join("; ");
+                tracing::warn!(
+                    "[ASSETS] Failed to load assets from {}: {}",
+                    crate::logging::redact_path(&assets_dir),
+                    message
                 );
-                *self.sprites.write().unwrap() = Some(atlas);
-            }
-            Err(e) => {
-                errors.push(format!("spritesheetf: {}", e));
-                // Sprites are optional for name lookups
-            }
-        }
-
-        // Load enchantment list
-        let enchant_path = assets_dir.join("xml").join("enchantments.xml");
-        match EnchantmentList::load_from_file(&enchant_path) {
-            Ok(list) => {
-                tracing::info!("Loaded {} enchantments from {:?}", list.len(), enchant_path);
-                *self.enchantments.write().unwrap() = Some(list);
-            }
-            Err(e) => {
-                tracing::warn!("Failed to load enchantments: {}", e);
-                // Enchantments are optional, don't fail
-            }
-        }
-
-        // Load dungeon modifier table from mods.xml
-        let mods_path = assets_dir.join("xml").join("mods.xml");
-        match ModifierTable::load_from_file(&mods_path) {
-            Ok(table) => {
-                tracing::info!(
-                    "Loaded {} dungeon modifiers from {:?}",
-                    table.len(),
-                    mods_path
-                );
-                *self.modifiers.write().unwrap() = Some(table);
-            }
-            Err(e) => {
-                tracing::warn!("Failed to load dungeon modifiers: {}", e);
-                // The app can continue with raw modifier tokens.
+                if tiles.is_some()
+                    || sprites.is_some()
+                    || enchantments.is_some()
+                    || modifiers.is_some()
+                {
+                    let snapshot = LoadedAssets {
+                        complete: false,
+                        objects: None,
+                        tiles,
+                        sprites,
+                        enchantments,
+                        modifiers,
+                        dungeon_data: DungeonData::build(None),
+                        dungeon_categories: std::sync::OnceLock::new(),
+                        categorizer: std::sync::OnceLock::new(),
+                        portal_lookup_cache: RwLock::new(HashMap::new()),
+                    };
+                    *self.loaded.write().unwrap() = Some(snapshot);
+                } else {
+                    *self.loaded.write().unwrap() = None;
+                }
+                *self.last_error.write().unwrap() = Some(message);
+                *self.failed_at.write().unwrap() = Some(Instant::now());
+                false
             }
         }
-
-        // Build dungeon data (item mappings from ORG_ labels)
-        let objects_guard = self.objects.read().unwrap();
-        let dungeon_data = DungeonData::build(objects_guard.as_ref());
-        drop(objects_guard);
-        *self.dungeon_data.write().unwrap() = Some(dungeon_data);
-        tracing::info!("[ASSETS] Built dungeon data: item-dungeon mappings loaded");
-
-        if success {
-            *self.last_error.write().unwrap() = None;
-            *self.failed_at.write().unwrap() = None;
-        } else {
-            let message = errors.join("; ");
-            tracing::warn!(
-                "[ASSETS] Failed to load assets from {:?}: {}",
-                assets_dir,
-                message
-            );
-            *self.last_error.write().unwrap() = Some(message);
-            *self.failed_at.write().unwrap() = Some(Instant::now());
-        }
-
-        *self.initialized.write().unwrap() = success;
-        success
     }
 
     /// Get the display name for an object ID.
@@ -2953,8 +3121,7 @@ impl AssetManager {
         if let Some(name) = object_name_override(id) {
             return Some(name.to_string());
         }
-        self.try_load();
-        self.objects.read().unwrap().as_ref().and_then(|list| {
+        self.with_objects(|list| {
             let obj = list.get(id)?;
             let name = obj.name();
 
@@ -2973,6 +3140,7 @@ impl AssetManager {
                 Some(name.to_string())
             }
         })
+        .flatten()
     }
 
     /// The items that spawn a given summoned creature, from their own
@@ -2981,11 +3149,7 @@ impl AssetManager {
     /// declares; more than one entry when several items share a summon (base and
     /// `(SB)` or shiny variants, or a generic creature several items raise).
     pub fn summon_sources(&self, object_type: i32) -> Vec<super::object_list::SummonSource> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        guard
-            .as_ref()
-            .map(|list| list.summon_sources(object_type).to_vec())
+        self.with_objects(|list| list.summon_sources(object_type).to_vec())
             .unwrap_or_default()
     }
 
@@ -2993,11 +3157,8 @@ impl AssetManager {
     /// text (see `object_list::summon_name_from_text`), for a `DisplayId`-less
     /// entity like `MV Kimono Summon` whose in-game name is "Friendly Spirit".
     pub fn summon_name(&self, object_type: i32) -> Option<String> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        guard
-            .as_ref()
-            .and_then(|list| list.summon_name(object_type).map(str::to_string))
+        self.with_objects(|list| list.summon_name(object_type).map(str::to_string))
+            .flatten()
     }
 
     /// The creatures an item spawns, with the trigger that spawns each (the
@@ -3005,12 +3166,15 @@ impl AssetManager {
     /// summon that was spawned by an ability activation, where no packet ever
     /// names the creature itself.
     pub fn summoned_by_item(&self, item_type: i32) -> Vec<(i32, super::object_list::SummonSource)> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        guard
-            .as_ref()
-            .map(|list| list.summoned_by_item(item_type))
+        self.with_objects(|list| list.summoned_by_item(item_type))
             .unwrap_or_default()
+    }
+
+    /// Allocation-free check for boss-damaging dungeon mechanics (barrels,
+    /// cannons, gunpowder).
+    pub fn is_boss_damaging_mechanic(&self, object_type: i32) -> bool {
+        self.with_objects(|list| list.is_boss_damaging_mechanic(object_type))
+            .unwrap_or(false)
     }
 
     /// Parse a " xN" stack-count suffix from an item name.
@@ -3033,25 +3197,22 @@ impl AssetManager {
     /// x1 variant's ID and stack_count is N. For non-stackable items,
     /// returns `(id, 1)`.
     pub fn get_stack_info(&self, id: i32) -> (i32, u32) {
-        self.try_load();
-        if let Some(list) = self.objects.read().unwrap().as_ref() {
+        self.with_objects(|list| {
             if let Some(obj) = list.get(id) {
                 if let Some((base_name, count)) = Self::parse_stack_suffix(&obj.id_name) {
-                    // Find the x1 variant as the canonical representative
                     let x1_name = format!("{} x1", base_name);
                     if let Some(x1_id) = list.id_for_name(&x1_name) {
                         return (x1_id, count);
                     }
-                    // Fallback: try base name without suffix
                     if let Some(base_id) = list.id_for_name(base_name) {
                         return (base_id, count);
                     }
-                    // Last resort: use this id itself
                     return (id, count);
                 }
             }
-        }
-        (id, 1)
+            (id, 1)
+        })
+        .unwrap_or((id, 1))
     }
 
     /// Check if two item IDs refer to the same logical item, accounting for
@@ -3067,75 +3228,46 @@ impl AssetManager {
 
     /// Check if an item ID is a shiny variant.
     pub fn is_shiny(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_shiny(id))
-            .unwrap_or(false)
+        self.with_objects(|list| list.is_shiny(id)).unwrap_or(false)
     }
 
     /// Check if an item ID is a Legendary rarity item.
     pub fn is_legendary(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_legendary(id))
+        self.with_objects(|list| list.is_legendary(id))
             .unwrap_or(false)
     }
 
     /// Check if an item ID is a Divine rarity item.
     pub fn is_divine(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_divine(id))
+        self.with_objects(|list| list.is_divine(id))
             .unwrap_or(false)
     }
 
     /// Check if an item ID is a Legendary+ rarity item (Legendary or Divine).
     pub fn is_legendary_plus(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_legendary_plus(id))
+        self.with_objects(|list| list.is_legendary_plus(id))
             .unwrap_or(false)
     }
 
     /// Check if an item ID is a UT (Untiered) item.
     pub fn is_ut(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_ut(id))
-            .unwrap_or(false)
+        self.with_objects(|list| list.is_ut(id)).unwrap_or(false)
     }
 
     /// Union of the enabled loot item types, using the same tags as live filtering.
     pub fn loot_property_item_ids(&self, ut: bool, st: bool, shiny: bool) -> Vec<i32> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let Some(list) = guard.as_ref() else {
-            return Vec::new();
-        };
-        let mut ids: Vec<i32> = list
-            .iter()
-            .filter(|asset| {
-                (ut && asset.is_ut()) || (st && asset.is_st()) || (shiny && asset.is_shiny())
-            })
-            .map(|asset| asset.id)
-            .collect();
-        ids.sort_unstable();
-        ids
+        self.with_objects(|list| {
+            let mut ids: Vec<i32> = list
+                .iter()
+                .filter(|asset| {
+                    (ut && asset.is_ut()) || (st && asset.is_st()) || (shiny && asset.is_shiny())
+                })
+                .map(|asset| asset.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        })
+        .unwrap_or_default()
     }
 
     /// Get the forge/tooltip category icon index for an item, normalizing
@@ -3145,34 +3277,32 @@ impl AssetManager {
     /// [`AssetManager::dungeon_categories`] membership.
     pub fn item_category_icon(&self, id: i32) -> Option<i32> {
         let (base, _) = self.get_stack_info(id);
-        self.try_load();
-        let list = self.objects.read().unwrap();
-        let list = list.as_ref()?;
-        let obj = list.get(base).or_else(|| list.get(id))?;
-        if !obj.is_ut() && !obj.is_blueprint() {
-            return None;
-        }
-        obj.collection_icon
+        self.with_objects(|list| {
+            let obj = list.get(base).or_else(|| list.get(id))?;
+            if !obj.is_ut() && !obj.is_blueprint() {
+                return None;
+            }
+            obj.collection_icon
+        })
+        .flatten()
     }
 
     /// Get the cached list of forge/tooltip categories (UT items grouped by
     /// `collectionIcon`). Built lazily on first access and cached until assets
     /// reload. Returns an empty list if assets aren't loaded.
     pub fn dungeon_categories(&self) -> std::sync::Arc<Vec<DungeonCategory>> {
-        self.try_load();
-        if let Some(cats) = self.dungeon_categories.read().unwrap().as_ref() {
-            return cats.clone();
-        }
-        let built = self
-            .objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(build_categories)
-            .unwrap_or_default();
-        let arc = std::sync::Arc::new(built);
-        *self.dungeon_categories.write().unwrap() = Some(arc.clone());
-        arc
+        self.with_loaded(|assets| {
+            std::sync::Arc::clone(assets.dungeon_categories.get_or_init(|| {
+                std::sync::Arc::new(
+                    assets
+                        .objects
+                        .as_ref()
+                        .map(build_categories)
+                        .unwrap_or_default(),
+                )
+            }))
+        })
+        .unwrap_or_else(|| std::sync::Arc::new(Vec::new()))
     }
 
     /// Resolve the item a forge Blueprint unlocks, from the authoritative
@@ -3181,24 +3311,23 @@ impl AssetManager {
     /// the unlocked item can't be resolved. Cheap enough to call per-frame for
     /// every item slot: a couple of HashMap lookups, no `ObjectAsset` clone.
     pub fn blueprint_unlocked_item(&self, id: i32) -> Option<(i32, String)> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let list = guard.as_ref()?;
-        let item_id = list.blueprint_unlocked_id(id)?;
-        let name = list
-            .name(item_id)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("Item 0x{item_id:04X}"));
-        Some((item_id, name))
+        self.with_objects(|list| {
+            let item_id = list.blueprint_unlocked_id(id)?;
+            let name = list
+                .name(item_id)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("Item 0x{item_id:04X}"));
+            Some((item_id, name))
+        })
+        .flatten()
     }
 
     /// The pet-skin type id a pet stone unlocks, from the authoritative
     /// `<Activate skinType="N">UnlockPetSkin</Activate>` in `pets.xml` /
     /// `equip.xml`. Returns `None` when `id` is not a pet stone.
     pub fn pet_skin_unlocked_id(&self, id: i32) -> Option<i32> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        guard.as_ref()?.pet_skin_unlocked_id(id)
+        self.with_objects(|list| list.pet_skin_unlocked_id(id))
+            .flatten()
     }
 
     /// The skin object id a skin item unlocks, from the authoritative
@@ -3206,9 +3335,8 @@ impl AssetManager {
     /// Returns `None` when `id` is not a skin item. Char/list's `OwnedSkins`
     /// lists these skin objects, not the items that grant them.
     pub fn skin_unlocked_id(&self, id: i32) -> Option<i32> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        guard.as_ref()?.skin_unlocked_id(id)
+        self.with_objects(|list| list.skin_unlocked_id(id))
+            .flatten()
     }
 
     /// Human-readable dungeon/collection name for a `collectionIcon` frame
@@ -3225,32 +3353,20 @@ impl AssetManager {
 
     /// Get the object class for an object ID (e.g., "Character", "Equipment", "Portal").
     pub fn object_class(&self, id: i32) -> Option<String> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id).map(|a| a.class.clone()))
+        self.with_objects(|list| list.get(id).map(|a| a.class.clone()))
+            .flatten()
     }
 
     /// Get the object group for an object ID (e.g., "Weapon", "Armor", "Enemy").
     pub fn object_group(&self, id: i32) -> Option<String> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id).map(|a| a.group.clone()))
+        self.with_objects(|list| list.get(id).map(|a| a.group.clone()))
+            .flatten()
     }
 
     /// Get the object labels for an object ID (e.g., "UT", "ST", "LEGENDARY").
     pub fn object_labels(&self, id: i32) -> Option<String> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id).map(|a| a.labels.clone()))
+        self.with_objects(|list| list.get(id).map(|a| a.labels.clone()))
+            .flatten()
     }
 
     /// All boss-like `Character` objects carrying `label` that have a renderable
@@ -3291,44 +3407,54 @@ impl AssetManager {
         require_boss_like: bool,
         pred: impl Fn(&super::object_list::ObjectAsset) -> bool,
     ) -> Vec<(i32, String)> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let Some(list) = guard.as_ref() else {
-            return Vec::new();
-        };
-        let mut matches: Vec<(i32, String)> = list
-            .iter()
-            .filter(|asset| {
-                asset.class == "Character"
-                    && asset.primary_texture().is_some()
-                    && !labels_are_minion(&asset.labels)
-                    && UNFIGHTABLE_CATALOG_TYPES.binary_search(&asset.id).is_err()
-                    && (!require_boss_like || labels_are_boss_like(&asset.labels, &asset.group))
-                    && pred(asset)
-            })
-            .map(|asset| (asset.id, asset.name().to_string()))
-            .collect();
-        // Sort by (name, id) so dedup_by_key keeps the lowest id per name,
-        // making the choice deterministic regardless of HashMap iteration order.
-        matches.sort_by(|a, b| {
-            a.1.to_lowercase()
-                .cmp(&b.1.to_lowercase())
-                .then(a.0.cmp(&b.0))
-        });
-        matches.dedup_by(|a, b| a.1.eq_ignore_ascii_case(&b.1));
-        matches
+        self.with_objects(|list| {
+            let mut matches: Vec<(i32, String)> = list
+                .iter()
+                .filter(|asset| {
+                    asset.class == "Character"
+                        && asset.primary_texture().is_some()
+                        && !labels_are_minion(&asset.labels)
+                        && UNFIGHTABLE_CATALOG_TYPES.binary_search(&asset.id).is_err()
+                        && (!require_boss_like || labels_are_boss_like(&asset.labels, &asset.group))
+                        && pred(asset)
+                })
+                .map(|asset| (asset.id, asset.name().to_string()))
+                .collect();
+            matches.sort_by(|a, b| {
+                a.1.to_lowercase()
+                    .cmp(&b.1.to_lowercase())
+                    .then(a.0.cmp(&b.0))
+            });
+            matches.dedup_by(|a, b| a.1.eq_ignore_ascii_case(&b.1));
+            matches
+        })
+        .unwrap_or_default()
     }
 
     /// Find a portal object ID for a dungeon name.
     /// Searches loaded Portal objects for one matching the dungeon name.
     /// Returns None if no matching portal found.
     pub fn find_portal_for_dungeon(&self, dungeon_name: &str) -> Option<i32> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.find_portal_for_dungeon(dungeon_name))
+        self.with_loaded(|assets| {
+            let list = assets.objects.as_ref()?;
+            {
+                let cache = assets
+                    .portal_lookup_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(&cached) = cache.get(dungeon_name) {
+                    return cached;
+                }
+            }
+            let result = list.find_portal_for_dungeon(dungeon_name);
+            assets
+                .portal_lookup_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(dungeon_name.to_string(), result);
+            result
+        })
+        .flatten()
     }
 
     /// Check if an object is a realm encounter (boss/event).
@@ -3338,30 +3464,24 @@ impl AssetManager {
     /// - Groups ending with "Encounter" (e.g., "Hermit God Encounter")
     /// - Specific entity names that should be tracked (e.g., "Mysterious Crystal")
     pub fn is_encounter(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| {
-                if let Some(asset) = list.get(id) {
-                    // Check labels for "ENCOUNTER" (exact match in comma-separated list)
-                    let has_encounter_label = asset.labels.split(',').any(|l| l == "ENCOUNTER");
+        self.with_objects(|list| {
+            if let Some(asset) = list.get(id) {
+                // Check labels for "ENCOUNTER" (exact match in comma-separated list)
+                let has_encounter_label = asset.labels.split(',').any(|l| l == "ENCOUNTER");
 
-                    // Check if group ends with "Encounter" (e.g., "Hermit God Encounter")
-                    let has_encounter_group = asset.group.ends_with("Encounter");
+                // Check if group ends with "Encounter" (e.g., "Hermit God Encounter")
+                let has_encounter_group = asset.group.ends_with("Encounter");
 
-                    // Check for specific entity names that should be tracked
-                    let name = asset.name();
-                    let is_special_entity =
-                        name == "Mysterious Crystal" || name == "Killer Bee Nest";
+                // Check for specific entity names that should be tracked
+                let name = asset.name();
+                let is_special_entity = name == "Mysterious Crystal" || name == "Killer Bee Nest";
 
-                    has_encounter_label || has_encounter_group || is_special_entity
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false)
+                has_encounter_label || has_encounter_group || is_special_entity
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
     }
 
     /// Whether an object type is a boss, mini-boss, Hero of Oryx, or other notable
@@ -3380,55 +3500,40 @@ impl AssetManager {
     /// arrow / notable-enemy marker), `ENCOUNTER`; or a group ending in
     /// "Encounter". Real bosses carry at least one of these; trash minions do not.
     pub fn is_boss_like(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| {
-                if let Some(asset) = list.get(id) {
-                    labels_are_boss_like(&asset.labels, &asset.group)
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false)
+        self.with_objects(|list| {
+            if let Some(asset) = list.get(id) {
+                labels_are_boss_like(&asset.labels, &asset.group)
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
     }
 
     /// Like [`Self::is_boss_like`] but omitting the weak `QUEST` marker (see
     /// [`labels_are_strong_boss`]). Used to decide whether a minion-tagged object
     /// is a genuine boss: a mere quest-arrow tag never qualifies a spawned add.
     pub fn is_strong_boss_like(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| {
-                if let Some(asset) = list.get(id) {
-                    labels_are_strong_boss(&asset.labels, &asset.group)
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false)
+        self.with_objects(|list| {
+            if let Some(asset) = list.get(id) {
+                labels_are_strong_boss(&asset.labels, &asset.group)
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
     }
 
     /// Whether an object is a spawned minion / clone / stage-add (see
     /// [`labels_are_minion`]). Such entities never drop soulbound loot and must
     /// not be recorded as their own boss fight, regardless of max HP.
     pub fn is_minion(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| {
-                list.get(id)
-                    .map(|asset| labels_are_minion(&asset.labels))
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+        self.with_objects(|list| {
+            list.get(id)
+                .map(|asset| labels_are_minion(&asset.labels))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
     /// Whether `id` is in the curated boss allow-list ([`CURATED_BOSS_TYPES`]):
@@ -3492,12 +3597,8 @@ impl AssetManager {
     /// to its 18,500 maximum without being healed, which used to add 5,725 to the
     /// pool and let a fight report 24,225 damage against an 18,500 boss.
     pub fn always_positive_health(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map_or(false, |list| list.always_positive_health(id))
+        self.with_objects(|list| list.always_positive_health(id))
+            .unwrap_or(false)
     }
 
     /// Whether `id` is a curated treasure crate ([`TREASURE_CRATE_TYPES`]): a
@@ -3519,12 +3620,8 @@ impl AssetManager {
         if is_curated_boss_type(id) || is_treasure_crate_type(id) {
             return true;
         }
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id).map(|a| a.class == "Character"))
+        self.with_objects(|list| list.get(id).map(|a| a.class == "Character"))
+            .flatten()
             .unwrap_or(false)
     }
 
@@ -3562,8 +3659,7 @@ impl AssetManager {
     /// Some encounters use invisible "helper" entities with ENCOUNTER label, but the actual
     /// visible boss has a different type ID. This method handles those mappings.
     pub fn encounter_display_info(&self, id: i32) -> Option<(String, i32)> {
-        self.try_load();
-        self.objects.read().unwrap().as_ref().and_then(|list| {
+        self.with_objects(|list| {
             let asset = list.get(id)?;
             let name = asset.name();
 
@@ -3578,27 +3674,19 @@ impl AssetManager {
             // Default: use the entity's own name and type ID
             Some((name.to_string(), id))
         })
+        .flatten()
     }
 
     /// Get the display name for an enchantment type ID.
     pub fn enchant_name(&self, type_id: u16) -> Option<String> {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.name(type_id).map(|s| s.to_string()))
+        self.with_enchantments(|list| list.name(type_id).map(|s| s.to_string()))
+            .flatten()
     }
 
     /// Owned snapshot of every loaded enchantment definition, for the settings
     /// picker and enchantment-sound matching.
     pub fn enchant_catalog(&self) -> Vec<super::enchantments::EnchantCatalogEntry> {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.catalog())
+        self.with_enchantments(|list| list.catalog())
             .unwrap_or_default()
     }
 
@@ -3606,8 +3694,7 @@ impl AssetManager {
     /// if the item is not a shield. Shields carry the `SHIELD` label; the
     /// Kogbold Cower Shield mitigates 30%, all other shields 25%.
     pub fn shield_reduction_pct(&self, item_id: i32) -> Option<u8> {
-        self.try_load();
-        self.objects.read().unwrap().as_ref().and_then(|list| {
+        self.with_objects(|list| {
             let asset = list.get(item_id)?;
             if !asset.labels.split(',').any(|l| l.trim() == "SHIELD") {
                 return None;
@@ -3618,123 +3705,125 @@ impl AssetManager {
                 Some(25)
             }
         })
+        .flatten()
     }
 
     /// Look up a dungeon modifier by wire token / id from the `mods.xml`
     /// extracted from the installed game.
     pub fn modifier_def(&self, token: &str) -> Option<ModifierDef> {
-        self.try_load();
-        self.modifiers
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|table| table.get(token).cloned())
+        self.with_modifiers(|table| table.get(token).cloned())
+            .flatten()
     }
 
     /// Get the description for an enchantment type ID.
     pub fn enchant_description(&self, type_id: u16) -> Option<String> {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.description(type_id).map(|s| s.to_string()))
+        self.with_enchantments(|list| list.description(type_id).map(|s| s.to_string()))
+            .flatten()
     }
 
     /// Get the tier of an enchantment by type ID.
     pub fn enchant_tier(&self, type_id: u16) -> Option<super::enchantments::EnchantmentTier> {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.tier(type_id))
+        self.with_enchantments(|list| list.tier(type_id)).flatten()
     }
 
     /// Numeric tier (1-4) of an enchantment from its `TIERn` label, if any.
     pub fn enchant_tier_num(&self, type_id: u16) -> Option<u8> {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.tier_num(type_id))
+        self.with_enchantments(|list| list.tier_num(type_id))
+            .flatten()
     }
 
     /// Check if an enchantment is a special tier (Unique or Awakened).
     pub fn enchant_is_special(&self, type_id: u16) -> bool {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_special(type_id))
+        self.with_enchantments(|list| list.is_special(type_id))
             .unwrap_or(false)
     }
 
     /// Check if an enchantment is Unique tier.
     pub fn enchant_is_unique(&self, type_id: u16) -> bool {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_unique(type_id))
+        self.with_enchantments(|list| list.is_unique(type_id))
             .unwrap_or(false)
     }
 
     /// Check if an enchantment is Awakened tier.
     pub fn enchant_is_awakened(&self, type_id: u16) -> bool {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_awakened(type_id))
+        self.with_enchantments(|list| list.is_awakened(type_id))
             .unwrap_or(false)
     }
 
     /// Check if an enchantment is Loot Bonus III or IV (high-tier loot bonus).
     pub fn enchant_is_high_loot_bonus(&self, type_id: u16) -> bool {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_high_loot_bonus(type_id))
+        self.with_enchantments(|list| list.is_high_loot_bonus(type_id))
             .unwrap_or(false)
     }
 
     /// Check if an enchantment is "valuable" (Unique, Awakened, or HighLootBonus).
     pub fn enchant_is_valuable(&self, type_id: u16) -> bool {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_valuable(type_id))
+        self.with_enchantments(|list| list.is_valuable(type_id))
             .unwrap_or(false)
     }
 
     /// Check if any of the given enchant IDs are valuable (Unique, Awakened, or HighLootBonus).
     pub fn has_any_valuable_enchant(&self, enchant_ids: &[u16]) -> bool {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.has_any_valuable(enchant_ids))
+        self.with_enchantments(|list| list.has_any_valuable(enchant_ids))
             .unwrap_or(false)
     }
 
     /// Get full asset data for an object ID.
     pub fn get_object(&self, id: i32) -> Option<ObjectAsset> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id).cloned())
+        self.with_object(id, |obj| obj.clone())
+    }
+
+    /// Borrow an [`ObjectAsset`] under the read lock without cloning it.
+    ///
+    /// Callers must not call back into `AssetManager` inside `f` (holding the
+    /// read lock across a re-entrant lookup can deadlock if a writer is queued).
+    #[inline]
+    pub fn with_object<R>(&self, id: i32, f: impl FnOnce(&ObjectAsset) -> R) -> Option<R> {
+        self.with_objects(|list| list.get(id).map(f)).flatten()
+    }
+
+    /// Zero-clone check for ST (Set Tier) items.
+    #[inline]
+    pub fn is_st(&self, id: i32) -> bool {
+        self.with_object(id, |obj| obj.is_st()).unwrap_or(false)
+    }
+
+    /// Zero-clone check for Forge Blueprint items.
+    #[inline]
+    pub fn is_blueprint(&self, id: i32) -> bool {
+        self.with_object(id, |obj| obj.is_blueprint())
+            .unwrap_or(false)
+    }
+
+    /// Zero-clone check for enchantable gear (equipment in Weapon/Ability/Armor/Ring).
+    #[inline]
+    pub fn is_enchantable(&self, id: i32) -> bool {
+        self.with_object(id, |obj| {
+            obj.is_equipment()
+                && obj
+                    .labels
+                    .split(',')
+                    .any(|l| matches!(l, "WEAPON" | "ABILITY" | "ARMOR" | "RING"))
+        })
+        .unwrap_or(false)
+    }
+
+    /// Zero-clone getter for item feed power.
+    #[inline]
+    pub fn feed_power(&self, id: i32) -> i32 {
+        self.with_object(id, |obj| obj.feed_power).unwrap_or(0)
+    }
+
+    /// Zero-clone getter for item fame bonus percentage.
+    #[inline]
+    pub fn fame_bonus(&self, id: i32) -> i32 {
+        self.with_object(id, |obj| obj.fame_bonus).unwrap_or(0)
+    }
+
+    /// Zero-clone getter for item loot bag type.
+    #[inline]
+    pub fn bag_type(&self, id: i32) -> i32 {
+        self.with_object(id, |obj| obj.bag_type).unwrap_or(0)
     }
 
     /// Look up a weapon's projectile damage data for self-damage simulation.
@@ -3747,25 +3836,20 @@ impl AssetManager {
         id: i32,
         projectile_id: usize,
     ) -> Option<(i32, i32, bool, i32)> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let list = guard.as_ref()?;
-        let asset = list.get(id)?;
-        // Most weapons index their `<Projectile>` list directly, but the client's
-        // `PlayerShoot.projectileId` is the *subattack* index. Longbows fire 3
-        // spread arrows (patterns 0/1/2) that all use projectile 0, so fall back
-        // to the subattack's projectile when the direct index is missing rather
-        // than reporting no data (which disables self-compute for the map).
-        let resolved = asset.projectiles.get(projectile_id).or_else(|| {
-            list.subattack_projectile_index(id, projectile_id)
-                .and_then(|i| asset.projectiles.get(i))
-        })?;
-        Some((
-            resolved.min_damage,
-            resolved.max_damage,
-            resolved.armor_piercing,
-            asset.slot_type,
-        ))
+        self.with_objects(|list| {
+            let asset = list.get(id)?;
+            let resolved = asset.projectiles.get(projectile_id).or_else(|| {
+                list.subattack_projectile_index(id, projectile_id)
+                    .and_then(|i| asset.projectiles.get(i))
+            })?;
+            Some((
+                resolved.min_damage,
+                resolved.max_damage,
+                resolved.armor_piercing,
+                asset.slot_type,
+            ))
+        })
+        .flatten()
     }
 
     /// Resolve a weapon shot's projectile damage, honoring an enchantment that
@@ -3785,132 +3869,94 @@ impl AssetManager {
         projectile_id: usize,
         enchant_ids: &[u16],
     ) -> Option<(i32, i32, bool, i32, Option<u16>)> {
-        if !enchant_ids.is_empty() {
-            // Copy the target out first: the enchantments and objects locks are
-            // never held together anywhere in this manager.
-            if let Some((enchant_id, container, index)) =
-                self.enchant_sub_attack_target(enchant_ids, projectile_id)
-            {
-                if let Some((min, max, ap)) = self.container_projectile(&container, index) {
-                    let slot_type = self
-                        .objects
-                        .read()
-                        .unwrap()
-                        .as_ref()
-                        .and_then(|list| list.get(id))
-                        .map(|weapon| weapon.slot_type)
-                        .unwrap_or(0);
-                    return Some((min, max, ap, slot_type, Some(enchant_id)));
+        self.with_loaded(|assets| {
+            let objects = assets.objects.as_ref()?;
+            if !enchant_ids.is_empty() {
+                if let Some(enchants) = assets.enchantments.as_ref() {
+                    for &ench_id in enchant_ids {
+                        if let Some(entry) = enchants
+                            .sub_attacks(ench_id)
+                            .iter()
+                            .find(|entry| entry.slot == projectile_id as i32)
+                        {
+                            let index = entry.container_index.max(0) as usize;
+                            if let Some(container_asset) = objects.get_by_name(&entry.container) {
+                                let resolvable = |i: usize| container_asset.projectiles.get(i);
+                                let proj = resolvable(index)
+                                    .or_else(|| {
+                                        objects
+                                            .subattack_projectile_index(container_asset.id, index)
+                                            .and_then(resolvable)
+                                    })
+                                    .or_else(|| {
+                                        (container_asset.projectiles.len() == 1)
+                                            .then(|| &container_asset.projectiles[0])
+                                    });
+                                if let Some(p) = proj {
+                                    let slot_type =
+                                        objects.get(id).map(|w| w.slot_type).unwrap_or(0);
+                                    return Some((
+                                        p.min_damage,
+                                        p.max_damage,
+                                        p.armor_piercing,
+                                        slot_type,
+                                        Some(ench_id),
+                                    ));
+                                }
+                            }
+                            break;
+                        }
+                    }
                 }
             }
-        }
-        self.weapon_projectile(id, projectile_id)
-            .map(|(min, max, ap, slot_type)| (min, max, ap, slot_type, None))
+            let asset = objects.get(id)?;
+            let resolved = asset.projectiles.get(projectile_id).or_else(|| {
+                objects
+                    .subattack_projectile_index(id, projectile_id)
+                    .and_then(|i| asset.projectiles.get(i))
+            })?;
+            Some((
+                resolved.min_damage,
+                resolved.max_damage,
+                resolved.armor_piercing,
+                asset.slot_type,
+                None,
+            ))
+        })
+        .flatten()
     }
 
     /// Whether an item declares an `OnPlayerShootActivate` proc, i.e. an effect
     /// that fires alongside every weapon shot rather than on activation.
     pub fn item_has_on_shoot_proc(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.has_on_shoot_proc(id))
+        self.with_objects(|list| list.has_on_shoot_proc(id))
             .unwrap_or(false)
     }
 
     /// Number of `SetSubAttack` / `AddSubAttack` patterns an enchantment declares.
     /// Used to tell whether a weapon's extra firing pattern can belong to it.
     pub fn enchant_sub_attack_count(&self, type_id: u16) -> usize {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.sub_attacks(type_id).len())
+        self.with_enchantments(|list| list.sub_attacks(type_id).len())
             .unwrap_or(0)
-    }
-
-    /// The enchantment, container object and index an enchantment assigns to
-    /// `slot`, from the first equipped enchant that defines it. Copies the target
-    /// so the caller can resolve it without holding the enchantments lock.
-    fn enchant_sub_attack_target(
-        &self,
-        enchant_ids: &[u16],
-        slot: usize,
-    ) -> Option<(u16, String, usize)> {
-        let guard = self.enchantments.read().unwrap();
-        let list = guard.as_ref()?;
-        for &id in enchant_ids {
-            if let Some(entry) = list
-                .sub_attacks(id)
-                .iter()
-                .find(|entry| entry.slot == slot as i32)
-            {
-                return Some((
-                    id,
-                    entry.container.clone(),
-                    entry.container_index.max(0) as usize,
-                ));
-            }
-        }
-        None
-    }
-
-    /// A sub-attack container's projectile `(min, max, armor_piercing)`.
-    ///
-    /// The element text names the container entry, which is a projectile index
-    /// in every catalog observed so far; some containers instead expose the
-    /// index through their `<Subattack>` table, and a container with a single
-    /// entry can only mean 0, so those are tried in turn.
-    fn container_projectile(&self, container: &str, index: usize) -> Option<(i32, i32, bool)> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let list = guard.as_ref()?;
-        let asset = list.get_by_name(container)?;
-        let resolvable = |i: usize| asset.projectiles.get(i);
-        let projectile = resolvable(index)
-            .or_else(|| {
-                list.subattack_projectile_index(asset.id, index)
-                    .and_then(resolvable)
-            })
-            .or_else(|| (asset.projectiles.len() == 1).then(|| &asset.projectiles[0]))?;
-        Some((
-            projectile.min_damage,
-            projectile.max_damage,
-            projectile.armor_piercing,
-        ))
     }
 
     /// Whether the object `id`'s projectile at `projectile_id` is armor-piercing
     /// (bypasses defense). Returns `None` when the object or that projectile is
     /// unknown. Used to value the local player's damage taken from enemy shots.
     pub fn projectile_armor_piercing(&self, id: i32, projectile_id: usize) -> Option<bool> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id))
-            .and_then(|asset| {
-                asset
-                    .projectiles
-                    .get(projectile_id)
-                    .map(|p| p.armor_piercing)
-            })
+        self.with_object(id, |asset| {
+            asset
+                .projectiles
+                .get(projectile_id)
+                .map(|p| p.armor_piercing)
+        })
+        .flatten()
     }
 
     /// Number of distinct projectile types defined on a weapon (e.g. 6 for
     /// Fractal Blades). Returns 1 when the object is unknown or has one type.
     pub fn projectile_type_count(&self, id: i32) -> i32 {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id))
-            .map(|asset| asset.projectiles.len().max(1) as i32)
+        self.with_object(id, |asset| asset.projectiles.len().max(1) as i32)
             .unwrap_or(1)
     }
 
@@ -3921,18 +3967,20 @@ impl AssetManager {
     /// this just before it" hint is checked against the item's declaration first:
     /// a treat that only raises Speed must never be blamed for an Attack change.
     pub fn item_declares_stat_boost(&self, item_id: i32, stat: StatKind) -> bool {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let Some(list) = guard.as_ref() else {
-            return false;
-        };
-        let Some(effects) = list.ability_effects(item_id) else {
-            return false;
-        };
-        effects.effects.iter().any(|e| match e {
-            AbilityEffect::StatBoost(b) => StatKind::parse(&b.stat) == Some(stat),
-            _ => false,
+        self.with_objects(|list| {
+            let Some(effects) = list.ability_effects(item_id) else {
+                return false;
+            };
+            effects.effects.iter().any(|e| match e {
+                AbilityEffect::StatBoost(b) => StatKind::parse(&b.stat) == Some(stat),
+                _ => false,
+            }) || effects.switch.as_ref().is_some_and(|sw| {
+                sw.stat_boosts
+                    .iter()
+                    .any(|b| StatKind::parse(&b.stat) == Some(stat))
+            })
         })
+        .unwrap_or(false)
     }
 
     /// The first equipped enchantment that declares an on-shoot / on-hit self
@@ -3940,15 +3988,15 @@ impl AssetManager {
     /// proc rather than a consumable, so a boost that lands while shooting can be
     /// attributed to the item it came from instead of to an ally's aura.
     pub fn enchant_declaring_stat_boost(&self, enchant_ids: &[u16], stat: StatKind) -> Option<u16> {
-        self.try_load();
-        let guard = self.enchantments.read().unwrap();
-        let list = guard.as_ref()?;
-        enchant_ids.iter().copied().find(|&id| {
-            list.effects(id).iter().any(|eff| {
-                eff.kind == super::enchantments::EnchantEffectKind::StatBoostSelf
-                    && eff.stat == Some(stat)
+        self.with_enchantments(|list| {
+            enchant_ids.iter().copied().find(|&id| {
+                list.effects(id).iter().any(|eff| {
+                    eff.kind == super::enchantments::EnchantEffectKind::StatBoostSelf
+                        && eff.stat == Some(stat)
+                })
             })
         })
+        .flatten()
     }
 
     /// Whether an item's own XML applies condition `effect` to the player
@@ -3956,70 +4004,61 @@ impl AssetManager {
     /// verification on condition boosts (a treat that strips conditions must not
     /// be blamed for one landing).
     pub fn item_declares_condition(&self, item_id: i32, effect: &str) -> bool {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let Some(list) = guard.as_ref() else {
-            return false;
-        };
-        let Some(effects) = list.ability_effects(item_id) else {
-            return false;
-        };
-        effects.effects.iter().any(|e| match e {
-            AbilityEffect::Condition(c) => c.effect.eq_ignore_ascii_case(effect),
-            AbilityEffect::EffectBlast(b) => b.condition.eq_ignore_ascii_case(effect),
-            _ => false,
+        self.with_objects(|list| {
+            let Some(effects) = list.ability_effects(item_id) else {
+                return false;
+            };
+            effects.effects.iter().any(|e| match e {
+                AbilityEffect::Condition(c) => c.effect.eq_ignore_ascii_case(effect),
+                AbilityEffect::EffectBlast(b) => b.condition.eq_ignore_ascii_case(effect),
+                _ => false,
+            }) || effects.switch.as_ref().is_some_and(|sw| {
+                sw.conditions
+                    .iter()
+                    .any(|c| c.effect.eq_ignore_ascii_case(effect))
+            })
         })
+        .unwrap_or(false)
     }
 
     /// Returns the object's base defense (enemy DEF from game data), or `None`
     /// if the object is unknown. Used to reduce our self-computed hit damage for
     /// bosses, whose DEF is never sent in packets (only players broadcast DEF).
     pub fn object_defense(&self, id: i32) -> Option<i32> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id))
-            .map(|asset| asset.defense)
+        self.with_object(id, |asset| asset.defense)
     }
 
     /// Enemy collision hitbox scale (`CustomHitbox scale`, default 1.0 when the
     /// object is unknown or has no custom hitbox). Used to size the target
     /// circle when testing whether Lethal Strike side procs actually land.
     pub fn enemy_hitbox_scale(&self, id: i32) -> f32 {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id))
-            .map(|asset| asset.hitbox_scale)
+        self.with_object(id, |asset| asset.hitbox_scale)
             .unwrap_or(1.0)
     }
 
     /// Lethal Strike proc params for an item type (rogue cloaks only).
     /// Returns `None` for items without the buff (all non-cloak items).
     pub fn lethal_strike_params(&self, id: i32) -> Option<LethalStrikeParams> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id))
-            .and_then(|asset| asset.lethal_strike)
+        self.with_object(id, |asset| asset.lethal_strike).flatten()
     }
 
     /// Locally-computable damaging ability effects (DetonateHex / PoisonGrenade)
     /// for an ability item, or `None` when the item deals no self-computable
     /// ability damage. Cloned so the assets lock isn't held by the caller.
     pub fn ability_effects(&self, id: i32) -> Option<AbilityEffects> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.ability_effects(id).cloned())
+        self.with_objects(|list| list.ability_effects(id).cloned())
+            .flatten()
+    }
+
+    /// Whether `child_id` is an external `BulletCreate` container item created
+    /// by `ability_id`'s activations (Midnight Star's afterimage proc items,
+    /// for example). Checks under the read lock without cloning the effects.
+    pub fn is_bullet_create_child(&self, ability_id: i32, child_id: i32) -> bool {
+        self.with_objects(|list| {
+            list.ability_effects(ability_id)
+                .is_some_and(|fx| fx.bullet_create_children.contains(&child_id))
+        })
+        .unwrap_or(false)
     }
 
     /// How long after its activation an ability can still own a bulletless
@@ -4036,47 +4075,28 @@ impl AssetManager {
     /// weapon item, cloned so the assets lock isn't held by the caller. Empty
     /// vec when the item is unknown or has no such procs.
     pub fn weapon_procs(&self, id: i32) -> Vec<super::object_list::WeaponProc> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.weapon_procs(id).to_vec())
+        self.with_objects(|list| list.weapon_procs(id).to_vec())
             .unwrap_or_default()
     }
 
     /// Primary-attack fire attributes `(rate_of_fire, num_projectiles)` for a
     /// weapon item, from equip.xml. `None` if the item is unknown.
     pub fn weapon_fire(&self, id: i32) -> Option<(f32, i32)> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.weapon_fire(id))
+        self.with_objects(|list| list.weapon_fire(id)).flatten()
     }
 
     /// Flat stat bonuses granted while the item is equipped (equip.xml
     /// `ActivateOnEquip` IncrementStat). `None` if the item is unknown.
     pub fn item_stat_bonuses(&self, id: i32) -> Option<super::StatBonuses> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.item_stat_bonuses(id))
+        self.with_objects(|list| list.item_stat_bonuses(id))
+            .flatten()
     }
 
     /// Base XP-gain bonus percentage for an equipped item (equip.xml
     /// `<XPBonus>`; shown on tooltips as "XP Bonus: N%"). 0 when the item is
     /// unknown or has no XP bonus.
     pub fn item_fame_bonus(&self, id: i32) -> i32 {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.item_fame_bonus(id))
+        self.with_objects(|list| list.item_fame_bonus(id))
             .unwrap_or(0)
     }
 
@@ -4084,24 +4104,14 @@ impl AssetManager {
     /// `(stat, percent, stat_relative_to)`. Empty when the item is unknown or
     /// has no relative-stat effects.
     pub fn item_stat_relatives(&self, id: i32) -> Vec<(super::StatKind, f32, super::StatKind)> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.item_stat_relatives(id).to_vec())
+        self.with_objects(|list| list.item_stat_relatives(id).to_vec())
             .unwrap_or_default()
     }
 
     /// Parsed `<Mutators>` effects for an enchantment type ID. Empty when the
     /// enchant is unknown or carries no modeled effects.
     pub fn enchant_effects(&self, type_id: u16) -> Vec<super::EnchantEffect> {
-        self.try_load();
-        self.enchantments
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.effects(type_id).to_vec())
+        self.with_enchantments(|list| list.effects(type_id).to_vec())
             .unwrap_or_default()
     }
 
@@ -4113,36 +4123,29 @@ impl AssetManager {
     /// weapon with no damage enchants rolls exactly as before.
     pub fn weapon_damage_enchant_mult(&self, enchant_ids: &[u16], proj_index: usize) -> (f32, f32) {
         use super::enchantments::EnchantEffectKind;
-        self.try_load();
-        let guard = self.enchantments.read().unwrap();
-        let Some(list) = guard.as_ref() else {
-            return (1.0, 1.0);
-        };
-        let (mut min_mult, mut max_mult) = (1.0f32, 1.0f32);
-        for &id in enchant_ids {
-            for eff in list.effects(id) {
-                let applies = eff.projectile_id < 0 || eff.projectile_id as usize == proj_index;
-                if !applies {
-                    continue;
-                }
-                match eff.kind {
-                    EnchantEffectKind::MultiplyMinDamage => min_mult *= eff.amount,
-                    EnchantEffectKind::MultiplyMaxDamage => max_mult *= eff.amount,
-                    _ => {}
+        self.with_enchantments(|list| {
+            let (mut min_mult, mut max_mult) = (1.0f32, 1.0f32);
+            for &id in enchant_ids {
+                for eff in list.effects(id) {
+                    let applies = eff.projectile_id < 0 || eff.projectile_id as usize == proj_index;
+                    if !applies {
+                        continue;
+                    }
+                    match eff.kind {
+                        EnchantEffectKind::MultiplyMinDamage => min_mult *= eff.amount,
+                        EnchantEffectKind::MultiplyMaxDamage => max_mult *= eff.amount,
+                        _ => {}
+                    }
                 }
             }
-        }
-        (min_mult, max_mult)
+            (min_mult, max_mult)
+        })
+        .unwrap_or((1.0, 1.0))
     }
 
     /// Whether an object ID is a Portal-class object (cheap, no clone).
     pub fn is_portal_object(&self, id: i32) -> bool {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|list| list.is_portal(id))
+        self.with_objects(|list| list.is_portal(id))
             .unwrap_or(false)
     }
 
@@ -4150,46 +4153,65 @@ impl AssetManager {
     /// id is unknown or not slotted equipment. Used to evaluate mission
     /// `wornRestriction` requirements against a character's equipped items.
     pub fn item_slot_type(&self, id: i32) -> i32 {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id))
-            .map(|asset| asset.slot_type)
-            .unwrap_or(0)
+        self.with_object(id, |asset| asset.slot_type).unwrap_or(0)
     }
 
     /// Build an `ItemCategorizer` from the loaded object list.
     ///
     /// Returns `None` if the object list has not been loaded yet.
     pub fn build_categorizer(&self) -> Option<ItemCategorizer> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(ItemCategorizer::from_object_list)
+        self.with_objects(ItemCategorizer::from_object_list)
+    }
+
+    /// Return the cached shared `ItemCategorizer` (built lazily once from `ObjectList`).
+    pub fn categorizer(&self) -> Option<std::sync::Arc<ItemCategorizer>> {
+        self.with_loaded(|assets| {
+            let objects = assets.objects.as_ref()?;
+            Some(std::sync::Arc::clone(assets.categorizer.get_or_init(
+                || std::sync::Arc::new(ItemCategorizer::from_object_list(objects)),
+            )))
+        })
+        .flatten()
+    }
+
+    /// All emote objects as `(object_id, internal_name, display_name)`, sorted
+    /// by internal name. Internal names are used to derive in-game `:code:`
+    /// emote identifiers.
+    pub fn emote_objects(&self) -> Vec<(i32, String, String)> {
+        self.with_objects(|list| {
+            let mut out: Vec<(i32, String, String)> = list
+                .iter()
+                .filter(|asset| asset.class == "Emote")
+                .map(|asset| (asset.id, asset.id_name.clone(), asset.display_name.clone()))
+                .collect();
+            out.sort_by(|a, b| a.1.cmp(&b.1));
+            out
+        })
+        .unwrap_or_default()
     }
 
     /// Get object ID by id_name (internal name like "Sigma_Werewolf").
     pub fn object_id_for_name(&self, id_name: &str) -> Option<i32> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.id_for_name(id_name))
+        self.with_objects(|list| list.id_for_name(id_name))
+            .flatten()
+    }
+
+    /// Resolve a realm encounter `id_name` to its active object ID, preferring
+    /// the Realm Rework `"New <id_name>"` variant (which carries live seasonal
+    /// reskin names and sprites) before falling back to an exact `id_name` match.
+    pub fn encounter_id_for_name(&self, id_name: &str) -> Option<i32> {
+        if !id_name.starts_with("New ") {
+            if let Some(id) = self.object_id_for_name(&format!("New {id_name}")) {
+                return Some(id);
+            }
+        }
+        self.object_id_for_name(id_name)
     }
 
     /// Get object ID by display name (the in-game item name, e.g. "Crown").
     pub fn object_id_for_display_name(&self, display_name: &str) -> Option<i32> {
-        self.try_load();
-        self.objects
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.id_for_display_name(display_name))
+        self.with_objects(|list| list.id_for_display_name(display_name))
+            .flatten()
     }
 
     /// Resolve the base dungeon-key object id for a dungeon display name, for
@@ -4213,12 +4235,7 @@ impl AssetManager {
     /// all trigger the same realm-event notification. Returns just `[id]` if the
     /// object is unknown or has no display name.
     pub fn ids_sharing_display_name(&self, id: i32) -> Vec<i32> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let Some(list) = guard.as_ref() else {
-            return vec![id];
-        };
-        match list.name(id) {
+        self.with_objects(|list| match list.name(id) {
             Some(name) if !name.is_empty() => {
                 let ids = list.ids_for_display_name(name);
                 if ids.is_empty() {
@@ -4228,7 +4245,8 @@ impl AssetManager {
                 }
             }
             _ => vec![id],
-        }
+        })
+        .unwrap_or_else(|| vec![id])
     }
 
     /// Resolve a killer name (from a Death packet) to a sprite object id.
@@ -4244,83 +4262,63 @@ impl AssetManager {
         if killer.is_empty() {
             return None;
         }
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let list = guard.as_ref()?;
+        self.with_loaded(|assets| {
+            let list = assets.objects.as_ref()?;
+            let atlas = assets.sprites.as_ref()?;
 
-        // Some distinct objects share a display name (e.g. two "Sunken Treasure"
-        // objects, or lore aliases like "King Azamoth" for The Forgotten King).
-        // An explicit id override resolves those authoritatively.
-        let override_id = KILLER_SPRITE_ID_OVERRIDES
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(killer))
-            .map(|(_, id)| *id);
+            let override_id = KILLER_SPRITE_ID_OVERRIDES
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(killer))
+                .map(|(_, id)| *id);
 
-        // A valid drop source is an enemy, boss, or lootable crate/chest -- all
-        // `Character`-class in the catalog -- never an environmental structure,
-        // portal, or beam that may share the display name.
-        let is_valid_source = |id: i32| -> bool {
-            is_curated_boss_type(id)
-                || is_treasure_crate_type(id)
-                || list
-                    .get(id)
-                    .map(|a| a.class == "Character")
-                    .unwrap_or(false)
-        };
+            let is_valid_source = |id: i32| -> bool {
+                is_curated_boss_type(id)
+                    || is_treasure_crate_type(id)
+                    || list
+                        .get(id)
+                        .map(|a| a.class == "Character")
+                        .unwrap_or(false)
+            };
 
-        let candidates = [
-            override_id,
-            // Prefer the exact internal name: the canonical enemy/crate object
-            // (real bosses often have an empty display name, with the shared
-            // display name carried by a portal/beam/marker object instead).
-            list.id_for_name(killer),
-            list.id_for_display_name(killer),
-            // Strip parenthetical suffix e.g. "Inspector Stromwell (Expert)"
-            killer.rsplit_once(" (").and_then(|(base, _)| {
-                let base = base.trim();
-                list.id_for_name(base)
-                    .or_else(|| list.id_for_display_name(base))
-            }),
-        ];
+            let candidates = [
+                override_id,
+                list.id_for_name(killer),
+                list.id_for_display_name(killer),
+                killer.rsplit_once(" (").and_then(|(base, _)| {
+                    let base = base.trim();
+                    list.id_for_name(base)
+                        .or_else(|| list.id_for_display_name(base))
+                }),
+            ];
 
-        let sprites = self.sprites.read().unwrap();
-        let atlas = sprites.as_ref()?;
-
-        for (idx, candidate) in candidates.into_iter().flatten().enumerate() {
-            // The explicit override (idx 0) is authoritative; every other
-            // candidate must be a valid drop source to be eligible.
-            if idx != 0 && !is_valid_source(candidate) {
-                continue;
-            }
-            if let Some(obj) = list.get(candidate) {
-                if let Some(tex) = obj.primary_texture() {
-                    if tex.name != "invisible" && atlas.get_sprite(&tex.name, tex.index).is_some() {
-                        return Some(candidate);
+            for (idx, candidate) in candidates.into_iter().flatten().enumerate() {
+                if idx != 0 && !is_valid_source(candidate) {
+                    continue;
+                }
+                if let Some(obj) = list.get(candidate) {
+                    if let Some(tex) = obj.primary_texture() {
+                        if tex.name != "invisible"
+                            && atlas.get_sprite(&tex.name, tex.index).is_some()
+                        {
+                            return Some(candidate);
+                        }
                     }
                 }
             }
-        }
-        None
+            None
+        })
+        .flatten()
     }
 
     /// Get the name for a tile ID.
     pub fn tile_name(&self, id: i32) -> Option<String> {
-        self.try_load();
-        self.tiles
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.name(id).map(|s| s.to_string()))
+        self.with_tiles(|list| list.name(id).map(|s| s.to_string()))
+            .flatten()
     }
 
     /// Get full asset data for a tile ID.
     pub fn get_tile(&self, id: i32) -> Option<TileAsset> {
-        self.try_load();
-        self.tiles
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.get(id).cloned())
+        self.with_tiles(|list| list.get(id).cloned()).flatten()
     }
 
     /// Get sprite data for an object ID.
@@ -4328,41 +4326,26 @@ impl AssetManager {
     /// This looks up the texture reference for the object, then finds
     /// the corresponding sprite coordinates in the atlas.
     pub fn get_object_sprite(&self, id: i32) -> Option<SpriteData> {
-        self.try_load();
-
-        // A few objects list their intended character sprite after grave/spawner
-        // art, so render an explicit override sheet+index when present.
-        if let Some((sheet, index)) = super::object_list::sprite_texture_override(id) {
-            let sprites = self.sprites.read().unwrap();
-            return sprites.as_ref()?.get_sprite(sheet, index).copied();
-        }
-
-        // Get the object's texture reference
-        let objects = self.objects.read().unwrap();
-        let obj = match objects.as_ref()?.get(id) {
-            Some(o) => o,
-            None => {
-                tracing::trace!(
-                    "get_object_sprite: no object found for id={} (0x{:04X})",
-                    id,
-                    id
-                );
-                return None;
+        self.with_loaded(|assets| {
+            let atlas = assets.sprites.as_ref()?;
+            if let Some((sheet, index)) = super::object_list::sprite_texture_override(id) {
+                return atlas.get_sprite(sheet, index).copied();
             }
-        };
-        let texture = match obj.primary_texture() {
-            Some(t) => t,
-            None => {
-                return None;
-            }
-        };
-
-        // Look up sprite in atlas
-        let sprites = self.sprites.read().unwrap();
-        sprites
-            .as_ref()?
-            .get_sprite(&texture.name, texture.index)
-            .copied()
+            let obj = match assets.objects.as_ref()?.get(id) {
+                Some(o) => o,
+                None => {
+                    tracing::trace!(
+                        "[ASSETS] get_object_sprite: no object found for id={} (0x{:04X})",
+                        id,
+                        id
+                    );
+                    return None;
+                }
+            };
+            let texture = obj.primary_texture()?;
+            atlas.get_sprite(&texture.name, texture.index).copied()
+        })
+        .flatten()
     }
 
     /// Get sprite data for an object ID with a specific direction.
@@ -4379,29 +4362,22 @@ impl AssetManager {
     ///
     /// Falls back to direction 0 if the requested direction isn't available.
     pub fn get_object_sprite_with_direction(&self, id: i32, direction: i32) -> Option<SpriteData> {
-        self.try_load();
-
-        // Get the object's texture reference
-        let objects = self.objects.read().unwrap();
-        let obj = objects.as_ref()?.get(id)?;
-        let texture = obj.primary_texture()?;
-
-        // Look up sprite with direction in atlas
-        let sprites = self.sprites.read().unwrap();
-        sprites
-            .as_ref()?
-            .get_sprite_with_direction(&texture.name, texture.index, direction)
-            .copied()
+        self.with_loaded(|assets| {
+            let obj = assets.objects.as_ref()?.get(id)?;
+            let texture = obj.primary_texture()?;
+            assets
+                .sprites
+                .as_ref()?
+                .get_sprite_with_direction(&texture.name, texture.index, direction)
+                .copied()
+        })
+        .flatten()
     }
 
     /// Get sprite data by sheet name and index directly.
     pub fn get_sprite(&self, sheet_name: &str, index: i32) -> Option<SpriteData> {
-        self.try_load();
-        self.sprites
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|atlas| atlas.get_sprite(sheet_name, index).copied())
+        self.with_sprites(|atlas| atlas.get_sprite(sheet_name, index).copied())
+            .flatten()
     }
 
     /// Get dye rendering info for an item (mask sprite + fill style).
@@ -4410,37 +4386,26 @@ impl AssetManager {
     /// non-zero `Tex1` or `Tex2` value, meaning it should be rendered with
     /// mask-based compositing (solid-color dyes or tiled textile patterns).
     pub fn get_item_dye_info(&self, id: i32) -> Option<DyeInfo> {
-        self.try_load();
-
-        let objects = self.objects.read().unwrap();
-        let obj = objects.as_ref()?.get(id)?;
-
-        if !obj.has_dye_data() {
-            return None;
-        }
-
-        let mask_tex = obj.mask.as_ref()?;
-
-        // Resolve fill style from Tex1/Tex2
         use super::object_list::TexInfo;
-        let style = match obj.tex_info() {
-            TexInfo::Color(r, g, b) => DyeStyle::SolidColor(r, g, b),
-            TexInfo::Textile { sheet, index } => {
-                let sprites = self.sprites.read().unwrap();
-                let tex_sprite = sprites.as_ref()?.get_sprite(sheet, index)?.clone();
-                DyeStyle::TextilePattern(tex_sprite)
+        self.with_loaded(|assets| {
+            let obj = assets.objects.as_ref()?.get(id)?;
+            if !obj.has_dye_data() {
+                return None;
             }
-            TexInfo::None => return None,
-        };
-
-        // Look up the mask sprite in the atlas
-        let sprites = self.sprites.read().unwrap();
-        let mask_sprite = sprites
-            .as_ref()?
-            .get_sprite(&mask_tex.name, mask_tex.index)?
-            .clone();
-
-        Some(DyeInfo { mask_sprite, style })
+            let mask_tex = obj.mask.as_ref()?;
+            let atlas = assets.sprites.as_ref()?;
+            let style = match obj.tex_info() {
+                TexInfo::Color(r, g, b) => DyeStyle::SolidColor(r, g, b),
+                TexInfo::Textile { sheet, index } => {
+                    let tex_sprite = atlas.get_sprite(sheet, index)?.clone();
+                    DyeStyle::TextilePattern(tex_sprite)
+                }
+                TexInfo::None => return None,
+            };
+            let mask_sprite = atlas.get_sprite(&mask_tex.name, mask_tex.index)?.clone();
+            Some(DyeInfo { mask_sprite, style })
+        })
+        .flatten()
     }
 
     /// Get character dye rendering info from dynamic tex1/tex2 values.
@@ -4460,69 +4425,66 @@ impl AssetManager {
         if tex1 == 0 && tex2 == 0 {
             return None;
         }
-
-        self.try_load();
-
-        // Get the character's sprite data (which includes mask position)
-        let sprite = self.get_object_sprite_with_direction(sprite_id, direction)?;
-        let mask_pos = sprite.mask.as_ref()?;
-
-        // Build a SpriteData for the mask region on the characters_masks atlas (ID 3)
-        let mask_sprite = SpriteData {
-            atlas_id: 3, // characters_masks atlas
-            x: mask_pos.x as i32,
-            y: mask_pos.y as i32,
-            width: mask_pos.width as i32,
-            height: mask_pos.height as i32,
-            color: [255, 255, 255, 255],
-            mask: None,
-        };
-
-        // Decode tex1/tex2 into dye styles.
-        // API values can be either direct encodings (0x01RRGGBB, 0x04/05/09/0A textiles)
-        // or dye item type IDs (small values like 4644) that need ObjectList lookup.
         use super::object_list::TexInfo;
-        let resolve_tex = |tex: u32| -> Option<DyeStyle> {
-            let info = match super::object_list::decode_tex(tex) {
-                TexInfo::None if tex != 0 => {
-                    // Not a direct encoding - try as dye item type ID
-                    let objects = self.objects.read().unwrap();
-                    let obj = objects.as_ref()?.get(tex as i32)?;
-                    obj.tex_info()
-                }
-                other => other,
+        self.with_loaded(|assets| {
+            let objects = assets.objects.as_ref()?;
+            let obj = objects.get(sprite_id)?;
+            let texture = obj.primary_texture()?;
+            let atlas = assets.sprites.as_ref()?;
+            let sprite = atlas
+                .get_sprite_with_direction(&texture.name, texture.index, direction)
+                .copied()?;
+            let mask_pos = sprite.mask.as_ref()?;
+
+            let mask_sprite = SpriteData {
+                atlas_id: 3,
+                x: mask_pos.x as i32,
+                y: mask_pos.y as i32,
+                width: mask_pos.width as i32,
+                height: mask_pos.height as i32,
+                color: [255, 255, 255, 255],
+                mask: None,
             };
-            match info {
-                TexInfo::Color(r, g, b) => Some(DyeStyle::SolidColor(r, g, b)),
-                TexInfo::Textile { sheet, index } => {
-                    let sprites = self.sprites.read().unwrap();
-                    let tex_sprite = sprites.as_ref()?.get_sprite(sheet, index)?.clone();
-                    Some(DyeStyle::TextilePattern(tex_sprite))
+
+            let resolve_tex = |tex: u32| -> Option<DyeStyle> {
+                let info = match super::object_list::decode_tex(tex) {
+                    TexInfo::None if tex != 0 => {
+                        let dye_obj = objects.get(tex as i32)?;
+                        dye_obj.tex_info()
+                    }
+                    other => other,
+                };
+                match info {
+                    TexInfo::Color(r, g, b) => Some(DyeStyle::SolidColor(r, g, b)),
+                    TexInfo::Textile { sheet, index } => {
+                        let tex_sprite = atlas.get_sprite(sheet, index)?.clone();
+                        Some(DyeStyle::TextilePattern(tex_sprite))
+                    }
+                    TexInfo::None => None,
                 }
-                TexInfo::None => None,
+            };
+
+            let clothing = resolve_tex(tex1);
+            let accessory = resolve_tex(tex2);
+            if clothing.is_none() && accessory.is_none() {
+                return None;
             }
-        };
-
-        let clothing = resolve_tex(tex1);
-        let accessory = resolve_tex(tex2);
-
-        if clothing.is_none() && accessory.is_none() {
-            return None;
-        }
-
-        Some(CharacterDyeInfo {
-            mask_sprite,
-            clothing,
-            accessory,
+            Some(CharacterDyeInfo {
+                mask_sprite,
+                clothing,
+                accessory,
+            })
         })
+        .flatten()
     }
 
     /// Get sprite data for an enchantment by its type ID.
     pub fn get_enchant_sprite(&self, type_id: u16) -> Option<SpriteData> {
-        self.try_load();
-        let enchantments = self.enchantments.read().unwrap();
-        let (sheet, index) = enchantments.as_ref()?.texture(type_id)?;
-        self.get_sprite(sheet, index)
+        self.with_loaded(|assets| {
+            let (sheet, index) = assets.enchantments.as_ref()?.texture(type_id)?;
+            assets.sprites.as_ref()?.get_sprite(sheet, index).copied()
+        })
+        .flatten()
     }
 
     /// Get the path to a sprite atlas PNG file.
@@ -4572,14 +4534,14 @@ impl AssetManager {
     fn required_assets_missing(assets_dir: &Path) -> bool {
         let collection_icon = assets_dir.join("sprites").join("CollectionIcon.png");
         if !collection_icon.exists() {
-            tracing::info!(
+            tracing::debug!(
                 "[ASSETS] CollectionIcon.png missing - re-extraction needed for category icons"
             );
             return true;
         }
         let modifiers = assets_dir.join("xml").join("mods.xml");
         if !modifiers.exists() {
-            tracing::info!(
+            tracing::debug!(
                 "[ASSETS] mods.xml missing - re-extraction needed for dungeon modifiers"
             );
             return true;
@@ -4598,7 +4560,7 @@ impl AssetManager {
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
             Err(error) => {
-                tracing::info!(
+                tracing::debug!(
                     "[ASSETS] ObjectID.list could not be read ({error}) - re-extraction needed"
                 );
                 return true;
@@ -4611,7 +4573,7 @@ impl AssetManager {
         {
             Some(line) => {
                 if line.split(';').count() < 14 {
-                    tracing::info!(
+                    tracing::debug!(
                         "[ASSETS] ObjectID.list uses old format - re-extraction needed for enemy hitbox data"
                     );
                     return true;
@@ -4619,7 +4581,7 @@ impl AssetManager {
                 false
             }
             None => {
-                tracing::info!("[ASSETS] ObjectID.list has no entries - re-extraction needed");
+                tracing::debug!("[ASSETS] ObjectID.list has no entries - re-extraction needed");
                 true
             }
         }
@@ -4633,7 +4595,10 @@ impl AssetManager {
         let resources_path = find_resources_assets()
             .ok_or_else(|| "Could not find resources.assets - is RotMG installed?".to_string())?;
 
-        tracing::info!("Found resources.assets at: {:?}", resources_path);
+        tracing::debug!(
+            "[ASSETS] Found resources.assets at: {}",
+            crate::logging::redact_path(&resources_path)
+        );
 
         // Determine output directory
         let output_dir = self
@@ -4643,7 +4608,10 @@ impl AssetManager {
             .clone()
             .unwrap_or_else(default_assets_dir);
 
-        tracing::info!("Extracting assets to: {:?}", output_dir);
+        tracing::debug!(
+            "[ASSETS] Extracting assets to: {}",
+            crate::logging::redact_path(&output_dir)
+        );
 
         // Create output directory
         std::fs::create_dir_all(&output_dir)
@@ -4656,7 +4624,7 @@ impl AssetManager {
             .map_err(|e| format!("Extraction failed: {}", e))?;
 
         tracing::info!(
-            "Extraction complete: {} XML files, {} sprites, {} objects, {} tiles",
+            "[ASSETS] Extraction complete: {} XML files, {} sprites, {} objects, {} tiles",
             result.xml_files,
             result.sprites,
             result.objects,
@@ -4674,12 +4642,15 @@ impl AssetManager {
             Self::save_assets_stamp(stamp, None);
         }
 
-        // Reload assets
-        *self.initialized.write().unwrap() = false;
-        *self.failed_at.write().unwrap() = None;
-        // Invalidate the derived category cache so it rebuilds from the freshly
-        // extracted object list rather than serving stale data.
-        *self.dungeon_categories.write().unwrap() = None;
+        // Reload assets atomically under load_lock.
+        {
+            let _attempt = match self.load_lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *self.loaded.write().unwrap() = None;
+            *self.failed_at.write().unwrap() = None;
+        }
         self.try_load();
 
         if !result.errors.is_empty() {
@@ -4707,13 +4678,23 @@ impl AssetManager {
         if let Some(dir) = find_assets_dir() {
             self.set_assets_dir(&dir);
 
-            // Check if assets are stale (game updated since last extraction)
-            if self.assets_are_stale() {
-                tracing::info!(
-                    "[ASSETS] Game update detected - resources.assets changed, re-extracting"
-                );
+            // Check staleness and format/file completeness BEFORE try_load() so
+            // an outdated extract isn't parsed once only to be discarded and
+            // re-parsed after re-extraction.
+            let stale = self.assets_are_stale_with(live_settings);
+            let needs_update = !stale
+                && (Self::object_list_needs_format_update(&dir.join("ObjectID.list"))
+                    || Self::required_assets_missing(&dir));
+
+            if stale || needs_update {
+                if stale {
+                    tracing::info!(
+                        "[ASSETS] Game update detected - resources.assets changed, re-extracting"
+                    );
+                } else {
+                    tracing::info!("[ASSETS] Re-extracting for ObjectID.list format update");
+                }
                 self.extract_assets()?;
-                // Update live settings so on_exit won't overwrite the stamp
                 if let Some(stamp) = get_resources_assets_stamp() {
                     Self::save_assets_stamp(stamp, live_settings);
                 }
@@ -4721,31 +4702,12 @@ impl AssetManager {
             }
 
             if self.try_load() {
-                // Check if ObjectID.list format is outdated (e.g., missing dye fields)
-                // or a required sprite sheet (CollectionIcon) is missing.
-                let needs_update = self
-                    .assets_dir
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .map(|d| {
-                        Self::object_list_needs_format_update(&d.join("ObjectID.list"))
-                            || Self::required_assets_missing(d)
-                    })
-                    .unwrap_or(false);
-                if needs_update {
-                    tracing::info!("[ASSETS] Re-extracting for ObjectID.list format update");
-                    self.extract_assets()?;
-                    if let Some(stamp) = get_resources_assets_stamp() {
-                        Self::save_assets_stamp(stamp, live_settings);
-                    }
-                }
                 return Ok(());
             }
 
             tracing::warn!(
-                "[ASSETS] Assets at {:?} could not be loaded ({}); re-extracting",
-                dir,
+                "[ASSETS] Assets at {} could not be loaded ({}); re-extracting",
+                crate::logging::redact_path(&dir),
                 self.last_error()
                     .unwrap_or_else(|| "unknown error".to_string())
             );
@@ -4778,6 +4740,13 @@ impl AssetManager {
     /// Returns true when the game has been updated since assets were last
     /// extracted (i.e., a re-extraction is needed).
     pub fn assets_are_stale(&self) -> bool {
+        self.assets_are_stale_with(None)
+    }
+
+    fn assets_are_stale_with(
+        &self,
+        live_settings: Option<&std::sync::Arc<std::sync::RwLock<crate::settings::Settings>>>,
+    ) -> bool {
         let current_stamp = match get_resources_assets_stamp() {
             Some(s) => s,
             None => {
@@ -4786,10 +4755,12 @@ impl AssetManager {
             }
         };
 
-        let saved_stamp = {
-            use crate::settings::Settings;
-            Settings::load().assets_stamp
-        };
+        let saved_stamp = live_settings
+            .and_then(|s| s.read().ok().map(|guard| guard.assets_stamp))
+            .unwrap_or_else(|| {
+                use crate::settings::Settings;
+                Settings::load_quiet().assets_stamp
+            });
 
         match saved_stamp {
             Some(saved) if saved == current_stamp => {
@@ -4800,7 +4771,7 @@ impl AssetManager {
                 false
             }
             Some(saved) => {
-                tracing::info!(
+                tracing::debug!(
                     "[ASSETS] Assets stamp mismatch: saved={}, current={}",
                     saved,
                     current_stamp
@@ -4810,7 +4781,7 @@ impl AssetManager {
             None => {
                 // No saved stamp - we can't reliably determine if existing
                 // assets match the current resources.assets, so re-extract.
-                tracing::info!(
+                tracing::debug!(
                     "[ASSETS] No saved assets stamp - re-extracting to ensure assets are current (resources.assets stamp: {})",
                     current_stamp
                 );
@@ -4830,7 +4801,7 @@ impl AssetManager {
         use crate::settings::Settings;
 
         // Always persist to disk
-        let mut settings = Settings::load();
+        let mut settings = Settings::load_quiet();
         settings.assets_stamp = Some(stamp);
         settings.save();
 
@@ -4841,20 +4812,28 @@ impl AssetManager {
             }
         }
 
-        tracing::info!("[ASSETS] Saved assets stamp: {}", stamp);
+        tracing::debug!("[ASSETS] Saved assets stamp: {}", stamp);
     }
 
     /// Get statistics about loaded assets.
     pub fn stats(&self) -> AssetStats {
-        let objects = self.objects.read().unwrap();
-        let tiles = self.tiles.read().unwrap();
-        let sprites = self.sprites.read().unwrap();
-
-        AssetStats {
-            objects_loaded: objects.as_ref().map(|l| l.len()).unwrap_or(0),
-            tiles_loaded: tiles.as_ref().map(|l| l.len()).unwrap_or(0),
-            sprite_sheets: sprites.as_ref().map(|a| a.sheet_count()).unwrap_or(0),
-            sprites_loaded: sprites.as_ref().map(|a| a.sprite_count()).unwrap_or(0),
+        let guard = self.loaded.read().unwrap();
+        match guard.as_ref() {
+            Some(assets) => AssetStats {
+                objects_loaded: assets.objects.as_ref().map(|l| l.len()).unwrap_or(0),
+                tiles_loaded: assets.tiles.as_ref().map(|l| l.len()).unwrap_or(0),
+                sprite_sheets: assets
+                    .sprites
+                    .as_ref()
+                    .map(|a| a.sheet_count())
+                    .unwrap_or(0),
+                sprites_loaded: assets
+                    .sprites
+                    .as_ref()
+                    .map(|a| a.sprite_count())
+                    .unwrap_or(0),
+            },
+            None => AssetStats::default(),
         }
     }
 
@@ -4863,55 +4842,43 @@ impl AssetManager {
     /// Get all item IDs that originate from a given dungeon.
     /// Derived from ORG_ labels on loaded items.
     pub fn dungeon_items(&self, dungeon_name: &str) -> Vec<i32> {
-        self.try_load();
-        let guard = self.dungeon_data.read().unwrap();
-        match guard.as_ref() {
-            Some(data) => data.items_for_dungeon(dungeon_name),
-            None => Vec::new(),
-        }
+        self.with_dungeon_data(|data| data.items_for_dungeon(dungeon_name))
+            .unwrap_or_default()
     }
 
     /// Get dungeon names that a given item originates from.
     /// Derived from ORG_ labels on the item.
     pub fn item_dungeons(&self, item_id: i32) -> Vec<&'static str> {
-        self.try_load();
-        let guard = self.dungeon_data.read().unwrap();
-        match guard.as_ref() {
-            Some(data) => data.dungeons_for_item(item_id),
-            None => Vec::new(),
-        }
+        self.with_dungeon_data(|data| data.dungeons_for_item(item_id))
+            .unwrap_or_default()
     }
 
     /// Returns the set of object type IDs that have the BOSS label (excluding BOSS_SPAWNED).
     pub fn boss_type_ids(&self) -> HashSet<i32> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let Some(obj_list) = guard.as_ref() else {
-            return HashSet::new();
-        };
-        obj_list
-            .iter_with_ids()
-            .filter(|(_, asset)| {
-                let labels = &asset.labels;
-                labels.split(',').any(|l| l == "BOSS")
-                    && !labels.split(',').any(|l| l == "BOSS_SPAWNED")
-            })
-            .map(|(id, _)| *id)
-            .collect::<HashSet<i32>>()
+        self.with_objects(|obj_list| {
+            obj_list
+                .iter_with_ids()
+                .filter(|(_, asset)| {
+                    let labels = &asset.labels;
+                    labels.split(',').any(|l| l == "BOSS")
+                        && !labels.split(',').any(|l| l == "BOSS_SPAWNED")
+                })
+                .map(|(id, _)| *id)
+                .collect::<HashSet<i32>>()
+        })
+        .unwrap_or_default()
     }
 
     /// Get all item IDs that have the MARK label.
     pub fn mark_item_ids(&self) -> HashSet<i32> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let Some(obj_list) = guard.as_ref() else {
-            return HashSet::new();
-        };
-        obj_list
-            .iter_with_ids()
-            .filter(|(_, asset)| asset.labels.split(',').any(|l| l == "MARK"))
-            .map(|(id, _)| *id)
-            .collect::<HashSet<i32>>()
+        self.with_objects(|obj_list| {
+            obj_list
+                .iter_with_ids()
+                .filter(|(_, asset)| asset.labels.split(',').any(|l| l == "MARK"))
+                .map(|(id, _)| *id)
+                .collect::<HashSet<i32>>()
+        })
+        .unwrap_or_default()
     }
 
     /// Item ids of boss completion Marks (label `MARK` with an id name of the
@@ -4919,18 +4886,17 @@ impl AssetManager {
     /// dungeon's main boss, so a bag holding one is definitively that boss's
     /// drop. Excludes non-boss `MARK`-labelled items (e.g. Essences, Vials).
     pub fn boss_mark_item_ids(&self) -> HashSet<i32> {
-        self.try_load();
-        let guard = self.objects.read().unwrap();
-        let Some(obj_list) = guard.as_ref() else {
-            return HashSet::new();
-        };
-        obj_list
-            .iter_with_ids()
-            .filter(|(_, asset)| {
-                asset.labels.split(',').any(|l| l == "MARK") && asset.id_name.starts_with("Mark of")
-            })
-            .map(|(id, _)| *id)
-            .collect::<HashSet<i32>>()
+        self.with_objects(|obj_list| {
+            obj_list
+                .iter_with_ids()
+                .filter(|(_, asset)| {
+                    asset.labels.split(',').any(|l| l == "MARK")
+                        && asset.id_name.starts_with("Mark of")
+                })
+                .map(|(id, _)| *id)
+                .collect::<HashSet<i32>>()
+        })
+        .unwrap_or_default()
     }
 }
 
@@ -4987,6 +4953,41 @@ pub fn default_assets_dir() -> PathBuf {
 pub fn find_assets_dir() -> Option<PathBuf> {
     let dir = default_assets_dir();
     dir.join("ObjectID.list").exists().then_some(dir)
+}
+
+/// Ensure the process-wide `AssetManager` is loaded for unit tests without
+/// swapping or unloading it across concurrent tests.
+///
+/// Prefers real locally extracted game assets when present; otherwise falls
+/// back to a single process-lived minimal `ObjectID.list` fixture so repair
+/// and sweep tests can run in asset-less CI environments without racing with
+/// real-asset tests.
+#[cfg(test)]
+pub(crate) fn ensure_test_assets_loaded() {
+    static TEST_ASSETS_FIXTURE: std::sync::OnceLock<Option<tempfile::TempDir>> =
+        std::sync::OnceLock::new();
+    let _ = TEST_ASSETS_FIXTURE.get_or_init(|| {
+        let manager = get_asset_manager();
+        if let Some(dir) = find_assets_dir() {
+            manager.set_assets_dir(&dir);
+            if manager.try_load() {
+                return None;
+            }
+        }
+        let dir = tempfile::tempdir().expect("create test assets fixture dir");
+        std::fs::write(
+            dir.path().join("ObjectID.list"),
+            concat!(
+                "100;The Forgotten King;Character;;;;ENEMY,BOSS;The Forgotten King\n",
+                "45712;Crystal Worm Mother;Character;;;;ENEMY,BOSS;Crystal Worm Mother\n",
+                "20789;MV Fishing Loot 1;Character;;;;ENEMY;MV Fishing Loot 1\n",
+            ),
+        )
+        .expect("write minimal test ObjectID.list");
+        manager.set_assets_dir(dir.path());
+        assert!(manager.try_load(), "{:?}", manager.last_error());
+        Some(dir)
+    });
 }
 
 /// Get the modified-time stamp of the game's `resources.assets` file.
@@ -5125,9 +5126,21 @@ mod tests {
 
         let manager = AssetManager::new();
         manager.set_assets_dir(&dir);
-        *manager.objects.write().unwrap() = Some(list);
-        *manager.enchantments.write().unwrap() =
-            Some(EnchantmentList::load_from_file(&xml_dir.join("enchantments.xml")).unwrap());
+        let dungeon_data = DungeonData::build(Some(&list));
+        *manager.loaded.write().unwrap() = Some(LoadedAssets {
+            complete: true,
+            objects: Some(list),
+            tiles: None,
+            sprites: None,
+            enchantments: Some(
+                EnchantmentList::load_from_file(&xml_dir.join("enchantments.xml")).unwrap(),
+            ),
+            modifiers: None,
+            dungeon_data,
+            dungeon_categories: std::sync::OnceLock::new(),
+            categorizer: std::sync::OnceLock::new(),
+            portal_lookup_cache: RwLock::new(HashMap::new()),
+        });
 
         // Unenchanted: slot 0 uses the weapon's own projectile, slot 1 is gone.
         assert_eq!(
@@ -5530,6 +5543,8 @@ mod tests {
         assert!(is_treasure_crate_type(2078)); // Infested Chest
         assert!(is_treasure_crate_type(3372)); // Treasure Sarcophagus (Tomb of the Ancients)
         assert!(is_special_boss_type(44020)); // The Glitch
+        assert!(is_special_boss_type(0x9b94)); // Ice Sculpture (Easy)
+        assert!(is_special_boss_type(0x9bac)); // Ice Sculpture (Hard)
         assert!(!is_special_boss_type(1033)); // Sea Dragon is not a special boss
         assert!(is_wandering_boss_type(47387)); // Calamity Crab (Deadwater Docks)
         assert!(!is_wandering_boss_type(2352)); // Jon Bilgewater (stationary boss)
@@ -5554,6 +5569,10 @@ mod tests {
         // Prismimic halves remain post-boss bonuses.
         assert!(is_post_boss_bonus_type(19247));
         assert!(is_post_boss_bonus_type(19249));
+        // Seasonal Ice Sculptures spawn after the dungeon boss and are post-boss
+        // bonuses too (Easy in Adept dungeons, Hard in Exaltation dungeons).
+        assert!(is_post_boss_bonus_type(0x9b94));
+        assert!(is_post_boss_bonus_type(0x9bac));
         // The MOTMG realm / Hidden Interregnum main Wanderer stays a real boss.
         assert!(!is_post_boss_bonus_type(49755));
         assert!(!is_post_boss_bonus_type(45811)); // Tarul (Untaris main boss)
@@ -5689,6 +5708,28 @@ mod tests {
         }
         // The Missionary folds even in the Realm (Beacon Guardian set-piece).
         assert!(encounter_realm_grouped("legion_missionary"));
+    }
+
+    #[test]
+    fn sunken_treasure_encounter_and_jewel_angler_aux() {
+        let enc = encounter_by_id("sunken_treasure").expect("sunken_treasure encounter");
+        assert_eq!(enc.display_name, "Sunken Treasure");
+        assert_eq!(enc.anchor_type, 34519);
+        assert!(enc.member_types.contains(&34519));
+        assert!(enc.member_types.contains(&34520));
+        assert!(encounter_realm_grouped("sunken_treasure"));
+        assert_eq!(encounter_completion_any("sunken_treasure"), None);
+        assert!(aux_target_for_type(34519).is_none());
+
+        assert!(is_curated_non_boss_type(34520));
+        let aux = aux_target_for_type(34520).expect("jewel angler aux");
+        assert_eq!(aux.category, "jewel_angler");
+        assert_eq!(aux.display_name, "Jewel Angler");
+        assert_eq!(aux.repr_type, 34520);
+        assert_eq!(
+            encounter_for_boss_type(34520).map(|e| e.id),
+            Some("sunken_treasure")
+        );
     }
 
     #[test]
@@ -6612,14 +6653,29 @@ mod tests {
     #[test]
     fn every_reskin_group_has_a_stable_name_row() {
         // The baked-in names are paired with the id groups by position, so the
-        // two tables must stay the same length as encounters are added.
+        // two tables must stay the same length as encounters are added. A single
+        // reskin id can carry multiple seasonal names across events (e.g.
+        // Halloween + Winter).
         assert_eq!(ENCOUNTER_RESKIN_GROUPS.len(), ENCOUNTER_RESKIN_NAMES.len());
         for (group, names) in ENCOUNTER_RESKIN_GROUPS.iter().zip(ENCOUNTER_RESKIN_NAMES) {
             assert!(
-                !names.is_empty() && names.len() <= group.len(),
-                "group {group:?} needs one stable name per variant (at least the base)"
+                !names.is_empty(),
+                "group {group:?} needs at least one stable name"
             );
         }
+    }
+
+    #[test]
+    fn encounter_alias_names_include_classic_and_seasonal_names() {
+        let shrine = encounter_alias_names(22003);
+        assert!(shrine.iter().any(|n| n == "Skull Shrine"));
+        assert!(shrine.iter().any(|n| n == "Snow Shrine"));
+        assert!(shrine.iter().any(|n| n == "Pumpkin Shrine"));
+
+        let cube = encounter_alias_names(22009);
+        assert!(cube.iter().any(|n| n == "Cube God"));
+        assert!(cube.iter().any(|n| n == "Ice Cube God"));
+        assert!(cube.iter().any(|n| n == "Calcium God"));
     }
 
     #[test]
@@ -6742,8 +6798,20 @@ mod tests {
         .unwrap();
         let manager = AssetManager::new();
         manager.set_assets_dir(temp.path());
-        *manager.objects.write().unwrap() = Some(ObjectList::load_from_file(&path).unwrap());
-        *manager.initialized.write().unwrap() = true;
+        let list = ObjectList::load_from_file(&path).unwrap();
+        let dungeon_data = DungeonData::build(Some(&list));
+        *manager.loaded.write().unwrap() = Some(LoadedAssets {
+            complete: true,
+            objects: Some(list),
+            tiles: None,
+            sprites: None,
+            enchantments: None,
+            modifiers: None,
+            dungeon_data,
+            dungeon_categories: std::sync::OnceLock::new(),
+            categorizer: std::sync::OnceLock::new(),
+            portal_lookup_cache: RwLock::new(HashMap::new()),
+        });
         assert_eq!(
             manager.loot_property_item_ids(true, false, false),
             vec![10, 30]
@@ -6801,5 +6869,73 @@ mod tests {
         assert_eq!(stats.objects_loaded, 0);
         assert_eq!(stats.tiles_loaded, 0);
         assert_eq!(stats.sprites_loaded, 0);
+    }
+
+    #[test]
+    fn find_portal_for_dungeon_caches_results_and_skips_partial_loads() {
+        let manager = AssetManager::new();
+
+        // Partial load without objects must return None without caching.
+        *manager.loaded.write().unwrap() = Some(LoadedAssets {
+            complete: false,
+            objects: None,
+            tiles: None,
+            sprites: None,
+            enchantments: None,
+            modifiers: None,
+            dungeon_data: DungeonData::build(None),
+            dungeon_categories: std::sync::OnceLock::new(),
+            categorizer: std::sync::OnceLock::new(),
+            portal_lookup_cache: RwLock::new(HashMap::new()),
+        });
+        assert_eq!(manager.find_portal_for_dungeon("Abyss of Demons"), None);
+        assert!(manager
+            .loaded
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .portal_lookup_cache
+            .read()
+            .unwrap()
+            .is_empty());
+
+        // Full load caches both hits and misses.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ObjectID.list");
+        std::fs::write(
+            &path,
+            "1808;Abyss of Demons Portal;Portal;;;;;Abyss of Demons Portal\n",
+        )
+        .unwrap();
+        let list = ObjectList::load_from_file(&path).unwrap();
+        let dungeon_data = DungeonData::build(Some(&list));
+        *manager.loaded.write().unwrap() = Some(LoadedAssets {
+            complete: true,
+            objects: Some(list),
+            tiles: None,
+            sprites: None,
+            enchantments: None,
+            modifiers: None,
+            dungeon_data,
+            dungeon_categories: std::sync::OnceLock::new(),
+            categorizer: std::sync::OnceLock::new(),
+            portal_lookup_cache: RwLock::new(HashMap::new()),
+        });
+
+        assert_eq!(
+            manager.find_portal_for_dungeon("Abyss of Demons"),
+            Some(1808)
+        );
+        assert_eq!(
+            manager.find_portal_for_dungeon("Abyss of Demons"),
+            Some(1808)
+        );
+        assert_eq!(manager.find_portal_for_dungeon("No Such Dungeon"), None);
+
+        let guard = manager.loaded.read().unwrap();
+        let cache = guard.as_ref().unwrap().portal_lookup_cache.read().unwrap();
+        assert_eq!(cache.get("Abyss of Demons"), Some(&Some(1808)));
+        assert_eq!(cache.get("No Such Dungeon"), Some(&None));
     }
 }

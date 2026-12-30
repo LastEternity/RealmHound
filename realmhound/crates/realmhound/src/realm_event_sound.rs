@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use realmhound_core::assets::{
-    get_asset_manager, BossGroup, CatalogEntry, SEASONAL_NOTIFY_EXCLUDED_IDS,
+    encounter_variant_types, get_asset_manager, BossGroup, CatalogEntry,
+    SEASONAL_NOTIFY_EXCLUDED_IDS,
 };
 use realmhound_core::settings::RealmEventSounds;
 
@@ -162,6 +163,9 @@ fn section_id_map(kind: SectionKind) -> HashMap<i32, i32> {
             for vid in am.ids_sharing_display_name(sid) {
                 map.entry(vid).or_insert(rep);
             }
+            for vid in encounter_variant_types(sid) {
+                map.entry(vid).or_insert(rep);
+            }
         }
     }
     map
@@ -261,9 +265,9 @@ pub fn resolve(
         (SectionKind::Adept, &events.adept, &sets.adept),
         (SectionKind::Seasonal, &events.seasonal, &sets.seasonal),
     ];
-    let Some((kind, section, rep)) = sections
+    let Some((kind, section, map, rep)) = sections
         .into_iter()
-        .find_map(|(kind, section, map)| map.get(&boss_id).map(|&rep| (kind, section, rep)))
+        .find_map(|(kind, section, map)| map.get(&boss_id).map(|&rep| (kind, section, map, rep)))
     else {
         return None;
     };
@@ -272,12 +276,15 @@ pub fn resolve(
         return None;
     }
 
-    // Match the override against the representative id (what the picker stores)
-    // so biome variants of the same encounter still resolve.
-    let over = section.overrides.iter().find(|o| o.boss_id == rep);
+    // Match the override against the representative id (or any variant that
+    // maps to it) so biome/seasonal variants of the same encounter still resolve.
+    let over = section
+        .overrides
+        .iter()
+        .find(|o| o.boss_id == rep || map.get(&o.boss_id) == Some(&rep));
     let (volume, custom_key) = match (section.mode, over) {
         // Listed boss (custom sound/volume): honored in both All and Selected.
-        (_, Some(o)) => (o.volume, override_key(kind, rep)),
+        (_, Some(o)) => (o.volume, override_key(kind, o.boss_id)),
         // All: unlisted bosses play the section default.
         (EventMode::All, None) => (
             section.default_volume,
@@ -301,6 +308,9 @@ pub fn resolve(
 mod tests {
     use super::*;
     use crate::processing::realm_discovery::TOTALIA_TYPE;
+    use realmhound_core::assets::{
+        JACK_FROST_BOSS_ID, JOTUNN_BOSS_ID, PERMAFROST_LORD_BOSS_ID, SNOWY_FROST_GOD_BOSS_ID,
+    };
     use realmhound_core::settings::{EventMode, EventOverride, EventSection};
 
     use crate::processing::realm_discovery::CRYSTAL_TYPE;
@@ -382,6 +392,20 @@ mod tests {
         assert_eq!(t.sound, EventSound::Adept);
         assert_eq!(t.volume, 0.8);
         assert_eq!(t.custom_key, "event:adept:200");
+
+        // An override stored under a variant id (e.g. Cube God Rework 48027)
+        // must also match when the representative id (200) spawns.
+        let mut e2 = events();
+        e2.adept.mode = EventMode::Selected;
+        e2.adept.overrides.push(EventOverride {
+            boss_id: 999,
+            name: "Cube God".into(),
+            volume: 0.6,
+        });
+        let t2 = resolve(&e2, 200, "Ice Cube God", &s).unwrap();
+        assert_eq!(t2.sound, EventSound::Adept);
+        assert_eq!(t2.volume, 0.6);
+        assert_eq!(t2.custom_key, "event:adept:999");
     }
 
     #[test]
@@ -472,6 +496,80 @@ mod tests {
             t.custom_key,
             format!("event:seasonal:default:{TOTALIA_TYPE}")
         );
+    }
+
+    #[test]
+    fn jotunn_resolves_in_the_seasonal_section() {
+        let mut e = events();
+        e.seasonal.mode = EventMode::All;
+        let mut s = sets();
+        s.seasonal.insert(JOTUNN_BOSS_ID, JOTUNN_BOSS_ID);
+        let t = resolve(&e, JOTUNN_BOSS_ID, "Jotunn", &s).unwrap();
+        assert_eq!(t.sound, EventSound::Seasonal);
+        assert_eq!(
+            t.custom_key,
+            format!("event:seasonal:default:{JOTUNN_BOSS_ID}")
+        );
+        assert_eq!(
+            EventSets::from_assets().seasonal.get(&JOTUNN_BOSS_ID),
+            Some(&JOTUNN_BOSS_ID)
+        );
+        assert_eq!(EventSets::from_assets().seasonal.get(&19246), Some(&19246));
+    }
+
+    #[test]
+    fn seasonal_oryxmas_bosses_resolve_in_the_seasonal_section() {
+        let mut synthetic = sets();
+        let bosses = [
+            (SNOWY_FROST_GOD_BOSS_ID, "Snowy The Frost God"),
+            (JACK_FROST_BOSS_ID, "Jack Frost"),
+            (PERMAFROST_LORD_BOSS_ID, "Permafrost Lord"),
+        ];
+        for (boss_id, _) in bosses {
+            synthetic.seasonal.insert(boss_id, boss_id);
+        }
+        for (boss_id, name) in bosses {
+            let t = resolve(&events(), boss_id, name, &synthetic).unwrap();
+            assert_eq!(t.sound, EventSound::Seasonal, "{name}");
+            assert_eq!(
+                t.custom_key,
+                format!("event:seasonal:default:{boss_id}"),
+                "{name}"
+            );
+        }
+
+        let mut selected = events();
+        selected.seasonal.mode = EventMode::Selected;
+        selected.seasonal.overrides = vec![EventOverride {
+            boss_id: JACK_FROST_BOSS_ID,
+            name: "Jack Frost".to_string(),
+            volume: 0.1,
+        }];
+        let jack = resolve(&selected, JACK_FROST_BOSS_ID, "Jack Frost", &synthetic).unwrap();
+        assert_eq!(
+            jack.custom_key,
+            format!("event:seasonal:{JACK_FROST_BOSS_ID}")
+        );
+        assert_eq!(jack.volume, 0.1);
+        assert!(resolve(
+            &selected,
+            SNOWY_FROST_GOD_BOSS_ID,
+            "Snowy The Frost God",
+            &synthetic
+        )
+        .is_none());
+
+        let _guard = crate::test_support::asset_manager_guard();
+        let mgr = get_asset_manager();
+        if let Some(dir) = realmhound_core::assets::find_assets_dir() {
+            mgr.set_assets_dir(&dir);
+        }
+        if mgr.try_load() && mgr.object_labels(SNOWY_FROST_GOD_BOSS_ID).is_some() {
+            let assets = EventSets::from_assets();
+            for (boss_id, name) in bosses {
+                assert_eq!(assets.seasonal.get(&boss_id), Some(&boss_id), "{name}");
+            }
+        }
     }
 
     #[test]

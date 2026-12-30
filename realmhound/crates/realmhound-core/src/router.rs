@@ -129,7 +129,14 @@ pub enum GameEvent {
     /// Carries the used item's type id so the combat engine can open a
     /// Knight-shield damage-reduction window when the item is a shield, plus the
     /// throw/aim world position (blast center for self-computed ability damage).
-    LocalItemUsed { item_id: i32, x: f32, y: f32 },
+    /// `use_item_flag` distinguishes a meter-gated item's normal ability (0)
+    /// from its switch/animal-form ability (1).
+    LocalItemUsed {
+        item_id: i32,
+        x: f32,
+        y: f32,
+        use_item_flag: i32,
+    },
 
     /// Character XML data received from server (NewCharacterInfo packet).
     CharacterXmlReceived { xml: String },
@@ -239,11 +246,25 @@ pub enum GameEvent {
     /// to the dungeon name via the asset manager).
     PortalOpened { message: String, picture_type: i32 },
 
+    /// A player-death announcement (PlayerDeath notification, effect 7).
+    /// `message` is the raw `s.death` JSON-ish payload; `picture_type` is the
+    /// gravestone object type carried by the same packet.
+    PlayerDeathAnnounced { message: String, picture_type: i32 },
+
     /// A server-wide area-unlock / monument-activation broadcast (ServerMessage
     /// notification, effect 1). `message` is the raw JSON-ish notification text
     /// (`s.dungeon_unlocked_by` or `s.something_by_player`); the processor
     /// decodes the dungeon/monument name and the popper.
     AreaUnlockBroadcast { message: String },
+
+    /// A player callout/ping notification (Notification effect 10). The message
+    /// carries the callout payload (e.g. a dungeon drop ping); the sender and
+    /// star count identify the pinging player.
+    PlayerCallout {
+        message: String,
+        sender_object_id: i32,
+        number_of_stars: i32,
+    },
 
     /// Another player requested a trade (TradeRequested packet).
     TradeRequested { name: String },
@@ -368,7 +389,7 @@ impl PacketRouter {
             // ----- Death -----
             ParsedPacket::Death(death) => {
                 tracing::warn!(
-                    "☠️ [DEATH] Character died: char_id={}, killed_by='{}', fame={}",
+                    "[COMBAT] Character died: char_id={}, killed_by='{}', fame={}",
                     death.char_id,
                     death.killed_by,
                     death.total_fame
@@ -388,7 +409,7 @@ impl PacketRouter {
             // ----- Quest fetch response -----
             ParsedPacket::QuestFetchResponse(quest_response) => {
                 let displayable_count = quest_response.displayable_quests().len();
-                tracing::info!(
+                tracing::debug!(
                     "[QUEST] Received {} quests ({} displayable), refresh cost: {} gold",
                     quest_response.quests.len(),
                     displayable_count,
@@ -467,6 +488,7 @@ impl PacketRouter {
                     item_id: use_item.slot_object.item_type,
                     x: use_item.use_item_position.x,
                     y: use_item.use_item_position.y,
+                    use_item_flag: use_item.use_item_flag,
                 }])
             }
 
@@ -503,8 +525,8 @@ impl PacketRouter {
 
             // ----- Create (outgoing) -----
             ParsedPacket::Create(create) => {
-                tracing::info!(
-                    "[CREATE] New character creation: class={}, skin={}, seasonal={}",
+                tracing::debug!(
+                    "[ROUTER] New character creation: class={}, skin={}, seasonal={}",
                     create.class_type,
                     create.skin_type,
                     create.is_seasonal
@@ -522,14 +544,14 @@ impl PacketRouter {
                 let new_character = session.pending_create.take();
                 session.on_create_success(create_success.object_id, create_success.char_id);
 
-                tracing::info!(
-                    "[CREATE_SUCCESS] Player loaded (object_id={}, char_id={})",
+                tracing::debug!(
+                    "[ROUTER] Player loaded (object_id={}, char_id={})",
                     create_success.object_id,
                     create_success.char_id
                 );
                 if let Some(ref pending) = new_character {
-                    tracing::info!(
-                        "[CREATE_SUCCESS] New character created! char_id={}, class={}, seasonal={}",
+                    tracing::debug!(
+                        "[ROUTER] New character created: char_id={}, class={}, seasonal={}",
                         create_success.char_id,
                         pending.class_id,
                         pending.is_seasonal
@@ -546,14 +568,11 @@ impl PacketRouter {
 
             // ----- NewCharacterInfo -----
             ParsedPacket::NewCharacterInfo(char_info) => {
-                tracing::info!(
-                    "[NEW_CHARACTER_INFO] Received character data (xml_len={})",
+                tracing::debug!(
+                    "[ROUTER] Received character data (xml_len={})",
                     char_info.character_xml.len()
                 );
-                tracing::trace!(
-                    "[NEW_CHARACTER_INFO] Full XML content:\n{}",
-                    char_info.character_xml
-                );
+                tracing::trace!("[ROUTER] Full XML content:\n{}", char_info.character_xml);
 
                 if char_info.has_character_data() {
                     let xml = char_info.get_parseable_xml();
@@ -588,11 +607,6 @@ impl PacketRouter {
             ParsedPacket::MapInfo(map_info) => {
                 let display_name = map_info.display_name.clone();
                 let allows_api = map_info.allows_char_list_api();
-                tracing::info!(
-                    "[MAP_INFO] Entering map: '{}' (allows_api={})",
-                    display_name,
-                    allows_api
-                );
 
                 // Update session: max realm score
                 if map_info.max_realm_score > 0 {
@@ -610,12 +624,13 @@ impl PacketRouter {
                 let is_dungeon = map_info.is_dungeon_for_feed();
                 let (dungeon_modifiers, dungeon_grade) = map_info.decode_dungeon_modifiers();
 
-                // TEMPORARY: log raw dungeon modifier wire data so we can verify
-                // the exact token format from a real modified dungeon, then build
-                // the loot-bonus lookup table. Remove once tokens are confirmed.
+                let log_map_name =
+                    crate::assets::get_dungeon_portal_map().normalize_dungeon_name(&display_name);
+                tracing::info!("[MAP] Entering {}", log_map_name);
+
                 if !map_info.dungeon_modifiers.trim().is_empty() {
-                    tracing::info!(
-                        "[DUNGEON_MODIFIERS] map='{}' raw='{}' tokens={:?} grade={:?}",
+                    tracing::trace!(
+                        "[ROUTER] Dungeon modifiers raw: map='{}' raw='{}' tokens={:?} grade={:?}",
                         display_name,
                         map_info.dungeon_modifiers,
                         dungeon_modifiers,
@@ -747,8 +762,8 @@ impl PacketRouter {
                     if let Some(is_seasonal) = update.is_object_seasonal(player_id) {
                         if session.player.is_seasonal != Some(is_seasonal) {
                             session.player.is_seasonal = Some(is_seasonal);
-                            tracing::info!(
-                                "[UPDATE] Player seasonal status: {} (object_id={})",
+                            tracing::debug!(
+                                "[ROUTER] Player seasonal status: {} (object_id={})",
                                 if is_seasonal { "SEASONAL" } else { "REGULAR" },
                                 player_id
                             );
@@ -776,8 +791,8 @@ impl PacketRouter {
                             && session.player.is_crucible != Some(true)
                         {
                             session.player.is_crucible = Some(true);
-                            tracing::info!(
-                                "[UPDATE] Player crucible status: ACTIVE (object_id={})",
+                            tracing::debug!(
+                                "[ROUTER] Player crucible status: ACTIVE (object_id={})",
                                 player_id
                             );
                             events.push(GameEvent::CrucibleStatusReceived {
@@ -799,9 +814,23 @@ impl PacketRouter {
                     }
                 }
 
-                // Session state: pet detection from new objects
+                // Match our pet via PetOwnerObjectId (114); PetInstanceId (81)
+                // is only unique per account and collides across players.
                 for obj in &update.new_objects {
                     use crate::protocol::data::StatType;
+                    let oid = obj.object_id();
+                    let pet_owner_obj_id = obj
+                        .status
+                        .stats
+                        .iter()
+                        .find(|s| s.stat_type == StatType::PetOwnerObjectId)
+                        .map(|s| s.stat_value);
+                    let pet_instance_id = obj
+                        .status
+                        .stats
+                        .iter()
+                        .find(|s| s.stat_type == StatType::PetInstanceId)
+                        .map(|s| s.stat_value);
                     let has_pet_type = obj
                         .status
                         .stats
@@ -813,21 +842,12 @@ impl PacketRouter {
                         .iter()
                         .any(|s| s.stat_type == StatType::PetName);
 
-                    if has_pet_type || has_pet_name {
-                        // Record this object as a known pet so the processor can
-                        // buffer its spawn status (full inventory + identity ride
-                        // only in the spawn Update) for replay once the active
-                        // pet is reconciled.
-                        session.player.known_pet_object_ids.insert(obj.object_id());
-
-                        let pet_name = obj
-                            .status
-                            .stats
-                            .iter()
-                            .find(|s| s.stat_type == StatType::PetName)
-                            .and_then(|s| s.string_stat_value.as_ref())
-                            .cloned()
-                            .unwrap_or_else(|| "Unknown".to_string());
+                    if pet_owner_obj_id.is_some()
+                        || pet_instance_id.is_some()
+                        || has_pet_type
+                        || has_pet_name
+                    {
+                        session.player.known_pet_object_ids.insert(oid);
 
                         let owner_account = obj
                             .status
@@ -836,23 +856,35 @@ impl PacketRouter {
                             .find(|s| s.stat_type == StatType::OwnerAccountId)
                             .and_then(|s| s.string_stat_value.as_ref());
 
-                        // Only claim a pet when ownership is positively confirmed:
-                        // the object's OwnerAccountId must match our saved account id.
-                        // Anything we can't confirm is left to the position-gated
-                        // NewTick heuristic, avoiding false positives from foreign pets.
-                        let is_our_pet =
+                        let matched_owner_obj = match (pet_owner_obj_id, session.player.object_id) {
+                            (Some(owner_oid), Some(player_oid)) => owner_oid == player_oid,
+                            _ => false,
+                        };
+                        let matched_owner_acct =
                             match (&owner_account, &session.connection.saved_account_id) {
                                 (Some(owner), Some(saved)) => *owner == saved,
                                 _ => false,
                             };
 
-                        if is_our_pet {
+                        if matched_owner_obj || matched_owner_acct {
+                            let pet_name = obj
+                                .status
+                                .stats
+                                .iter()
+                                .find(|s| s.stat_type == StatType::PetName)
+                                .and_then(|s| s.string_stat_value.as_ref())
+                                .map(String::as_str)
+                                .unwrap_or("Unknown");
                             tracing::debug!(
-                                "[PET] Detected player's pet '{}': object_id={}",
+                                "[PET] Detected player's pet '{}' (obj={}, instance_id={:?})",
                                 pet_name,
-                                obj.object_id()
+                                oid,
+                                pet_instance_id
                             );
-                            session.player.pet_object_id = Some(obj.object_id());
+                            session.player.pet_object_id = Some(oid);
+                            if let Some(inst_id) = pet_instance_id.filter(|&id| id > 0) {
+                                session.player.active_pet_instance_id = Some(inst_id);
+                            }
                         }
                     }
                 }
@@ -903,58 +935,24 @@ impl PacketRouter {
                     .unwrap_or_default()
                     .as_millis() as u64;
 
-                // Session state: pet detection from NewTick if not yet known.
-                //
-                // Attribute the pet from any inventory-bearing object near the
-                // player. This is deliberately permissive so the equipped pet's
-                // inventory updates live in every instance (Vault, Guild Hall,
-                // dungeons, etc.), matching the earlier behaviour. Self and the
-                // vault storage objects are skipped.
-                if session.player.pet_object_id.is_none() {
+                // Latch our pet via PetOwnerObjectId (114); avoid proximity matching.
+                if let Some(player_id) = session.player.object_id {
                     use crate::protocol::data::StatType;
-
-                    let player_pos = session
-                        .player
-                        .object_id
-                        .and_then(|pid| new_tick.find_status(pid).map(|s| (s.pos.x, s.pos.y)));
-
                     for status in &new_tick.statuses {
-                        if Some(status.object_id) == session.player.object_id {
-                            continue;
-                        }
-                        if Some(status.object_id) == session.vault.chest_object_id
-                            || Some(status.object_id) == session.vault.material_chest_object_id
-                            || Some(status.object_id) == session.vault.gift_chest_object_id
-                            || Some(status.object_id) == session.vault.potion_storage_object_id
+                        if let Some(owner_stat) = status
+                            .stats
+                            .iter()
+                            .find(|s| s.stat_type == StatType::PetOwnerObjectId)
                         {
-                            continue;
-                        }
-                        let has_inventory = status.stats.iter().any(|s| {
-                            matches!(
-                                s.stat_type,
-                                StatType::Inventory0
-                                    | StatType::Inventory1
-                                    | StatType::Inventory2
-                                    | StatType::Inventory3
-                                    | StatType::Inventory4
-                                    | StatType::Inventory5
-                                    | StatType::Inventory6
-                                    | StatType::Inventory7
-                            )
-                        });
-
-                        if has_inventory {
-                            let is_close_to_player = player_pos
-                                .map(|(px, py)| {
-                                    let dx = (status.pos.x - px).abs();
-                                    let dy = (status.pos.y - py).abs();
-                                    dx < 3.0 && dy < 3.0
-                                })
-                                .unwrap_or(true);
-
-                            if is_close_to_player {
-                                session.player.pet_object_id = Some(status.object_id);
-                                break;
+                            if owner_stat.stat_value == player_id {
+                                if session.player.pet_object_id != Some(status.object_id) {
+                                    tracing::debug!(
+                                        "[PET] Matched pet obj={} via PetOwnerObjectId(114)={}",
+                                        status.object_id,
+                                        player_id
+                                    );
+                                    session.player.pet_object_id = Some(status.object_id);
+                                }
                             }
                         }
                     }
@@ -978,8 +976,8 @@ impl PacketRouter {
                             {
                                 if session.player.is_crucible != Some(is_crucible) {
                                     session.player.is_crucible = Some(is_crucible);
-                                    tracing::info!(
-                                        "[NEWTICK] Player crucible status: {} (object_id={})",
+                                    tracing::debug!(
+                                        "[ROUTER] Player crucible status: {} (object_id={})",
                                         if is_crucible { "ACTIVE" } else { "INACTIVE" },
                                         player_id
                                     );
@@ -1054,12 +1052,10 @@ impl PacketRouter {
                     _ => false,
                 };
 
-                tracing::info!(
-                    "[RECONNECT] name='{}' host='{}' port={} current_server={:?} (cross_server={})",
+                tracing::debug!(
+                    "[ROUTER] Reconnect: name='{}' port={} cross_server={}",
                     reconnect.name,
-                    reconnect.host,
                     reconnect.port,
-                    session.connection.server_ip,
                     is_new_server
                 );
 
@@ -1136,8 +1132,8 @@ impl PacketRouter {
                     let changed = session.player.active_pet_instance_id != Some(p.instance_id);
                     session.player.active_pet_instance_id = Some(p.instance_id);
                     // A pet swap (e.g. via the Pet Yard) does not reload the map,
-                    // so drop the stale object lock. The newly equipped pet dashes
-                    // onto the player and the NewTick detection re-acquires it.
+                    // so drop the stale object lock. The newly equipped pet's
+                    // Update / NewTick (`PetOwnerObjectId`) re-acquires it.
                     if changed {
                         session.player.pet_object_id = None;
                     }
@@ -1151,14 +1147,29 @@ impl PacketRouter {
 
             // ----- Notification (incoming): key-pop + area-unlock detection ----
             ParsedPacket::Notification(n) => {
-                // Effect 8 == PortalOpened. A key-pop notification carries a
-                // `"player"` field in its message; realm/other portal opens do
-                // not. Forward only PortalOpened; the processor filters on the
-                // player field.
-                if n.effect == 8 {
+                // Effect 7 == PlayerDeath. The message is the `s.death`
+                // stringlist payload and picture_type is the gravestone object
+                // type. This is the authoritative remote-death signal; the
+                // processor resolves the victim name from the payload.
+                if n.effect == 7 {
+                    RouteResult::Routed(vec![GameEvent::PlayerDeathAnnounced {
+                        message: n.message.clone(),
+                        picture_type: n.picture_type,
+                    }])
+                } else if n.effect == 8 {
+                    // Effect 8 == PortalOpened. A key-pop notification carries a
+                    // `"player"` field in its message; realm/other portal opens do
+                    // not. Forward only PortalOpened; the processor filters on the
+                    // player field.
                     RouteResult::Routed(vec![GameEvent::PortalOpened {
                         message: n.message.clone(),
                         picture_type: n.picture_type,
+                    }])
+                } else if n.effect == 10 {
+                    RouteResult::Routed(vec![GameEvent::PlayerCallout {
+                        message: n.message.clone(),
+                        sender_object_id: n.sender_object_id,
+                        number_of_stars: n.number_of_stars,
                     }])
                 } else if n.effect == 1
                     && (n.message.contains("s.dungeon_unlocked_by")
@@ -1350,8 +1361,8 @@ mod tests {
     use crate::protocol::packets::{
         CreatePacket, CreateSuccessPacket, DamagePacket, DeathPacket, EnemyHitPacket,
         ForgeUnlockedBlueprintsPacket, HelloPacket, IncomingPartyMemberInfoPacket, InvSwapPacket,
-        MapInfoPacket, NewCharacterInfoPacket, PartyMemberAddedPacket, PetChangeFormPacket,
-        QuestFetchResponsePacket, QuestObjectIdPacket, RealmHeroesLeftPacket,
+        MapInfoPacket, NewCharacterInfoPacket, NotificationPacket, PartyMemberAddedPacket,
+        PetChangeFormPacket, QuestFetchResponsePacket, QuestObjectIdPacket, RealmHeroesLeftPacket,
         RealmScoreUpdatePacket, ReskinUnlockPacket, SlotObjectData, TextPacket, VaultContentPacket,
     };
     use crate::session::GameSession;
@@ -1846,6 +1857,7 @@ mod tests {
                 unknown: 0,
             }],
             description: "Test Party".into(),
+            unknown_trailing: None,
         });
 
         let result = router.route(&packet, &mut session);
@@ -1990,63 +2002,12 @@ mod tests {
     }
 
     #[test]
-    fn newtick_latches_nearby_inventory_object() {
+    fn newtick_never_latches_nearby_foreign_inventory_object() {
         use crate::protocol::data::StatType;
-        // The equipped pet hugs the player and carries inventory slots, so a
-        // nearby inventory-bearing object is attributed as the pet.
+        // Regression test for #7: nearby players carry Inventory0..3 (their
+        // equipped gear) and must never be latched as our pet.
         let mut router = PacketRouter::new();
         let mut session = make_session(); // player object_id = 1
-
-        let packet = new_tick_with(vec![
-            status_at(1, 10.0, 10.0, vec![]),
-            status_at(7, 10.4, 10.4, vec![pet_stat(StatType::Inventory0, 999)]),
-        ]);
-        router.route(&packet, &mut session);
-        assert_eq!(session.player.pet_object_id, Some(7));
-    }
-
-    #[test]
-    fn newtick_latches_when_player_position_unknown() {
-        use crate::protocol::data::StatType;
-        // With no player status this tick, proximity can't be checked, so an
-        // inventory-bearing object is latched anyway to preserve live updates.
-        let mut router = PacketRouter::new();
-        let mut session = make_session();
-
-        let packet = new_tick_with(vec![status_at(
-            7,
-            30.0,
-            30.0,
-            vec![pet_stat(StatType::Inventory0, 999)],
-        )]);
-        router.route(&packet, &mut session);
-        assert_eq!(session.player.pet_object_id, Some(7));
-    }
-
-    #[test]
-    fn newtick_skips_far_inventory_object() {
-        use crate::protocol::data::StatType;
-        // A known player position gates by proximity: an object more than ~3
-        // tiles away is not latched.
-        let mut router = PacketRouter::new();
-        let mut session = make_session();
-
-        let packet = new_tick_with(vec![
-            status_at(1, 10.0, 10.0, vec![]),
-            status_at(7, 30.0, 30.0, vec![pet_stat(StatType::Inventory0, 999)]),
-        ]);
-        router.route(&packet, &mut session);
-        assert_eq!(session.player.pet_object_id, None);
-    }
-
-    #[test]
-    fn newtick_skips_vault_chests() {
-        use crate::protocol::data::StatType;
-        // Vault storage objects carry inventory slots but must never be
-        // mistaken for the pet.
-        let mut router = PacketRouter::new();
-        let mut session = make_session();
-        session.vault.chest_object_id = Some(7);
 
         let packet = new_tick_with(vec![
             status_at(1, 10.0, 10.0, vec![]),
@@ -2054,6 +2015,90 @@ mod tests {
         ]);
         router.route(&packet, &mut session);
         assert_eq!(session.player.pet_object_id, None);
+
+        // Even when the player's own status is absent from the NewTick.
+        let packet_no_player = new_tick_with(vec![status_at(
+            7,
+            30.0,
+            30.0,
+            vec![pet_stat(StatType::Inventory0, 999)],
+        )]);
+        router.route(&packet_no_player, &mut session);
+        assert_eq!(session.player.pet_object_id, None);
+    }
+
+    #[test]
+    fn newtick_latches_pet_from_pet_owner_object_id_stat() {
+        use crate::protocol::data::StatType;
+        let mut router = PacketRouter::new();
+        let mut session = make_session(); // player object_id = 1
+
+        let packet = new_tick_with(vec![status_at(
+            77,
+            10.0,
+            10.0,
+            vec![pet_stat(StatType::PetOwnerObjectId, 1)],
+        )]);
+        router.route(&packet, &mut session);
+        assert_eq!(session.player.pet_object_id, Some(77));
+    }
+
+    #[test]
+    fn update_matches_only_pet_with_matching_owner_object_id() {
+        use crate::protocol::data::StatType;
+        use crate::protocol::packets::ActivePetUpdatePacket;
+
+        let mut router = PacketRouter::new();
+        let mut session = make_session(); // player object_id = 1
+        let active = ParsedPacket::ActivePetUpdate(ActivePetUpdatePacket { instance_id: 71 });
+        router.route(&active, &mut session);
+
+        // Stranger's pet happens to share PetInstanceId = 71, but belongs to
+        // player object_id 999 -> must NOT be latched.
+        let foreign_spawn = ParsedPacket::Update(UpdatePacket {
+            pos: crate::protocol::data::WorldPosData { x: 0.0, y: 0.0 },
+            level_type: 0,
+            tiles: vec![],
+            new_objects: vec![crate::protocol::data::ObjectData {
+                object_type: 32636,
+                status: status_at(
+                    1000,
+                    10.0,
+                    10.0,
+                    vec![
+                        pet_stat(StatType::PetInstanceId, 71),
+                        pet_stat(StatType::PetOwnerObjectId, 999),
+                        pet_stat(StatType::PetType, 32636),
+                    ],
+                ),
+            }],
+            drops: vec![],
+        });
+        router.route(&foreign_spawn, &mut session);
+        assert_eq!(session.player.pet_object_id, None);
+
+        // Our own pet carries PetOwnerObjectId = 1 -> latched immediately.
+        let own_spawn = ParsedPacket::Update(UpdatePacket {
+            pos: crate::protocol::data::WorldPosData { x: 0.0, y: 0.0 },
+            level_type: 0,
+            tiles: vec![],
+            new_objects: vec![crate::protocol::data::ObjectData {
+                object_type: 32000,
+                status: status_at(
+                    2,
+                    10.0,
+                    10.0,
+                    vec![
+                        pet_stat(StatType::PetInstanceId, 71),
+                        pet_stat(StatType::PetOwnerObjectId, 1),
+                        pet_stat(StatType::PetType, 32000),
+                    ],
+                ),
+            }],
+            drops: vec![],
+        });
+        router.route(&own_spawn, &mut session);
+        assert_eq!(session.player.pet_object_id, Some(2));
     }
 
     // -- VaultContent --
@@ -2244,6 +2289,69 @@ mod tests {
         }
     }
 
+    // -- Notification: PlayerDeath --
+
+    #[test]
+    fn player_death_notification_emits_announcement() {
+        let mut router = PacketRouter::new();
+        let mut session = make_session();
+
+        let packet = ParsedPacket::Notification(NotificationPacket {
+            effect: 7,
+            message:
+                r#"{"k":"s.death","t":{"player":"Yumiho","level":"20","enemy":"Plagued Honey"}}"#
+                    .into(),
+            picture_type: 1837,
+            ..Default::default()
+        });
+
+        match router.route(&packet, &mut session) {
+            RouteResult::Routed(events) => match &events[0] {
+                GameEvent::PlayerDeathAnnounced {
+                    message,
+                    picture_type,
+                } => {
+                    assert!(message.contains("\"player\":\"Yumiho\""));
+                    assert_eq!(*picture_type, 1837);
+                }
+                other => panic!("Expected PlayerDeathAnnounced, got {:?}", other),
+            },
+            RouteResult::Unmapped => panic!("Expected Routed"),
+        }
+    }
+
+    #[test]
+    fn player_callout_notification_emits_callout() {
+        let mut router = PacketRouter::new();
+        let mut session = make_session();
+
+        let packet = ParsedPacket::Notification(NotificationPacket {
+            effect: 10,
+            message:
+                r#"{"k":"Dungeon.DropWithGrade","t":{"name":"Woodland Labyrinth","grade":"A"}}"#
+                    .into(),
+            sender_object_id: 1234,
+            number_of_stars: 42,
+            ..Default::default()
+        });
+
+        match router.route(&packet, &mut session) {
+            RouteResult::Routed(events) => match &events[0] {
+                GameEvent::PlayerCallout {
+                    message,
+                    sender_object_id,
+                    number_of_stars,
+                } => {
+                    assert!(message.contains("Woodland Labyrinth"));
+                    assert_eq!(*sender_object_id, 1234);
+                    assert_eq!(*number_of_stars, 42);
+                }
+                other => panic!("Expected PlayerCallout, got {:?}", other),
+            },
+            RouteResult::Unmapped => panic!("Expected Routed"),
+        }
+    }
+
     // -- Hello --
 
     #[test]
@@ -2335,5 +2443,87 @@ mod tests {
     fn route_result_is_routed() {
         assert!(RouteResult::Routed(vec![]).is_routed());
         assert!(!RouteResult::Unmapped.is_routed());
+    }
+
+    #[test]
+    fn router_create_success_and_status_updates_emit_no_info_logs() {
+        use crate::logging::test_support::LogRecorder;
+        use crate::protocol::data::{ObjectData, StatData, StatType, WorldPosData};
+        use crate::protocol::packets::UpdatePacket;
+
+        let recorder = LogRecorder::new();
+        let events = recorder.capture(|| {
+            let mut router = PacketRouter::new();
+            let mut session = GameSession::new();
+            session.connection.main_connection = Some(crate::stream::ConnectionKey::new(
+                [127, 0, 0, 1].into(),
+                50000,
+                [1, 2, 3, 4].into(),
+                2050,
+            ));
+            session.connection.pending_account_verification = false;
+
+            let create_success = ParsedPacket::CreateSuccess(CreateSuccessPacket {
+                object_id: 42,
+                char_id: 100,
+                pc_stats: String::new(),
+            });
+            router.route(&create_success, &mut session);
+
+            let update = ParsedPacket::Update(UpdatePacket {
+                pos: WorldPosData { x: 0.0, y: 0.0 },
+                level_type: 0,
+                tiles: vec![],
+                new_objects: vec![ObjectData {
+                    object_type: 782,
+                    status: status_at(
+                        42,
+                        1.0,
+                        1.0,
+                        vec![
+                            StatData {
+                                stat_type_id: StatType::Seasonal as u8,
+                                stat_type: StatType::Seasonal,
+                                stat_value: 1,
+                                string_stat_value: None,
+                                stat_value_two: 0,
+                            },
+                            StatData {
+                                stat_type_id: StatType::Crucible as u8,
+                                stat_type: StatType::Crucible,
+                                stat_value: 0,
+                                string_stat_value: Some("season-1".to_string()),
+                                stat_value_two: 0,
+                            },
+                        ],
+                    ),
+                }],
+                drops: vec![],
+            });
+            router.route(&update, &mut session);
+
+            let new_tick = new_tick_with(vec![status_at(
+                42,
+                1.0,
+                1.0,
+                vec![StatData {
+                    stat_type_id: StatType::Crucible as u8,
+                    stat_type: StatType::Crucible,
+                    stat_value: 0,
+                    string_stat_value: Some(String::new()),
+                    stat_value_two: 0,
+                }],
+            )]);
+            router.route(&new_tick, &mut session);
+        });
+
+        let info_logs: Vec<_> = events
+            .iter()
+            .filter(|(lvl, _)| *lvl == tracing::Level::INFO)
+            .collect();
+        assert!(
+            info_logs.is_empty(),
+            "expected no INFO logs from router status transitions, got: {info_logs:?}"
+        );
     }
 }

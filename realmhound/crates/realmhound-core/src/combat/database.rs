@@ -14,14 +14,17 @@ use super::types::{
     ParticipantEndStatus, PatternContribution, PetInfo, SummonContribution, WeaponContribution,
 };
 
+#[path = "history_cards.rs"]
+mod history_cards;
 #[path = "legacy_repairs.rs"]
 mod legacy_repairs;
 #[path = "maintenance.rs"]
 mod maintenance;
+pub use history_cards::FightCardCursor;
 pub use maintenance::RepairBatch;
 
 /// Database schema version for migrations.
-pub const SCHEMA_VERSION: i32 = 70;
+pub const SCHEMA_VERSION: i32 = 75;
 
 /// Highest combat-history schema version this build can validate and open. Used
 /// by flat-layout migration to reject databases written by a newer build.
@@ -41,8 +44,12 @@ pub const LOOT_LINK_PRE_MS: i64 = 60_000;
 pub const LOOT_LINK_POST_MS: i64 = 600_000;
 
 // CROSS JOIN keeps SQLite from starting with every historical departure.
-const REMOTE_DEATH_CANDIDATES_SQL: &str =
-    "SELECT fp.id, fp.name FROM fights f INDEXED BY idx_fights_ended
+// Returns every participant row whose fight was active when the death happened.
+// The caller updates all of them: a death belongs to every concurrently tracked
+// fight card (main boss, minion, phase), but never to an earlier card that had
+// already ended.
+const REMOTE_DEATH_CANDIDATES_SQL: &str = "SELECT fp.id, fp.name
+     FROM fights f INDEXED BY idx_fights_ended
      CROSS JOIN fight_participants fp ON fp.fight_id = f.id
      WHERE fp.end_status = 'nexused' AND fp.grave_type = 0
        AND f.started_at <= ?2 AND f.ended_at >= ?1";
@@ -325,6 +332,10 @@ pub struct ParticipantRecord {
 /// Combat history database manager.
 pub struct CombatDatabase {
     conn: Connection,
+    /// Lazily opened read-only connection to `loot_history.db` for maintenance.
+    loot_reader: Option<(std::path::PathBuf, Connection)>,
+    /// Cached JSON array of boss-mark item IDs once game assets are loaded.
+    boss_mark_ids_json: Option<String>,
 }
 
 /// A lightweight fight summary for the list view (no full participant rows).
@@ -513,12 +524,33 @@ impl CombatDatabase {
     /// loot-history database. Recurring historical corrections run in deferred
     /// maintenance; schema-version migrations still run while opening.
     pub fn open_writer_with_loot(path: &Path, loot_path: Option<&Path>) -> SqlResult<Self> {
+        Self::open_writer_checked(path, loot_path, crate::compat::MIN_SUPPORTED_EPOCH).map_err(
+            |err| match err {
+                crate::compat::CompatDbError::Sqlite(e) => e,
+                other => rusqlite::Error::UserFunctionError(Box::new(other)),
+            },
+        )
+    }
+
+    /// Open or create the combat database after running the Layer 2 compat
+    /// epoch check against `min_supported_epoch` before any schema migration.
+    pub fn open_writer_checked(
+        path: &Path,
+        loot_path: Option<&Path>,
+        min_supported_epoch: u32,
+    ) -> Result<Self, crate::compat::CompatDbError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        crate::compat::check_db_compat_epoch(&conn, min_supported_epoch)?;
         Self::apply_concurrency_pragmas(&conn)?;
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(loot_path)?;
         Ok(db)
     }
@@ -533,7 +565,17 @@ impl CombatDatabase {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        Ok(Self { conn })
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -64000;
+             PRAGMA mmap_size = 268435456;",
+        )?;
+        Ok(Self {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        })
     }
 
     /// Changes committed by other connections, compared on this connection only.
@@ -545,13 +587,19 @@ impl CombatDatabase {
     /// Open an in-memory database (for tests).
     pub fn open_in_memory() -> SqlResult<Self> {
         let conn = Connection::open_in_memory()?;
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None)?;
         Ok(db)
     }
 
     /// Checkpoint the WAL and close, so a following relaunch leaves no `-wal` tail.
-    pub fn close(self) -> SqlResult<()> {
+    pub fn close(mut self) -> SqlResult<()> {
+        self.loot_reader = None;
+        let _ = self.conn.execute_batch("PRAGMA optimize;");
         let _: (i64, i64, i64) =
             self.conn
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -563,6 +611,12 @@ impl CombatDatabase {
     fn apply_concurrency_pragmas(conn: &Connection) -> SqlResult<()> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -64000;
+             PRAGMA mmap_size = 268435456;",
+        )?;
         Ok(())
     }
 
@@ -575,12 +629,150 @@ impl CombatDatabase {
             self.create_tables()?;
             self.conn.execute_batch(maintenance::PROGRESS_SCHEMA)?;
             self.conn.execute_batch(maintenance::SCHEMA)?;
+            self.conn.execute_batch(history_cards::SCHEMA)?;
             self.conn
                 .execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION))?;
         } else if version < SCHEMA_VERSION {
             self.migrate(version)?;
         }
+        self.ensure_compat_schema()?;
         Ok(())
+    }
+
+    fn ensure_compat_schema(&self) -> SqlResult<()> {
+        self.conn.execute_batch(crate::compat::RH_META_SCHEMA)?;
+        let has_repairs: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_repairs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_repairs {
+            for (column, definition) in [
+                ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_error", "TEXT"),
+            ] {
+                if !self.column_exists("historical_repairs", column)? {
+                    self.conn.execute_batch(&format!(
+                        "ALTER TABLE historical_repairs ADD COLUMN {column} {definition};"
+                    ))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the stamped compat epoch from `rh_meta` (`0` if unstamped).
+    pub fn read_compat_epoch(&self) -> SqlResult<u32> {
+        crate::compat::read_rh_meta_epoch(&self.conn)
+    }
+
+    /// Count remaining, completed, and abandoned historical repair rows.
+    ///
+    /// Excludes the permanent live watermark row `live-loot-proofs-v1`.
+    pub fn pending_work(&self) -> SqlResult<crate::compat::PendingSummary> {
+        let has_repairs: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_repairs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_repairs {
+            return Ok(crate::compat::PendingSummary::default());
+        }
+        self.conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN complete = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN complete = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN complete = 2 THEN 1 ELSE 0 END), 0)
+             FROM historical_repairs
+             WHERE repair_id != 'live-loot-proofs-v1'",
+            [],
+            |row| {
+                Ok(crate::compat::PendingSummary {
+                    pending_repairs: row.get::<_, i64>(0)? as usize,
+                    completed_repairs: row.get::<_, i64>(1)? as usize,
+                    abandoned_repairs: row.get::<_, i64>(2)? as usize,
+                })
+            },
+        )
+    }
+
+    /// Snapshot of all historical repair cursors and retry counts for stall detection.
+    pub fn repair_progress_fingerprint(&self) -> SqlResult<Vec<(String, i64, i64, i64, i64, i64)>> {
+        let has_repairs: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_repairs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_repairs {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT repair_id, complete, cursor, seed_cursor, time_cursor, retry_count
+             FROM historical_repairs
+             WHERE repair_id != 'live-loot-proofs-v1'
+             ORDER BY repair_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Stamp `rh_meta.compat_epoch` after verifying `user_version == SCHEMA_VERSION`
+    /// and zero pending historical repairs, then run `PRAGMA wal_checkpoint(TRUNCATE)`.
+    pub fn stamp_compat_epoch(
+        &mut self,
+        epoch: u32,
+    ) -> Result<(), crate::compat::CompatStampError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_result = (|| -> Result<(), crate::compat::CompatStampError> {
+            self.conn.execute_batch(crate::compat::RH_META_SCHEMA)?;
+            let version: i32 = self
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version != SCHEMA_VERSION {
+                return Err(crate::compat::CompatStampError::SchemaVersionMismatch {
+                    found: version,
+                    expected: SCHEMA_VERSION,
+                });
+            }
+            let summary = self.pending_work()?;
+            if !summary.is_complete() {
+                return Err(crate::compat::CompatStampError::PendingRepairs {
+                    remaining: summary.pending_repairs,
+                });
+            }
+            self.conn.execute(
+                "INSERT INTO rh_meta(id, compat_epoch) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET compat_epoch = MAX(compat_epoch, excluded.compat_epoch)",
+                params![epoch as i64],
+            )?;
+            Ok(())
+        })();
+        match tx_result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                let _: (i64, i64, i64) =
+                    self.conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     /// Clear a `nexused` local row on a fight the boss is now known to have died
@@ -844,6 +1036,11 @@ impl CombatDatabase {
             ("stat_awards", "most", "INTEGER NOT NULL DEFAULT 0"),
             (
                 "death_broadcasts",
+                "grave_type",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "death_broadcasts",
                 "processed",
                 "INTEGER NOT NULL DEFAULT 0",
             ),
@@ -861,6 +1058,29 @@ impl CombatDatabase {
         }
         self.create_tables()?;
         self.conn.execute_batch(maintenance::SCHEMA)?;
+        if from_version < 73 {
+            let has_death_repair_cols = self.column_exists("fight_participants", "end_status")?
+                && self.column_exists("fight_participants", "grave_type")?;
+            let tx = self.conn.transaction()?;
+            if has_death_repair_cols {
+                tx.execute_batch(
+                    "DROP INDEX IF EXISTS idx_participants_death_repair;
+                     CREATE INDEX idx_participants_death_repair
+                         ON fight_participants(end_status, grave_type, fight_id)
+                         WHERE end_status = 'nexused' AND grave_type = 0;",
+                )?;
+            }
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS idx_fight_close_calls_char;
+                 CREATE INDEX idx_fight_close_calls_char
+                     ON fight_close_calls(char_id, fight_id)
+                     WHERE total > 0;
+                 CREATE INDEX IF NOT EXISTS idx_fights_boss_started
+                     ON fights(boss_object_type, started_at DESC);",
+            )?;
+            tx.execute_batch(history_cards::SCHEMA)?;
+            tx.commit()?;
+        }
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(())
@@ -1766,6 +1986,37 @@ impl CombatDatabase {
             tx.execute_batch(maintenance::SCHEMA)?;
             tx.execute_batch("PRAGMA user_version = 70")?;
             tx.commit()?;
+        }
+        if from_version < 73 {
+            let has_death_repair_cols = self.column_exists("fight_participants", "end_status")?
+                && self.column_exists("fight_participants", "grave_type")?;
+            let tx = self.conn.transaction()?;
+            if has_death_repair_cols {
+                tx.execute_batch(
+                    "DROP INDEX IF EXISTS idx_participants_death_repair;
+                     CREATE INDEX idx_participants_death_repair
+                         ON fight_participants(end_status, grave_type, fight_id)
+                         WHERE end_status = 'nexused' AND grave_type = 0;",
+                )?;
+            }
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS idx_fight_close_calls_char;
+                 CREATE INDEX idx_fight_close_calls_char
+                     ON fight_close_calls(char_id, fight_id)
+                     WHERE total > 0;
+                 CREATE INDEX IF NOT EXISTS idx_fights_boss_started
+                     ON fights(boss_object_type, started_at DESC);",
+            )?;
+            tx.execute_batch(history_cards::SCHEMA)?;
+            tx.execute_batch("PRAGMA user_version = 73")?;
+            tx.commit()?;
+        }
+        if from_version < 75 {
+            // v74 -> v75: historical standalone Jewel Angler (34520) rows fold
+            // into their Sunken Treasure (34519) encounter card instead of
+            // being deleted.
+            self.regroup_sunken_treasure_rows()?;
+            self.conn.execute_batch("PRAGMA user_version = 75")?;
         }
         Ok(())
     }
@@ -2955,6 +3206,7 @@ impl CombatDatabase {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 player TEXT NOT NULL,
                 killer TEXT NOT NULL DEFAULT '',
+                grave_type INTEGER NOT NULL DEFAULT 0,
                 occurred_at INTEGER NOT NULL,
                 processed INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at INTEGER NOT NULL DEFAULT 0
@@ -2971,7 +3223,8 @@ impl CombatDatabase {
             CREATE INDEX IF NOT EXISTS idx_death_broadcasts_unprocessed
                 ON death_broadcasts(processed, occurred_at);
             CREATE INDEX IF NOT EXISTS idx_participants_death_repair
-                ON fight_participants(end_status, grave_type, fight_id);
+                ON fight_participants(end_status, grave_type, fight_id)
+                WHERE end_status = 'nexused' AND grave_type = 0;
             CREATE INDEX IF NOT EXISTS idx_encounter_runs_recent
                 ON encounter_runs(ended_at DESC, started_at DESC);
             "#,
@@ -2979,13 +3232,16 @@ impl CombatDatabase {
         Ok(())
     }
 
-    /// Record an observed server death broadcast (`s.death`) so a death confirmed
-    /// after its fight was already stored can still be applied to that fight, and
-    /// so the raw signal survives for diagnosing a death that was never captured.
+    /// Record an observed server PlayerDeath notification (`s.death`) so a death
+    /// confirmed after its fight was already stored can still be applied to that
+    /// fight, and so the raw signal survives for diagnosing a death that was never
+    /// captured. `grave_type` is the notification's `picture_type` (0 when a
+    /// legacy text announcement supplied none).
     pub fn insert_death_broadcast(
         &mut self,
         player: &str,
         killer: &str,
+        grave_type: i32,
         occurred_at: i64,
     ) -> SqlResult<()> {
         let player = player.trim();
@@ -2993,10 +3249,61 @@ impl CombatDatabase {
             return Ok(());
         }
         self.conn.execute(
-            "INSERT INTO death_broadcasts (player, killer, occurred_at) VALUES (?1, ?2, ?3)",
-            params![player, killer.trim(), occurred_at],
+            "INSERT INTO death_broadcasts (player, killer, grave_type, occurred_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![player, killer.trim(), grave_type, occurred_at],
         )?;
         Ok(())
+    }
+
+    /// Insert a batch of death broadcasts in a single transaction.
+    pub fn insert_death_broadcasts(
+        &mut self,
+        broadcasts: &[(&str, &str, i32, i64)],
+    ) -> SqlResult<usize> {
+        if broadcasts.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.savepoint()?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO death_broadcasts (player, killer, grave_type, occurred_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for &(player, killer, grave_type, occurred_at) in broadcasts {
+                let player = player.trim();
+                if player.is_empty() {
+                    continue;
+                }
+                stmt.execute(params![player, killer.trim(), grave_type, occurred_at])?;
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Whether any unprocessed death broadcast rows remain in the retry queue.
+    pub fn has_unprocessed_death_broadcasts(&self) -> SqlResult<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM death_broadcasts WHERE processed = 0 LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    /// Prune processed death broadcasts older than 30 days (coarse housekeeping).
+    pub fn prune_old_death_broadcasts(&mut self) -> SqlResult<usize> {
+        const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+        const BATCH: i64 = 128;
+        let now = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "DELETE FROM death_broadcasts WHERE id IN (
+                 SELECT id FROM death_broadcasts WHERE processed=1 AND occurred_at<?1
+                 ORDER BY occurred_at, id LIMIT ?2)",
+            params![now.saturating_sub(RETENTION_MS), BATCH],
+        )
     }
 
     /// Mark stored participants as `died` when a captured death broadcast names
@@ -3010,9 +3317,10 @@ impl CombatDatabase {
     /// corrected here.
     ///
     /// Only a `nexused` row with no grave is touched -- exactly the rule the live
-    /// pass applies (death evidence beats a departure, but never presence) -- and
-    /// the grave tier is left at 0, which the UI renders as the default
-    /// gravestone. Idempotent: repaired rows no longer match.
+    /// pass applies (death evidence beats a departure, but never presence). The
+    /// broadcast's `grave_type` (the PlayerDeath `picture_type`) is written onto
+    /// the row; 0 keeps the UI's generic gravestone. Idempotent: repaired rows no
+    /// longer match.
     pub fn repair_remote_deaths(&mut self) -> SqlResult<usize> {
         /// How long a broadcast that matched nothing is retried. A fight is
         /// normally written on the next tick after it ends; this window covers a
@@ -3022,33 +3330,35 @@ impl CombatDatabase {
         /// backlog is drained in bounded batches instead of one unbounded scan.
         const BATCH: i64 = 16;
         const RETRY_MS: i64 = 1000;
-        /// Applied broadcasts are kept for diagnosis, then pruned.
-        const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
         let now = chrono::Utc::now().timestamp_millis();
-        let broadcasts: Vec<(i64, String, i64)> = {
+        let broadcasts: Vec<(i64, String, i32, i64)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, player, occurred_at FROM death_broadcasts
+                "SELECT id, player, grave_type, occurred_at FROM death_broadcasts
                  WHERE processed = 0 AND next_attempt_at<=?1
                  ORDER BY next_attempt_at, occurred_at, id LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![now, BATCH], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?;
             rows.collect::<SqlResult<Vec<_>>>()?
         };
+        if broadcasts.is_empty() {
+            return Ok(0);
+        }
 
+        let tx = self.conn.savepoint()?;
         let mut repaired = 0usize;
-        for (id, player, occurred_at) in broadcasts {
+        for (id, player, grave_type, occurred_at) in broadcasts {
             let key = super::tracker::sanitize_player_name(&player).to_ascii_lowercase();
             let mut repaired_for_broadcast = 0usize;
             if !key.is_empty() {
                 let candidates: Vec<(i64, String)> = {
-                    let mut stmt = self.conn.prepare(REMOTE_DEATH_CANDIDATES_SQL)?;
+                    let mut stmt = tx.prepare(REMOTE_DEATH_CANDIDATES_SQL)?;
                     let rows = stmt.query_map(
                         params![
-                            occurred_at - super::tracker::GRAVE_MATCH_WINDOW_MS,
-                            occurred_at + super::tracker::GRAVE_MATCH_WINDOW_MS
+                            occurred_at - super::tracker::DEATH_MATCH_GRACE_MS,
+                            occurred_at
                         ],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )?;
@@ -3058,10 +3368,10 @@ impl CombatDatabase {
                     if super::tracker::sanitize_player_name(&name).to_ascii_lowercase() != key {
                         continue;
                     }
-                    repaired_for_broadcast += self.conn.execute(
-                        "UPDATE fight_participants SET end_status = 'died'
+                    repaired_for_broadcast += tx.execute(
+                        "UPDATE fight_participants SET end_status = 'died', grave_type = ?2
                          WHERE id = ?1 AND end_status = 'nexused'",
-                        params![participant_id],
+                        params![participant_id, grave_type],
                     )?;
                 }
             }
@@ -3073,25 +3383,18 @@ impl CombatDatabase {
                 || key.is_empty()
                 || now.saturating_sub(occurred_at) >= CATCHUP_MS
             {
-                self.conn.execute(
+                tx.execute(
                     "UPDATE death_broadcasts SET processed = 1 WHERE id = ?1",
                     params![id],
                 )?;
             } else {
-                self.conn.execute(
+                tx.execute(
                     "UPDATE death_broadcasts SET next_attempt_at=?2 WHERE id=?1",
                     params![id, now.saturating_add(RETRY_MS)],
                 )?;
             }
         }
-
-        // Bounded retention: the raw rows are for diagnosis, not a permanent log.
-        self.conn.execute(
-            "DELETE FROM death_broadcasts WHERE id IN (
-                 SELECT id FROM death_broadcasts WHERE processed=1 AND occurred_at<?1
-                 ORDER BY occurred_at, id LIMIT ?2)",
-            params![now.saturating_sub(RETENTION_MS), BATCH],
-        )?;
+        tx.commit()?;
         Ok(repaired)
     }
 
@@ -3267,6 +3570,17 @@ impl CombatDatabase {
         if crate::assets::is_legacy_lod_ivory_boss(fight.boss_object_type) {
             self.complete_lod_dragons_before_ivory(fight.started_at, fight.local_char_id)?;
         }
+        if self.history_cards_ready().unwrap_or(false) {
+            let key = fight
+                .encounter_run_id
+                .as_deref()
+                .map(|run| format!("E{run}"))
+                .unwrap_or_else(|| format!("S{fight_id}"));
+            let _ = self.rebuild_history_card(&key);
+            if crate::assets::is_legacy_lod_ivory_boss(fight.boss_object_type) {
+                let _ = self.flush_pending_history_cards(64);
+            }
+        }
         Ok(fight_id)
     }
 
@@ -3328,6 +3642,11 @@ impl CombatDatabase {
     pub fn list_fights(&self, query: &FightQuery, limit: i64) -> SqlResult<Vec<FightSummary>> {
         if limit <= 0 {
             return Ok(Vec::new());
+        }
+        if self.history_cards_ready()? {
+            return self
+                .list_fights_cursor(query, None, limit)
+                .map(|(rows, _, _)| rows);
         }
         let variants = self.display_variants()?;
         if query.filter_lone_fighter || query.filter_last_hero || query.filter_most_damage_taken {
@@ -3605,7 +3924,9 @@ impl CombatDatabase {
         };
         let fight_ids: Vec<i64> = fight_ids.into_iter().collect();
         let run_ids: Vec<String> = run_ids.into_iter().collect();
-        let variants = self.display_variants()?;
+        // Stat awards do not read `display_object_type`; skip the full-table
+        // `display_variants()` scan on every persisted fight.
+        let variants = HashMap::new();
         let mut cards = Vec::new();
         for chunk in fight_ids.chunks(SELECTION_CHUNK_SIZE) {
             cards.extend(self.standalone_summaries(&query, i64::MAX, Some(chunk), &variants)?);
@@ -3701,6 +4022,15 @@ impl CombatDatabase {
             }
         }
         Ok(totals)
+    }
+
+    /// Sum lifetime close calls for the given characters using the indexed
+    /// `fight_close_calls` trigger ledger (avoids scanning `fights`).
+    pub fn reconcile_close_calls_for_chars(
+        &self,
+        char_ids: &HashSet<i32>,
+    ) -> SqlResult<HashMap<i32, i64>> {
+        self.close_call_ledger_totals(char_ids)
     }
 
     /// Minimum share of the boss's max HP a participant must deal to count as
@@ -3965,43 +4295,6 @@ impl CombatDatabase {
             }
         }
         Ok(out)
-    }
-
-    /// The anchor phase of a run: the last real (non-aux) boss engaged, which is
-    /// the final/main boss in a linear dungeon. Aux damage-summary fights (nests,
-    /// hives, orbs, messengers, cores) are excluded from candidacy so a big add
-    /// can never hijack the headline or completion state. Returns
-    /// `(boss_object_type, boss_max_hp, boss_start_hp, killed)`.
-    fn run_anchor(&self, run_id: &str) -> SqlResult<Option<(i32, i32, i32, bool)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT boss_object_type, boss_max_hp, boss_start_hp, killed, ended_at, started_at
-             FROM fights WHERE encounter_run_id = ?1",
-        )?;
-        let phase_rows: Vec<(PhaseStat, i64)> = stmt
-            .query_map(params![run_id], |r| {
-                Ok((
-                    (
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get::<_, i32>(3)? != 0,
-                        r.get(4)?,
-                    ),
-                    r.get(5)?,
-                ))
-            })?
-            .collect::<SqlResult<_>>()?;
-        let rows: Vec<PhaseStat> = phase_rows.iter().map(|(phase, _)| *phase).collect();
-        if let Some(dancer) = mv_dancer_main(phase_rows.iter().map(|(p, start)| (p.0, *start))) {
-            if let Some(p) = rows.iter().filter(|p| p.0 == dancer).max_by_key(|p| p.4) {
-                let enc_id = rows
-                    .iter()
-                    .find_map(|p| crate::assets::encounter_for_boss_type(p.0))
-                    .map(|e| e.id);
-                return Ok(Some((p.0, p.1, p.2, run_killed(enc_id, &rows, p.3))));
-            }
-        }
-        Ok(pick_anchor(&rows))
     }
 
     /// One summary per encounter run. The headline is the dungeon name; boss
@@ -4414,11 +4707,7 @@ impl CombatDatabase {
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let anchor = self.run_anchor(run_id)?;
-        let anchor_killed = anchor.map(|a| a.3).unwrap_or(false);
-        let anchor_object_type = anchor.map(|a| a.0).unwrap_or(0);
-
-        // Ordered phases with hydrated participants.
+        // Ordered phases with hydrated participants (batched in one query).
         let mut stmt = self.conn.prepare(
             r#"SELECT id, started_at, ended_at, dungeon, map_seed, boss_object_type,
                       boss_name, boss_max_hp, boss_start_hp, local_object_id, local_char_id, killed,
@@ -4430,8 +4719,48 @@ impl CombatDatabase {
         let mut phases: Vec<FightRecord> = stmt
             .query_map(params![run_id], |row| Self::map_fight_header(row))?
             .collect::<SqlResult<_>>()?;
-        for phase in &mut phases {
-            phase.participants = self.participants_for(phase.id)?;
+        let phase_stats: Vec<PhaseStat> = phases
+            .iter()
+            .map(|p| {
+                (
+                    p.boss_object_type,
+                    p.boss_max_hp,
+                    p.boss_start_hp,
+                    p.killed,
+                    p.ended_at,
+                )
+            })
+            .collect();
+        let anchor = if let Some(dancer) =
+            mv_dancer_main(phases.iter().map(|p| (p.boss_object_type, p.started_at)))
+        {
+            phases
+                .iter()
+                .filter(|p| p.boss_object_type == dancer)
+                .max_by_key(|p| p.ended_at)
+                .map(|p| {
+                    let enc_id = phases
+                        .iter()
+                        .find_map(|ph| crate::assets::encounter_for_boss_type(ph.boss_object_type))
+                        .map(|e| e.id);
+                    (
+                        p.boss_object_type,
+                        p.boss_max_hp,
+                        p.boss_start_hp,
+                        run_killed(enc_id, &phase_stats, p.killed),
+                    )
+                })
+        } else {
+            pick_anchor(&phase_stats)
+        };
+        let anchor_killed = anchor.map(|a| a.3).unwrap_or(false);
+        let anchor_object_type = anchor.map(|a| a.0).unwrap_or(0);
+        if !phases.is_empty() {
+            let phase_ids: Vec<i64> = phases.iter().map(|p| p.id).collect();
+            let mut by_fight = self.participants_for_batch(&phase_ids)?;
+            for phase in &mut phases {
+                phase.participants = by_fight.remove(&phase.id).unwrap_or_default();
+            }
         }
 
         let object_types: Vec<i32> = phases.iter().map(|p| p.boss_object_type).collect();
@@ -4511,6 +4840,14 @@ impl CombatDatabase {
                     "DELETE FROM encounter_runs WHERE run_id = ?1",
                     params![run_id],
                 )?;
+                tx.execute(
+                    "DELETE FROM history_cards WHERE card_key = ?1",
+                    params![format!("E{run_id}")],
+                )?;
+                tx.execute(
+                    "DELETE FROM pending_history_cards WHERE card_key = ?1",
+                    params![format!("E{run_id}")],
+                )?;
                 tx.commit()
             }
         }
@@ -4531,6 +4868,14 @@ impl CombatDatabase {
                         params![id],
                     )?;
                     tx.execute("DELETE FROM fights WHERE id = ?1", params![id])?;
+                    tx.execute(
+                        "DELETE FROM history_cards WHERE card_key = ?1",
+                        params![format!("S{id}")],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM pending_history_cards WHERE card_key = ?1",
+                        params![format!("S{id}")],
+                    )?;
                 }
                 FightSelection::Encounter(run_id) => {
                     tx.execute(
@@ -4546,6 +4891,14 @@ impl CombatDatabase {
                         "DELETE FROM encounter_runs WHERE run_id = ?1",
                         params![run_id],
                     )?;
+                    tx.execute(
+                        "DELETE FROM history_cards WHERE card_key = ?1",
+                        params![format!("E{run_id}")],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM pending_history_cards WHERE card_key = ?1",
+                        params![format!("E{run_id}")],
+                    )?;
                 }
             }
         }
@@ -4557,6 +4910,9 @@ impl CombatDatabase {
     /// `Encounter` selection, standalone fights as `Single`). Used by the
     /// "delete filtered" action to remove all matches, not just the visible page.
     pub fn selections_matching(&self, query: &FightQuery) -> SqlResult<Vec<FightSelection>> {
+        if self.history_cards_ready()? {
+            return self.selections_matching_cards(query);
+        }
         if query.filter_lone_fighter || query.filter_last_hero || query.filter_most_damage_taken {
             self.register_card_stat_functions(self.display_variants()?)?;
         }
@@ -4843,6 +5199,9 @@ impl CombatDatabase {
             tx.execute("DELETE FROM fight_participants", [])?;
             tx.execute("DELETE FROM fights", [])?;
             tx.execute("DELETE FROM encounter_runs", [])?;
+            tx.execute("DELETE FROM history_cards", [])?;
+            tx.execute("DELETE FROM pending_history_cards", [])?;
+            tx.execute("DELETE FROM known_players", [])?;
             tx.commit()?;
         }
         // VACUUM cannot run inside a transaction.
@@ -5260,6 +5619,60 @@ impl CombatDatabase {
         }
     }
 
+    fn map_participant_row(row: &rusqlite::Row) -> SqlResult<ParticipantRecord> {
+        let pet_type: i32 = row.get(17)?;
+        let pet = if pet_type > 0 {
+            Some(PetInfo {
+                pet_type,
+                abilities: parse_pet_abilities(row.get::<_, Option<String>>(18)?.as_deref()),
+            })
+        } else {
+            None
+        };
+        let damage_taken: Option<i64> = row.get(19)?;
+        let damage_taken_provenance = row
+            .get::<_, Option<String>>(20)?
+            .map(|s| DamageTakenProvenance::from_str(&s))
+            .unwrap_or(DamageTakenProvenance::Observed);
+        let guarded_damage: Option<i64> = row.get(21)?;
+        let guarded_hits: Option<i64> = row.get(22)?;
+        let damage_blocked: Option<i64> = row.get(23)?;
+        let damage_taken_hits: Option<i64> = row.get(24)?;
+        let summon_damage: i64 = row.get(25)?;
+        let summon_hits: i64 = row.get(26)?;
+        Ok(ParticipantRecord {
+            object_id: row.get(0)?,
+            object_type: row.get(1)?,
+            name: row.get(2)?,
+            equipment: [row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?],
+            equipment_enchants: parse_enchants(row.get::<_, Option<String>>(7)?.as_deref()),
+            damage: row.get(8)?,
+            hits: row.get(9)?,
+            is_local: row.get::<_, i32>(10)? != 0,
+            provenance: DamageProvenance::from_str(&row.get::<_, String>(11)?),
+            skin_id: row.get(12)?,
+            tex1: row.get::<_, i32>(13)? as u32,
+            tex2: row.get::<_, i32>(14)? as u32,
+            end_status: ParticipantEndStatus::from_str(
+                &row.get::<_, String>(15)?,
+                row.get::<_, i32>(16)?,
+            ),
+            pet,
+            damage_taken,
+            damage_taken_provenance,
+            damage_taken_hits,
+            damage_blocked,
+            guarded_damage,
+            guarded_hits,
+            summon_damage,
+            summon_hits,
+            summons: parse_summons(row.get::<_, Option<String>>(27)?.as_deref()),
+            weapons: parse_weapons(row.get::<_, Option<String>>(28)?.as_deref()),
+            packet_damage: row.get(29)?,
+            packet_hits: row.get::<_, i64>(30)? as u64,
+        })
+    }
+
     fn participants_for(&self, fight_id: i64) -> SqlResult<Vec<ParticipantRecord>> {
         let mut stmt = self.conn.prepare(
             r#"SELECT object_id, object_type, name, equip0, equip1, equip2, equip3,
@@ -5267,63 +5680,47 @@ impl CombatDatabase {
                       end_status, grave_type, pet_type, pet_abilities, damage_taken,
                       damage_taken_provenance, guarded_damage, guarded_hits, damage_blocked,
                       damage_taken_hits, summon_damage, summon_hits, summons, weapons,
-                    packet_damage, packet_hits
+                      packet_damage, packet_hits
                FROM fight_participants WHERE fight_id = ?1 ORDER BY damage DESC, hits DESC"#,
         )?;
-        let rows = stmt.query_map(params![fight_id], |row| {
-            let pet_type: i32 = row.get(17)?;
-            let pet = if pet_type > 0 {
-                Some(PetInfo {
-                    pet_type,
-                    abilities: parse_pet_abilities(row.get::<_, Option<String>>(18)?.as_deref()),
-                })
-            } else {
-                None
-            };
-            let damage_taken: Option<i64> = row.get(19)?;
-            let damage_taken_provenance = row
-                .get::<_, Option<String>>(20)?
-                .map(|s| DamageTakenProvenance::from_str(&s))
-                .unwrap_or(DamageTakenProvenance::Observed);
-            let guarded_damage: Option<i64> = row.get(21)?;
-            let guarded_hits: Option<i64> = row.get(22)?;
-            let damage_blocked: Option<i64> = row.get(23)?;
-            let damage_taken_hits: Option<i64> = row.get(24)?;
-            let summon_damage: i64 = row.get(25)?;
-            let summon_hits: i64 = row.get(26)?;
-            Ok(ParticipantRecord {
-                object_id: row.get(0)?,
-                object_type: row.get(1)?,
-                name: row.get(2)?,
-                equipment: [row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?],
-                equipment_enchants: parse_enchants(row.get::<_, Option<String>>(7)?.as_deref()),
-                damage: row.get(8)?,
-                hits: row.get(9)?,
-                is_local: row.get::<_, i32>(10)? != 0,
-                provenance: DamageProvenance::from_str(&row.get::<_, String>(11)?),
-                skin_id: row.get(12)?,
-                tex1: row.get::<_, i32>(13)? as u32,
-                tex2: row.get::<_, i32>(14)? as u32,
-                end_status: ParticipantEndStatus::from_str(
-                    &row.get::<_, String>(15)?,
-                    row.get::<_, i32>(16)?,
-                ),
-                pet,
-                damage_taken,
-                damage_taken_provenance,
-                damage_taken_hits,
-                damage_blocked,
-                guarded_damage,
-                guarded_hits,
-                summon_damage,
-                summon_hits,
-                summons: parse_summons(row.get::<_, Option<String>>(27)?.as_deref()),
-                weapons: parse_weapons(row.get::<_, Option<String>>(28)?.as_deref()),
-                packet_damage: row.get(29)?,
-                packet_hits: row.get::<_, i64>(30)? as u64,
-            })
-        })?;
+        let rows = stmt.query_map(params![fight_id], Self::map_participant_row)?;
         rows.collect()
+    }
+
+    fn participants_for_batch(
+        &self,
+        fight_ids: &[i64],
+    ) -> SqlResult<HashMap<i64, Vec<ParticipantRecord>>> {
+        let mut out: HashMap<i64, Vec<ParticipantRecord>> = HashMap::new();
+        if fight_ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in fight_ids.chunks(900) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT object_id, object_type, name, equip0, equip1, equip2, equip3,
+                        enchants, damage, hits, is_local, provenance, skin_id, tex1, tex2,
+                        end_status, grave_type, pet_type, pet_abilities, damage_taken,
+                        damage_taken_provenance, guarded_damage, guarded_hits, damage_blocked,
+                        damage_taken_hits, summon_damage, summon_hits, summons, weapons,
+                        packet_damage, packet_hits, fight_id
+                 FROM fight_participants
+                 WHERE fight_id IN ({placeholders})
+                 ORDER BY fight_id ASC, damage DESC, hits DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params = rusqlite::params_from_iter(chunk.iter());
+            for row in stmt.query_map(params, |row| {
+                let fid: i64 = row.get(31)?;
+                Ok((fid, Self::map_participant_row(row)?))
+            })? {
+                let (fid, rec) = row?;
+                out.entry(fid).or_default().push(rec);
+            }
+        }
+        Ok(out)
     }
 
     /// Total number of stored fights.
@@ -5342,11 +5739,21 @@ impl CombatDatabase {
         )?;
         self.conn
             .execute("DELETE FROM fights WHERE id = ?1", [fight_id])?;
+        let key = format!("S{fight_id}");
+        self.conn
+            .execute("DELETE FROM history_cards WHERE card_key = ?1", [&key])?;
+        self.conn.execute(
+            "DELETE FROM pending_history_cards WHERE card_key = ?1",
+            [&key],
+        )?;
         Ok(())
     }
 
     /// Distinct dungeon names across all recorded fights (for search suggestions).
     pub fn distinct_dungeons(&self) -> SqlResult<Vec<String>> {
+        if self.history_cards_ready()? {
+            return self.distinct_dungeons_cards();
+        }
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT dungeon FROM fights \
              WHERE dungeon IS NOT NULL AND dungeon <> '' ORDER BY dungeon",
@@ -5411,6 +5818,9 @@ impl CombatDatabase {
     /// ('You' for an unresolved local player, 'Unknown' for unresolved attackers)
     /// are excluded. Returns `(name, sprite_id, tex1, tex2)`.
     pub fn distinct_players(&self) -> SqlResult<Vec<(String, i32, u32, u32)>> {
+        if self.history_cards_ready()? {
+            return self.distinct_players_known();
+        }
         let mut stmt = self.conn.prepare(
             "SELECT name, CASE WHEN skin_id > 0 THEN skin_id ELSE object_type END, tex1, tex2 \
              FROM ( \
@@ -5441,6 +5851,9 @@ impl CombatDatabase {
     /// participant rows; grouped encounters count distinct object ids across
     /// phases, matching the count shown on each card. Zero is excluded.
     pub fn distinct_participant_counts(&self) -> SqlResult<Vec<i64>> {
+        if self.history_cards_ready()? {
+            return self.distinct_participant_counts_cards();
+        }
         let mut set = std::collections::BTreeSet::new();
         let mut stmt = self.conn.prepare(
             "SELECT COUNT(*) FROM fight_participants p
@@ -5883,7 +6296,9 @@ fn parse_boosts(data: Option<&str>) -> Vec<BoostWindow> {
 }
 
 /// Serialize the local player's ability activations as one compact line each:
-/// `start,window,item_id,damage,hits,enchant:enchant:...`.
+/// `start,window,item_id,damage,hits,enchant:enchant:...,form_skin` (the last
+/// field is 0 for the normal mode and for records written before sigil forms
+/// were tracked).
 fn serialize_abilities(abilities: &[AbilityActivation]) -> Option<String> {
     if abilities.is_empty() {
         return None;
@@ -5899,8 +6314,14 @@ fn serialize_abilities(abilities: &[AbilityActivation]) -> Option<String> {
                     .collect::<Vec<_>>()
                     .join(":");
                 format!(
-                    "{},{},{},{},{},{}",
-                    a.start_offset_ms, a.window_ms, a.item_id, a.damage, a.hits, enchants
+                    "{},{},{},{},{},{},{}",
+                    a.start_offset_ms,
+                    a.window_ms,
+                    a.item_id,
+                    a.damage,
+                    a.hits,
+                    enchants,
+                    a.form_skin.unwrap_or(0)
                 )
             })
             .collect::<Vec<_>>()
@@ -5928,6 +6349,12 @@ fn parse_abilities(data: Option<&str>) -> Vec<AbilityActivation> {
                 .split(':')
                 .filter_map(|e| e.trim().parse::<u16>().ok())
                 .collect();
+            // Trailing form skin (0/absent for the normal mode and for records
+            // written before sigil forms were tracked).
+            let form_skin = parts
+                .next()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .filter(|&v| v > 0);
             Some(AbilityActivation {
                 item_id,
                 enchants,
@@ -5935,6 +6362,7 @@ fn parse_abilities(data: Option<&str>) -> Vec<AbilityActivation> {
                 window_ms,
                 damage,
                 hits,
+                form_skin,
             })
         })
         .collect()
@@ -6283,6 +6711,7 @@ fn merge_ability_activations(started_at: i64, group: &[FightRecord]) -> Vec<Abil
                 window_ms: a.window_ms,
                 damage: a.damage,
                 hits: a.hits,
+                form_skin: a.form_skin,
             });
         }
     }
@@ -6542,25 +6971,37 @@ fn unify_phase_end_statuses(
 /// Bee Nest / Red Beehemoth add phase -- leaves the main boss's range
 /// with no gravestone correlated to the boss fight, so the boss phase records
 /// them as `Nexused`. Their death IS captured on the concurrent aux phase, so
-/// once a `Died` is seen on any aux phase we mark that player `Died` on every
-/// phase they appear in (death is terminal within a run).
+/// once a `Died` is seen on an aux phase we mark that player `Died` on every
+/// phase that overlaps that aux phase in wall-clock.
 ///
-/// Scope is deliberately aux-*sourced* only: a death at a sequential real boss
-/// (e.g. Oryx fought after a completed Chancellor Dammah miniboss) must never
-/// bleed backward into the earlier boss the player actually cleared alive.
+/// Scope is deliberately aux-*sourced* and wall-clock-scoped: a death at a
+/// sequential real boss (e.g. Oryx fought after a completed Treasurer Gemsbok
+/// or Chancellor Dammah) must never bleed backward into an earlier boss the
+/// player actually cleared alive, even when the death was first seen on an
+/// add-on phase belonging to that later fight.
 fn propagate_aux_deaths(phases: &mut [FightRecord]) {
     use std::collections::HashMap;
-    let mut deaths: HashMap<(bool, i32, String), ParticipantEndStatus> = HashMap::new();
+    const OVERLAP_GRACE_MS: i64 = 1_000;
+
+    // Keep the aux phase's active window with each death: a later aux phase must
+    // not rewrite the status of an earlier sequential boss that never overlapped
+    // it.
+    let mut deaths: HashMap<(bool, i32, String), Vec<(ParticipantEndStatus, i64, i64)>> =
+        HashMap::new();
     for phase in phases.iter() {
         if crate::assets::aux_target_for_type(phase.boss_object_type).is_none() {
             continue;
         }
         for p in &phase.participants {
             if matches!(p.end_status, ParticipantEndStatus::Died { .. }) {
-                deaths
-                    .entry(participant_key(p))
-                    .and_modify(|s| *s = combine_end_status(*s, p.end_status))
-                    .or_insert(p.end_status);
+                let entries = deaths.entry(participant_key(p)).or_default();
+                if let Some(existing) = entries.iter_mut().find(|(_, started, ended)| {
+                    *started == phase.started_at && *ended == phase.ended_at
+                }) {
+                    existing.0 = combine_end_status(existing.0, p.end_status);
+                } else {
+                    entries.push((p.end_status, phase.started_at, phase.ended_at));
+                }
             }
         }
     }
@@ -6572,8 +7013,15 @@ fn propagate_aux_deaths(phases: &mut [FightRecord]) {
             if matches!(p.end_status, ParticipantEndStatus::Died { .. }) {
                 continue;
             }
-            if let Some(status) = deaths.get(&participant_key(p)).copied() {
-                p.end_status = status;
+            let Some(entries) = deaths.get(&participant_key(p)) else {
+                continue;
+            };
+            for &(status, aux_started, aux_ended) in entries {
+                if phase.started_at <= aux_ended + OVERLAP_GRACE_MS
+                    && phase.ended_at >= aux_started - OVERLAP_GRACE_MS
+                {
+                    p.end_status = combine_end_status(p.end_status, status);
+                }
             }
         }
     }
@@ -6869,6 +7317,31 @@ mod tests {
     };
 
     #[test]
+    fn ability_form_skin_round_trips_and_old_rows_default_to_normal() {
+        let activation = AbilityActivation {
+            item_id: 0x7b73,
+            enchants: vec![1, 2],
+            start_offset_ms: 1_000,
+            window_ms: 2_000,
+            damage: 555,
+            hits: 3,
+            form_skin: Some(0x7b17),
+        };
+        let encoded = serialize_abilities(std::slice::from_ref(&activation)).expect("encoded");
+        let parsed = parse_abilities(Some(&encoded));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].form_skin, Some(0x7b17));
+        assert_eq!(parsed[0].damage, 555);
+        assert_eq!(parsed[0].enchants, vec![1, 2]);
+
+        // Records written before forms were tracked have six fields.
+        let old = parse_abilities(Some("1000,2000,31603,555,3,1:2"));
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].form_skin, None);
+        assert_eq!(old[0].damage, 555);
+    }
+
+    #[test]
     fn legacy_combat_repairs_are_deferred_bounded_atomic_and_resumable() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("combat.db");
@@ -7123,53 +7596,12 @@ mod tests {
         );
     }
 
-    struct RepairTestAssets {
-        directory: tempfile::TempDir,
-        previous_directory: Option<std::path::PathBuf>,
-    }
-
-    impl RepairTestAssets {
-        fn load_if_needed() -> Option<Self> {
-            let manager = crate::assets::get_asset_manager();
-            if manager.is_loaded() {
-                return None;
-            }
-            let fixture = Self {
-                directory: tempfile::tempdir().unwrap(),
-                previous_directory: manager.assets_dir(),
-            };
-            std::fs::write(
-                fixture.directory.path().join("ObjectID.list"),
-                concat!(
-                    "100;The Forgotten King;Character;;;;ENEMY,BOSS;The Forgotten King\n",
-                    "45712;Crystal Worm Mother;Character;;;;ENEMY,BOSS;Crystal Worm Mother\n",
-                    "20789;MV Fishing Loot 1;Character;;;;ENEMY;MV Fishing Loot 1\n",
-                ),
-            )
-            .unwrap();
-            manager.set_assets_dir(fixture.directory.path());
-            assert!(manager.try_load(), "{:?}", manager.last_error());
-            Some(fixture)
-        }
-    }
-
-    impl Drop for RepairTestAssets {
-        fn drop(&mut self) {
-            crate::assets::get_asset_manager().set_assets_dir(
-                self.previous_directory
-                    .clone()
-                    .unwrap_or_else(|| self.directory.path().join("unloaded")),
-            );
-        }
-    }
-
     fn finish_recurring_repairs(db: &mut CombatDatabase, loot_path: Option<&Path>) {
         let temp = tempfile::tempdir().unwrap();
         let empty_loot = temp.path().join("loot.db");
         let _loot = crate::loot::LootDatabase::open_writer(&empty_loot, None).unwrap();
         let path = loot_path.unwrap_or(&empty_loot);
-        let _ = a_boss_mark_id();
-        let _assets = RepairTestAssets::load_if_needed();
+        crate::assets::ensure_test_assets_loaded();
         for _ in 0..10_000 {
             let batch = db.historical_repair_batch(Some(path)).unwrap();
             if !batch.pending {
@@ -7723,6 +8155,87 @@ mod tests {
     }
 
     #[test]
+    fn v74_upgrade_folds_historical_jewel_anglers_into_sunken_treasure_card() {
+        for old_version in [73, 74] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("combat.db");
+            let mut db = CombatDatabase::open_writer(&path).unwrap();
+            let mut treasure = sample_fight();
+            treasure.dungeon = "Realm".into();
+            treasure.boss_object_type = 34519;
+            treasure.boss_name = "Sunken Treasure".into();
+            treasure.local_char_id = 1;
+            treasure.map_seed = 42;
+            treasure.started_at = 1_000;
+            treasure.ended_at = 5_000;
+            let treasure_id = db.insert_fight(&treasure).unwrap();
+            let mut angler_ids = Vec::new();
+            for (idx, (start, end)) in [(1_100, 2_000), (1_500, 2_300)].into_iter().enumerate() {
+                let mut angler = sample_fight();
+                angler.dungeon = "Realm".into();
+                angler.boss_object_type = 34520;
+                angler.boss_name = "Jewel Angler".into();
+                angler.local_char_id = 1;
+                angler.map_seed = 42;
+                angler.started_at = start;
+                angler.ended_at = end;
+                angler_ids.push((idx, db.insert_fight(&angler).unwrap()));
+            }
+            db.conn
+                .execute_batch(&format!(
+                    "DELETE FROM historical_repairs; PRAGMA user_version = {old_version}"
+                ))
+                .unwrap();
+            db.close().unwrap();
+
+            let mut db = CombatDatabase::open_writer(&path).unwrap();
+            assert!(db.has_legacy_repairs().unwrap());
+            finish_recurring_repairs(&mut db, None);
+
+            let jewel_count: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM fights WHERE boss_object_type = 34520",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(jewel_count, 2, "historical Jewel Anglers must be kept");
+            let distinct_runs: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT encounter_run_id) FROM fights
+                     WHERE id IN (SELECT id FROM fights WHERE boss_object_type IN (34519,34520))",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(distinct_runs, 1, "all rows must share one encounter run");
+            let encounter_rows: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM fights
+                     WHERE id IN (SELECT id FROM fights WHERE boss_object_type IN (34519,34520))
+                       AND encounter_id = 'sunken_treasure'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(encounter_rows, 3);
+            assert!(db.fight_detail(treasure_id).unwrap().is_some());
+            for (_, id) in angler_ids {
+                let encounter: Option<String> = db
+                    .conn
+                    .query_row("SELECT encounter_id FROM fights WHERE id=?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(encounter.as_deref(), Some("sunken_treasure"));
+            }
+        }
+    }
+
+    #[test]
     fn v67_database_gains_the_mods_column() {
         let mut db = CombatDatabase::open_in_memory().unwrap();
         // Simulate a database written before mods were stored.
@@ -7756,7 +8269,7 @@ mod tests {
     }
 
     #[test]
-    fn schema70_upgrades_main_and_pr_databases_without_resetting_repairs() {
+    fn schema71_upgrades_main_and_pr_databases_without_resetting_repairs() {
         let checkpoints = |db: &CombatDatabase| {
             db.conn
                 .prepare(
@@ -7844,13 +8357,14 @@ mod tests {
                     db.conn
                         .query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
                         .unwrap(),
-                    70,
+                    SCHEMA_VERSION,
                     "upgrading v{version}, reopen {reopen}",
                 );
                 assert!(db.column_exists("fights", "mods").unwrap());
                 assert!(db
                     .column_exists("death_broadcasts", "next_attempt_at")
                     .unwrap());
+                assert!(db.column_exists("death_broadcasts", "grave_type").unwrap());
                 assert_eq!(db.fight_count().unwrap(), 2 + reopen);
                 let loaded = db.fight_detail(original).unwrap().unwrap();
                 assert_eq!(loaded.boss_name, fight.boss_name);
@@ -7862,11 +8376,12 @@ mod tests {
                         Vec::new()
                     },
                 );
-                assert_eq!(
-                    checkpoints(&db),
-                    saved,
-                    "v{version} repair checkpoints changed"
-                );
+                let mut current = checkpoints(&db);
+                current.retain(|row| {
+                    row.0 != "legacy-combat-072-classify"
+                        && row.0 != "legacy-combat-075-group-sunken"
+                });
+                assert_eq!(current, saved, "v{version} repair checkpoints changed");
                 assert_eq!(
                     db.conn
                         .query_row("SELECT COUNT(*) FROM historical_repair_groups", [], |row| {
@@ -7888,18 +8403,19 @@ mod tests {
     }
 
     #[test]
-    fn schema70_fresh_database_has_modifiers_and_maintenance_without_legacy_jobs() {
+    fn schema71_fresh_database_has_modifiers_and_maintenance_without_legacy_jobs() {
         let db = CombatDatabase::open_in_memory().unwrap();
         assert_eq!(
             db.conn
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
                 .unwrap(),
-            70,
+            SCHEMA_VERSION,
         );
         assert!(db.column_exists("fights", "mods").unwrap());
         assert!(db
             .column_exists("death_broadcasts", "next_attempt_at")
             .unwrap());
+        assert!(db.column_exists("death_broadcasts", "grave_type").unwrap());
         assert_eq!(db.fight_count().unwrap(), 0);
         assert!(!db.has_legacy_repairs().unwrap());
         assert_eq!(
@@ -8689,6 +9205,8 @@ mod tests {
         std::fs::copy(&path, &reference_path).unwrap();
         let mut reference = CombatDatabase {
             conn: Connection::open(&reference_path).unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         let started = std::time::Instant::now();
         reference.migrate_legacy_reference(4).unwrap();
@@ -10267,6 +10785,66 @@ mod tests {
         assert_eq!(killed_flag(&db, id), 1);
     }
 
+    /// Ice Citadel's reported shape: Esben's own fight ends Escaped while Munin
+    /// was killed, so the run card anchors on the escaped Esben and reads
+    /// Escaped. A bag holding the Mark of Esben proves the main boss died and
+    /// must flip the whole run card, not just add another killed phase.
+    #[test]
+    fn a_mark_proof_completes_the_escaped_main_boss_of_a_multi_phase_run() {
+        const ESBEN: i32 = 40_166;
+        const MUNIN: i32 = 40_177;
+        let mut db = CombatDatabase::open_in_memory().unwrap();
+
+        let mut esben = escaped_fight("Ice Citadel", ESBEN, 11);
+        esben.boss_name = "Esben the Neurotic".to_string();
+        esben.started_at = 1_000;
+        esben.ended_at = 61_000;
+        esben.encounter_id = Some("ice_citadel".to_string());
+        esben.encounter_run_id = Some("ic-run".to_string());
+        db.insert_fight(&esben).unwrap();
+
+        let mut munin = escaped_fight("Ice Citadel", MUNIN, 11);
+        munin.boss_name = "Munin".to_string();
+        munin.killed = true;
+        munin.started_at = 2_000;
+        munin.ended_at = 10_000;
+        munin.encounter_id = Some("ice_citadel".to_string());
+        munin.encounter_run_id = Some("ic-run".to_string());
+        db.insert_fight(&munin).unwrap();
+
+        let card = db.list_fights(&FightQuery::default(), 10).unwrap();
+        assert_eq!(card.len(), 1);
+        assert_eq!(card[0].boss_object_type, ESBEN);
+        assert!(
+            !card[0].killed,
+            "the escaped main-boss anchor starts Escaped"
+        );
+
+        // The bag lands between Munin's death and the map change.
+        assert!(db
+            .mark_boss_killed_by_loot(11, ESBEN, 55_000)
+            .unwrap()
+            .is_some());
+
+        let card = db.list_fights(&FightQuery::default(), 10).unwrap();
+        assert_eq!(card.len(), 1);
+        assert_eq!(card[0].boss_object_type, ESBEN);
+        assert!(card[0].killed, "the Mark completes the run card");
+        assert_eq!(
+            card[0]
+                .killed_bosses
+                .iter()
+                .map(|(object_type, _)| *object_type)
+                .collect::<Vec<_>>(),
+            vec![ESBEN, MUNIN],
+            "both the proven main boss and the killed phase are listed"
+        );
+        assert!(
+            db.encounter_detail("ic-run").unwrap().unwrap().killed,
+            "the detail view matches the card"
+        );
+    }
+
     /// The Head of Shaitan bags but drops no Mark, and the local player can leave
     /// the fight (nexus / disconnect) seconds before the party kills it: the fight
     /// then ends well before the bag, yet the bag proves the kill.
@@ -11109,7 +11687,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
 
@@ -11888,12 +12470,13 @@ mod tests {
         db.insert_fight(&fight).unwrap();
 
         // The broadcast for a death inside the fight's window arrives afterwards.
-        db.insert_death_broadcast("Pillar", "Oryx the Mad God", 1_020_000)
+        // picture_type 1837 is the 8/8 default gravestone.
+        db.insert_death_broadcast("Pillar", "Oryx the Mad God", 1837, 1_020_000)
             .unwrap();
         assert_eq!(db.repair_remote_deaths().unwrap(), 1);
 
-        // The named participant is corrected with a generic grave (the tier was
-        // never captured); everyone else keeps the nexus verdict.
+        // The named participant is corrected with the exact grave carried by the
+        // notification; everyone else keeps the nexus verdict.
         let repaired: (String, i64) = db
             .conn
             .query_row(
@@ -11902,7 +12485,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(repaired, ("died".to_string(), 0));
+        assert_eq!(repaired, ("died".to_string(), 1837));
         let bystander: String = db
             .conn
             .query_row(
@@ -11916,10 +12499,71 @@ mod tests {
     }
 
     #[test]
+    fn death_broadcast_does_not_repair_an_earlier_encounter() {
+        // Zlenkku/Gunaj case at the database level: the player cleared the
+        // Gemsbok encounter alive, then died in the Oryx encounter seconds
+        // later. The repair must mark every fight card active at the death --
+        // both Oryx phase rows and a separately tracked minion card -- and
+        // leave the already-finished Gemsbok roster untouched.
+        let mut db = CombatDatabase::open_in_memory().unwrap();
+        let mut gemsbok = fight_with_players("Oryx's Sanctuary", 1_000_000, &["Pillar"]);
+        gemsbok.ended_at = 1_030_000;
+        gemsbok.encounter_id = Some("dungeon_run".into());
+        gemsbok.encounter_run_id = Some("run-1".into());
+        gemsbok.participants[0].end_status = ParticipantEndStatus::Nexused;
+        let gemsbok_id = db.insert_fight(&gemsbok).unwrap();
+
+        let mut oryx = fight_with_players("Oryx's Sanctuary", 1_035_000, &["Pillar"]);
+        oryx.ended_at = 1_060_000;
+        oryx.encounter_id = Some("o3_oryx".into());
+        oryx.encounter_run_id = Some("run-1".into());
+        oryx.participants[0].end_status = ParticipantEndStatus::Nexused;
+        let oryx_id = db.insert_fight(&oryx).unwrap();
+
+        let mut messengers = fight_with_players("Oryx's Sanctuary", 1_036_000, &["Pillar"]);
+        messengers.ended_at = 1_060_000;
+        messengers.encounter_id = Some("o3_oryx".into());
+        messengers.encounter_run_id = Some("run-1".into());
+        messengers.participants[0].end_status = ParticipantEndStatus::Nexused;
+        let messengers_id = db.insert_fight(&messengers).unwrap();
+
+        // A separately tracked minion card, under a different encounter id.
+        let mut minion = fight_with_players("Oryx's Sanctuary", 1_036_500, &["Pillar"]);
+        minion.ended_at = 1_060_000;
+        minion.encounter_id = Some("o3_minions".into());
+        minion.encounter_run_id = Some("run-1".into());
+        minion.participants[0].end_status = ParticipantEndStatus::Nexused;
+        let minion_id = db.insert_fight(&minion).unwrap();
+
+        db.insert_death_broadcast("Pillar", "Oryx the Mad God", 1837, 1_040_000)
+            .unwrap();
+        assert_eq!(
+            db.repair_remote_deaths().unwrap(),
+            3,
+            "all fight cards active at the death are repaired"
+        );
+
+        let status = |fight_id: i64| -> (String, i64) {
+            db.conn
+                .query_row(
+                    "SELECT end_status, grave_type FROM fight_participants
+                     WHERE fight_id = ?1 AND name = 'Pillar'",
+                    params![fight_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(status(gemsbok_id), ("nexused".to_string(), 0));
+        assert_eq!(status(oryx_id), ("died".to_string(), 1837));
+        assert_eq!(status(messengers_id), ("died".to_string(), 1837));
+        assert_eq!(status(minion_id), ("died".to_string(), 1837));
+    }
+
+    #[test]
     fn death_broadcast_waits_for_a_late_stored_fight_then_retires() {
         let mut db = CombatDatabase::open_in_memory().unwrap();
         let now = chrono::Utc::now().timestamp_millis();
-        db.insert_death_broadcast("Late", "Oryx the Mad God", now)
+        db.insert_death_broadcast("Late", "Oryx the Mad God", 0, now)
             .unwrap();
 
         // The fight has not been written yet: the broadcast must stay pending.
@@ -11956,14 +12600,14 @@ mod tests {
         let mut db = CombatDatabase::open_writer(&path).unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         for n in 0..16 {
-            db.insert_death_broadcast(&format!("Missing{n}"), "a Spider", now)
+            db.insert_death_broadcast(&format!("Missing{n}"), "a Spider", 0, now)
                 .unwrap();
         }
         let mut fight = fight_with_players("Mad Lab", now - 5_000, &["Found"]);
         fight.ended_at = now + 5_000;
         fight.participants[0].end_status = ParticipantEndStatus::Nexused;
         db.insert_fight(&fight).unwrap();
-        db.insert_death_broadcast("Found", "a Spider", now + 1)
+        db.insert_death_broadcast("Found", "a Spider", 0, now + 1)
             .unwrap();
         assert_eq!(db.repair_remote_deaths().unwrap(), 0);
         drop(db);
@@ -12030,7 +12674,7 @@ mod tests {
         recent.ended_at = now + 60_000;
         recent.participants[0].end_status = ParticipantEndStatus::Nexused;
         db.insert_fight(&recent).unwrap();
-        db.insert_death_broadcast("Pillar", "a Spider", now)
+        db.insert_death_broadcast("Pillar", "a Spider", 0, now)
             .unwrap();
 
         assert_eq!(db.repair_remote_deaths().unwrap(), 1);
@@ -12058,6 +12702,7 @@ mod tests {
         db.insert_death_broadcast(
             "Late",
             "a Spider",
+            0,
             chrono::Utc::now().timestamp_millis() - 16 * 60 * 1000,
         )
         .unwrap();
@@ -12065,6 +12710,7 @@ mod tests {
         assert!(db
             .column_exists("death_broadcasts", "next_attempt_at")
             .unwrap());
+        assert!(db.column_exists("death_broadcasts", "grave_type").unwrap());
         assert_eq!(db.repair_remote_deaths().unwrap(), 0);
         let processed: i64 = db
             .conn
@@ -12101,11 +12747,11 @@ mod tests {
         fight.participants[0].end_status = ParticipantEndStatus::Nexused;
         db.insert_fight(&fight).unwrap();
         // Ten minutes later: outside the fight window.
-        db.insert_death_broadcast("Pillar", "a Spider", 610_000)
+        db.insert_death_broadcast("Pillar", "a Spider", 0, 610_000)
             .unwrap();
         assert_eq!(db.repair_remote_deaths().unwrap(), 0);
         // In the window, but another player died.
-        db.insert_death_broadcast("Someone", "a Spider", 20_000)
+        db.insert_death_broadcast("Someone", "a Spider", 0, 20_000)
             .unwrap();
         assert_eq!(db.repair_remote_deaths().unwrap(), 0);
         let status: String = db
@@ -12126,7 +12772,7 @@ mod tests {
         let mut db = CombatDatabase::open_in_memory().unwrap();
         let fight = fight_with_players("Mad Lab", 1_000, &["Present"]);
         db.insert_fight(&fight).unwrap();
-        db.insert_death_broadcast("Present", "a Spider", 20_000)
+        db.insert_death_broadcast("Present", "a Spider", 0, 20_000)
             .unwrap();
         assert_eq!(db.repair_remote_deaths().unwrap(), 0);
     }
@@ -12142,7 +12788,7 @@ mod tests {
             db.insert_fight(&fight).unwrap();
             // Stored, but not applied yet: only the open pass (or the live drain)
             // repairs stored rows.
-            db.insert_death_broadcast("Pillar", "Oryx the Mad God", 1_030_000)
+            db.insert_death_broadcast("Pillar", "Oryx the Mad God", 0, 1_030_000)
                 .unwrap();
             let before: String = db
                 .conn
@@ -12648,6 +13294,93 @@ mod tests {
             carol_r.end_status,
             ParticipantEndStatus::Died { .. }
         ));
+    }
+
+    #[test]
+    fn later_addon_death_does_not_bleed_into_earlier_boss_245() {
+        let mut db = CombatDatabase::open_in_memory().unwrap();
+        // Treasurer Gemsbok is completed alive, then the run moves on to Oryx.
+        // Carol later dies while the O3 Messengers add-on is up. The Messengers
+        // death may propagate to the concurrent Oryx phase, but it must not
+        // rewrite the already-finished Gemsbok phase: that boss was cleared while
+        // Carol was present.
+        let mut gemsbok = o3_fight(
+            8700,
+            "Treasurer Gemsbok",
+            1_000,
+            true,
+            vec![
+                o3_participant(700, "Bob", false, ParticipantEndStatus::Present),
+                o3_participant(701, "Carol", false, ParticipantEndStatus::Present),
+            ],
+        );
+        gemsbok.ended_at = 5_000;
+        db.insert_fight(&gemsbok).unwrap();
+
+        db.insert_fight(&o3_fight(
+            45363,
+            "Oryx the Mad God",
+            10_000,
+            true,
+            vec![
+                o3_participant(700, "Bob", false, ParticipantEndStatus::Present),
+                o3_participant(701, "Carol", false, ParticipantEndStatus::Nexused),
+            ],
+        ))
+        .unwrap();
+        db.insert_fight(&o3_fight(
+            45365,
+            "Messengers",
+            10_000,
+            false,
+            vec![
+                o3_participant(700, "Bob", false, ParticipantEndStatus::Present),
+                o3_participant(
+                    701,
+                    "Carol",
+                    false,
+                    ParticipantEndStatus::Died { grave_type: 1830 },
+                ),
+            ],
+        ))
+        .unwrap();
+
+        let enc = db.encounter_detail("run-o3").unwrap().unwrap();
+        let gemsbok = enc
+            .phases
+            .iter()
+            .find(|p| p.boss_object_type == 8700)
+            .expect("gemsbok phase");
+        let carol = gemsbok
+            .participants
+            .iter()
+            .find(|p| p.name == "Carol")
+            .unwrap();
+        assert!(
+            matches!(carol.end_status, ParticipantEndStatus::Present),
+            "Gemsbok was cleared alive; a later O3 add-on death must not bleed back, got {:?}",
+            carol.end_status,
+        );
+
+        // The concurrent Oryx phase still inherits the death.
+        let oryx = enc
+            .phases
+            .iter()
+            .find(|p| p.boss_object_type == 45363)
+            .expect("oryx phase");
+        let carol = oryx
+            .participants
+            .iter()
+            .find(|p| p.name == "Carol")
+            .unwrap();
+        assert!(
+            matches!(
+                carol.end_status,
+                ParticipantEndStatus::Died { grave_type: 1830 }
+            ),
+            "Oryx overlaps the add-on and must inherit the death, got {:?}",
+            carol.end_status,
+        );
     }
 
     #[test]
@@ -13398,7 +14131,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
         let version: i32 = db
@@ -13470,7 +14207,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
 
@@ -13514,7 +14255,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
         let version: i32 = db
@@ -13571,7 +14316,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
         let version: i32 = db
@@ -13680,7 +14429,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
         let version: i32 = db
@@ -13700,6 +14453,8 @@ mod tests {
     fn v23_to_v24_purges_mv_non_bosses_and_reclassifies_fishing_loot() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -13814,6 +14569,8 @@ mod tests {
     fn v24_to_v25_purges_encounter_minion_spam() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -13924,6 +14681,8 @@ mod tests {
     fn v28_to_v29_purges_baneserpent_segments() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14007,6 +14766,8 @@ mod tests {
     fn v37_to_v38_purges_specpen_tutorial_objects() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14090,6 +14851,8 @@ mod tests {
     fn v38_to_v39_adds_aux_member_count_column() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         // A pre-v39 fights table lacks the aux_member_count column.
         db.conn
@@ -14135,6 +14898,8 @@ mod tests {
     fn v58_to_v59_relabels_reskinned_janus_and_stone_guardians() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14192,6 +14957,8 @@ mod tests {
     fn backfill_groups_legacy_oryxs_castle_bosses() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         // Legacy realm-locked rows (no synthetic run) for the same instance: the
@@ -14255,6 +15022,8 @@ mod tests {
     fn v59_to_v60_relabels_reskinned_oryx() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14300,6 +15069,8 @@ mod tests {
     fn v39_to_v40_purges_turret_left_behind_by_v38() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14354,6 +15125,8 @@ mod tests {
     fn v40_to_v41_purges_specpen_switches_and_gravestones() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14454,6 +15227,8 @@ mod tests {
     fn v30_to_v31_purges_city_rat_minions() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14537,6 +15312,8 @@ mod tests {
     fn v31_to_v32_renames_marble_colossus_survival_segments() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14587,6 +15364,8 @@ mod tests {
     fn v45_to_v46_relabels_collapsed_marble_colossus_full_kills() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14675,6 +15454,8 @@ mod tests {
     fn v46_to_v47_purges_legacy_shatters_and_woodland_trash() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14762,6 +15543,8 @@ mod tests {
     fn v54_to_v55_adds_the_petless_flag() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14806,6 +15589,8 @@ mod tests {
     fn v55_to_v56_adds_the_spectral_hm_flag() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14889,6 +15674,8 @@ mod tests {
     fn v53_to_v54_renames_the_shattered_queen() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -14942,6 +15729,8 @@ mod tests {
     fn v49_to_v50_purges_galleon_admiral() {
         let mut db = CombatDatabase {
             conn: Connection::open_in_memory().unwrap(),
+            loot_reader: None,
+            boss_mark_ids_json: None,
         };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
@@ -15031,7 +15820,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = CombatDatabase { conn };
+        let mut db = CombatDatabase {
+            conn,
+            loot_reader: None,
+            boss_mark_ids_json: None,
+        };
         db.initialize(None).unwrap();
         finish_recurring_repairs(&mut db, None);
         let version: i32 = db
@@ -15330,6 +16123,71 @@ mod tests {
     }
 
     #[test]
+    fn ice_sculpture_restores_the_real_main_boss_and_reclassifies_old_rows() {
+        let mut db = CombatDatabase::open_in_memory().unwrap();
+        let mut run = |object_type: i32, name: &str, start: i64, end: i64| {
+            let mut f = flawless_fight("Fungal Cavern", object_type, vec![]);
+            f.boss_name = name.to_string();
+            f.started_at = start;
+            f.ended_at = end;
+            f.killed = true;
+            f.encounter_id = Some("dungeon_run".to_string());
+            f.encounter_run_id = Some("ice-run".to_string());
+            let id = db.insert_fight(&f).unwrap();
+            id
+        };
+        let main_id = run(45712, "Crystal Cavern Boss", 1_000, 10_000);
+        let easy_id = run(0x9b94, "Ice Sculpture", 15_000, 20_000);
+        // The active run anchors on the real dungeon boss, not on the later
+        // seasonal Ice Sculpture phase.
+        let detail = db.encounter_detail("ice-run").unwrap().unwrap();
+        assert_eq!(detail.anchor_object_type, 45712);
+        let card = db.list_fights(&FightQuery::default(), 50).unwrap();
+        assert_eq!(card[0].boss_object_type, 45712);
+
+        // Old builds stored the Ice Sculpture under its dungeon's difficulty
+        // band. Simulate a v71 database and verify the new repair reclassifies
+        // existing rows to Seasonal and Special bosses.
+        db.conn
+            .execute(
+                "UPDATE fights SET boss_group='adept' WHERE id=?1",
+                params![easy_id],
+            )
+            .unwrap();
+        let main_group: String = db
+            .conn
+            .query_row(
+                "SELECT boss_group FROM fights WHERE id=?1",
+                params![main_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(main_group, "seasonal_encounter");
+        db.conn.execute_batch("PRAGMA user_version=71").unwrap();
+        db.initialize(None).unwrap();
+        finish_recurring_repairs(&mut db, None);
+        let easy_group: String = db
+            .conn
+            .query_row(
+                "SELECT boss_group FROM fights WHERE id=?1",
+                params![easy_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(easy_group, "seasonal_encounter");
+        let seasonal = db
+            .list_fights(
+                &FightQuery {
+                    groups: Some(vec!["seasonal_encounter".to_string()]),
+                    ..Default::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert!(seasonal.iter().any(|c| c.dungeon == "Fungal Cavern"));
+    }
+
+    #[test]
     fn moonlight_village_main_boss_is_the_last_dancer_to_fight() {
         let mut db = CombatDatabase::open_in_memory().unwrap();
         // Only one boss records damage at a time, so the dancer the party was
@@ -15381,6 +16239,19 @@ mod tests {
             .find(|c| c.encounter_run_id.as_deref() == Some("mv-no-umi"))
             .expect("dancer-only card");
         assert_eq!(no_umi.boss_object_type, 20451);
+    }
+
+    #[test]
+    fn pick_anchor_demotes_ice_sculpture_below_real_boss() {
+        // Easy (Adept) and Hard (Exaltation) Ice Sculptures spawn only after
+        // the dungeon's main boss is defeated, so they must never headline it.
+        for ice_sculpture in [0x9b94, 0x9bac] {
+            let phases: Vec<PhaseStat> = vec![
+                (99_999, 100_000, 100_000, true, 100), // real dungeon boss, ends first
+                (ice_sculpture, 50_000, 50_000, true, 200), // Ice Sculpture, ends later
+            ];
+            assert_eq!(pick_anchor(&phases).unwrap().0, 99_999);
+        }
     }
 
     #[test]

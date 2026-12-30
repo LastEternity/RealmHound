@@ -1112,6 +1112,25 @@ impl CharacterCache {
         characters: &[RealmCharacter],
         account_id: Option<&str>,
     ) -> bool {
+        self.update_from_api_inner(characters, account_id, true)
+    }
+
+    /// Quiet variant for speculative panel refreshes (suppresses offline-death
+    /// and account-mismatch logs so canonical application logs them once).
+    pub fn update_from_api_quiet(
+        &mut self,
+        characters: &[RealmCharacter],
+        account_id: Option<&str>,
+    ) -> bool {
+        self.update_from_api_inner(characters, account_id, false)
+    }
+
+    fn update_from_api_inner(
+        &mut self,
+        characters: &[RealmCharacter],
+        account_id: Option<&str>,
+        emit_logs: bool,
+    ) -> bool {
         // Whether the incoming account id positively matches an already-adopted
         // owner. Only in this case do we fully trust a roster that would wipe or
         // wholesale-replace the living list.
@@ -1124,11 +1143,14 @@ impl CharacterCache {
         // overwrite the main's cache or move its characters to the graveyard.
         if let (Some(owner), Some(incoming)) = (self.owner_account_id.as_deref(), account_id) {
             if owner != incoming {
-                tracing::warn!(
-                    "[CHARACTERS] Ignoring API update from a different account (owner={}, incoming={}). \
-                     This is expected when a mule/alt logs in.",
-                    owner, incoming
-                );
+                if emit_logs {
+                    tracing::warn!(
+                        "[CHARACTERS] Ignoring API update from a different account (owner={}, incoming={}). \
+                         This is expected when a mule/alt logs in.",
+                        crate::logging::mask_account_id(owner),
+                        crate::logging::mask_account_id(incoming)
+                    );
+                }
                 return false;
             }
         }
@@ -1151,13 +1173,15 @@ impl CharacterCache {
             let would_wipe_or_replace =
                 api_char_ids.is_empty() || living_ids.is_disjoint(&api_char_ids);
             if would_wipe_or_replace {
-                tracing::warn!(
-                    "[CHARACTERS] Ignoring API update: incoming roster ({} chars) shares no \
-                     characters with the cached roster ({} chars) and the account id was not \
-                     confirmed -- likely a different account.",
-                    api_char_ids.len(),
-                    living_ids.len()
-                );
+                if emit_logs {
+                    tracing::warn!(
+                        "[CHARACTERS] Ignoring API update: incoming roster ({} chars) shares no \
+                         characters with the cached roster ({} chars) and the account id was not \
+                         confirmed -- likely a different account.",
+                        api_char_ids.len(),
+                        living_ids.len()
+                    );
+                }
                 return false;
             }
         }
@@ -1182,11 +1206,13 @@ impl CharacterCache {
                 dead.is_dead = true;
                 dead.killed_by = Some("Unknown (died while offline)".to_string());
                 dead.death_fame = 0;
-                tracing::info!(
-                    "[CHARACTERS] Detected dead character from API refresh: char_id={}, class={}",
-                    dead.char_id,
-                    dead.class_name()
-                );
+                if emit_logs {
+                    tracing::info!(
+                        "[CHARACTERS] Detected dead character from API refresh: char_id={}, class={}",
+                        dead.char_id,
+                        dead.class_name()
+                    );
+                }
                 self.custom_order_regular.retain(|&id| id != dead.char_id);
                 self.custom_order_seasonal.retain(|&id| id != dead.char_id);
                 self.dead_characters.push(dead);
@@ -1374,7 +1400,7 @@ impl CharacterCache {
             self.custom_order_regular.retain(|&id| id != char_id);
             self.custom_order_seasonal.retain(|&id| id != char_id);
             self.dead_characters.push(dead);
-            tracing::info!(
+            tracing::debug!(
                 "[CHARACTERS] Moved char_id={} to graveyard (killed by '{}', fame={}, grave={:?})",
                 char_id,
                 killed_by,
@@ -1540,7 +1566,9 @@ impl CharacterCache {
         // be judged, so the id is kept and resolved later.
         if !self.blood_ritual_defs.is_empty() && !self.blood_ritual_defs.iter().any(|d| d.id == id)
         {
-            tracing::debug!("[RITUAL] Ignoring stale Blood Ritual id {id} on character {char_id}");
+            tracing::debug!(
+                "[CHARACTERS] Ignoring stale Blood Ritual id {id} on character {char_id}"
+            );
             return false;
         }
         self.blood_ritual_by_char.insert(char_id, id.to_string()) != Some(id.to_string())
@@ -1850,6 +1878,26 @@ impl CharacterCache {
         } else {
             false
         }
+    }
+
+    /// Set a pet's authoritative unlocked inventory slot count (e.g. from
+    /// `StatType::PetBackpackSlots`, stat 148). Returns true if changed.
+    pub fn set_pet_inventory_slots(
+        &mut self,
+        pet_instance_id: i32,
+        seasonal: bool,
+        slots: i32,
+    ) -> bool {
+        if slots < 0 {
+            return false;
+        }
+        if let Some(pet) = self.get_pet_mut(pet_instance_id, seasonal) {
+            if pet.inventory_slots != slots {
+                pet.inventory_slots = slots;
+                return true;
+            }
+        }
+        false
     }
 
     /// Set the active pet for a character, learned live from `ActivePetUpdate`.
@@ -2228,6 +2276,25 @@ mod tests {
     }
 
     #[test]
+    fn set_pet_inventory_slots_updates_authoritatively() {
+        let mut cache = CharacterCache::new();
+        cache.seasonal_pets.insert(
+            71,
+            CachedPet {
+                instance_id: 71,
+                inventory_slots: 4,
+                ..Default::default()
+            },
+        );
+
+        assert!(cache.set_pet_inventory_slots(71, true, 1));
+        assert_eq!(cache.get_pet(71, true).unwrap().inventory_slots, 1);
+        assert!(!cache.set_pet_inventory_slots(71, true, 1));
+        assert!(!cache.set_pet_inventory_slots(71, true, -1));
+        assert!(!cache.set_pet_inventory_slots(999, true, 2));
+    }
+
+    #[test]
     fn apply_pet_identity_enriches_placeholder() {
         use crate::stats::PetIdentity;
         let mut cache = CharacterCache::new();
@@ -2573,6 +2640,44 @@ mod tests {
             cached.equipment[3].enchant_ids.is_empty(),
             "Item 2978 has no UniqueItemInfo entry, should have no enchants"
         );
+    }
+
+    #[test]
+    fn empty_item_data_placeholder_does_not_shift_later_duplicate_enchants() {
+        use crate::api::character::parse_account_data;
+
+        let xml = r#"
+            <Chars>
+                <Char id="651">
+                    <ObjectType>782</ObjectType>
+                    <Equipment>2824,2735,2821,2757,2821,-1,-1,-1,-1,-1,-1,-1,2821</Equipment>
+                    <UniqueItemInfo>
+                        <ItemData type="2824">AAIE_f_9__3__f8FAA==</ItemData>
+                        <ItemData type="2735"></ItemData>
+                        <ItemData type="2821"></ItemData>
+                        <ItemData type="2757"></ItemData>
+                        <ItemData type="2821">AAIEhQH9__3__f8EAQ==</ItemData>
+                        <ItemData type="2821"/>
+                    </UniqueItemInfo>
+                </Char>
+            </Chars>
+        "#;
+
+        let account = parse_account_data(xml).unwrap();
+        let cached = CachedCharacter::from_realm_character(&account.characters[0]);
+
+        // Equipped slot 2 had an empty <ItemData> and must stay unslotted.
+        assert_eq!(cached.equipment[2].item_id, 2821);
+        assert_eq!(cached.equipment[2].total_enchant_slots(), 0);
+        assert!(cached.equipment[2].enchant_ids.is_empty());
+
+        // Inventory slot 0 keeps its own enchant (id 389 in AAIEhQH9__3__f8EAQ==).
+        assert_eq!(cached.inventory[0].item_id, 2821);
+        assert_eq!(cached.inventory[0].enchant_ids, vec![389]);
+
+        // Backpack slot 0 had a self-closing <ItemData/> and stays unslotted.
+        assert_eq!(cached.backpack[0].item_id, 2821);
+        assert_eq!(cached.backpack[0].total_enchant_slots(), 0);
     }
 
     /// Build a minimal living character for graveyard tests.
@@ -3372,5 +3477,86 @@ mod tests {
 
         cache.set_blood_ritual_defs(vec![ritual_tier(THIS_SEASONS_RITUAL, 1, 0.8, 1.24)]);
         assert_eq!(cache.blood_ritual_for_char(1).unwrap().tier, 1);
+    }
+
+    #[test]
+    fn seasonal_and_crucible_unchanged_emit_zero_info_logs_while_changes_emit_once() {
+        use crate::logging::test_support::LogRecorder;
+
+        let recorder = LogRecorder::new();
+        let events = recorder.capture(|| {
+            let mut cache = CharacterCache::new();
+            cache.crucible_migrated = true;
+            cache.characters.push(make_char(1, false));
+
+            // Unchanged transitions -> zero INFO logs.
+            cache.update_seasonal_status(1, false);
+            cache.update_crucible_status(1, false);
+
+            // Genuine transitions -> 1 INFO [CHARACTERS] log each.
+            cache.update_seasonal_status(1, true);
+            cache.update_crucible_status(1, true);
+
+            // Repeated identical updates -> zero additional INFO logs.
+            cache.update_seasonal_status(1, true);
+            cache.update_crucible_status(1, true);
+        });
+
+        let info_logs: Vec<&str> = events
+            .iter()
+            .filter(|(lvl, _)| *lvl == tracing::Level::INFO)
+            .map(|(_, msg)| msg.as_str())
+            .collect();
+        assert_eq!(info_logs.len(), 2, "got: {info_logs:?}");
+        assert!(info_logs[0].starts_with("[CHARACTERS]"));
+        assert!(info_logs[0].contains("seasonal status"));
+        assert!(info_logs[1].starts_with("[CHARACTERS]"));
+        assert!(info_logs[1].contains("crucible status"));
+    }
+
+    #[test]
+    fn quiet_api_update_suppresses_duplicate_death_and_masked_mismatch_logs() {
+        use crate::logging::test_support::LogRecorder;
+
+        let recorder = LogRecorder::new();
+        let events = recorder.capture(|| {
+            let mut cache = CharacterCache::new();
+            cache.crucible_migrated = true;
+            cache.owner_account_id = Some("12345678901234567".into());
+            cache.characters.push(make_char(1, false));
+            cache.characters.push(make_char(2, false));
+
+            // Different-account mismatch: quiet logs nothing; canonical logs once with masked IDs.
+            assert!(!cache.update_from_api_quiet(&[], Some("99999999999998888")));
+            assert!(!cache.update_from_api(&[], Some("99999999999998888")));
+
+            // Offline death of char 2: quiet logs nothing; canonical logs once.
+            let api = vec![RealmCharacter {
+                char_id: 1,
+                ..Default::default()
+            }];
+            let mut mirror = cache.clone();
+            assert!(mirror.update_from_api_quiet(&api, Some("12345678901234567")));
+            assert!(cache.update_from_api(&api, Some("12345678901234567")));
+        });
+
+        let warns: Vec<&str> = events
+            .iter()
+            .filter(|(lvl, _)| *lvl == tracing::Level::WARN)
+            .map(|(_, msg)| msg.as_str())
+            .collect();
+        assert_eq!(warns.len(), 1, "expected 1 WARN, got: {warns:?}");
+        assert!(warns[0].contains("acct#..4567"));
+        assert!(warns[0].contains("acct#..8888"));
+        assert!(!warns[0].contains("12345678901234567"));
+        assert!(!warns[0].contains("99999999999998888"));
+
+        let infos: Vec<&str> = events
+            .iter()
+            .filter(|(lvl, _)| *lvl == tracing::Level::INFO)
+            .map(|(_, msg)| msg.as_str())
+            .collect();
+        assert_eq!(infos.len(), 1, "expected 1 INFO, got: {infos:?}");
+        assert!(infos[0].contains("char_id=2"));
     }
 }

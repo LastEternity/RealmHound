@@ -10,7 +10,7 @@ use crate::ui_ext::HoverTooltipExt;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use chrono::{Local, TimeZone, Utc};
+use chrono::{Local, TimeZone};
 use eframe::egui::{self, Color32, RichText, ScrollArea};
 use realmhound_core::{
     assets::{
@@ -19,9 +19,9 @@ use realmhound_core::{
     },
     combat::{
         build_bundle, sanitize_player_name, AbilityActivation, BoostWindow, CombatDatabase,
-        DamageProvenance, DamageTakenProvenance, EncounterRecord, FightQuery, FightRecord,
-        FightSelection, FightSummary, ParticipantEndStatus, ParticipantRecord, WeaponContribution,
-        LOOT_LINK_POST_MS, LOOT_LINK_PRE_MS,
+        DamageProvenance, DamageTakenProvenance, EncounterRecord, FightCardCursor, FightQuery,
+        FightRecord, FightSelection, FightSummary, ParticipantEndStatus, ParticipantRecord,
+        WeaponContribution, LOOT_LINK_POST_MS, LOOT_LINK_PRE_MS,
     },
     loot::{LootDatabase, LootDropRecord, LootItemRecord},
 };
@@ -47,6 +47,12 @@ const CARD_HEIGHT: f32 = 52.0;
 /// damage column. The Messenger aux representative (45365) is
 /// excluded since guard damage is only tracked on the main O3 body.
 const O3_BOSS_TYPE: i32 = 45363;
+
+/// Share of the party's total guarded damage dealt by one player.
+fn guarded_damage_share(guarded: Option<i64>, total: Option<i64>) -> Option<f64> {
+    let (guarded, total) = (guarded?, total?);
+    (total > 0).then(|| guarded as f64 / total as f64 * 100.0)
+}
 
 /// Boss HP bar fill for a remaining-HP fraction: green, then orange below half,
 /// then red below a quarter. `None` once empty, leaving the grey track bare.
@@ -630,6 +636,7 @@ fn merge_run_abilities(enc: &EncounterRecord) -> Vec<AbilityActivation> {
                 window_ms: a.window_ms,
                 damage: a.damage,
                 hits: a.hits,
+                form_skin: a.form_skin,
             });
         }
     }
@@ -901,9 +908,9 @@ pub struct CombatHistoryPanel {
     /// Currently opened selection (single fight or grouped encounter), if any.
     selected: Option<FightSelection>,
     /// Cached full record for an opened standalone fight.
-    detail: Option<FightRecord>,
+    detail: Option<std::sync::Arc<FightRecord>>,
     /// Cached full record for an opened multi-phase encounter.
-    encounter: Option<EncounterRecord>,
+    encounter: Option<std::sync::Arc<EncounterRecord>>,
     /// Which phase rows are expanded in the encounter Phases section.
     expanded_phases: std::collections::HashSet<i64>,
     /// Free-text search box contents.
@@ -923,10 +930,6 @@ pub struct CombatHistoryPanel {
     /// Whether the date-range dropdown is currently open (its popup paints over
     /// the cards without blocking them, so we suppress card clicks while open).
     date_menu_open: bool,
-    /// Last observed total fight count (for change detection).
-    last_count: i64,
-    /// Last observed total loot-drop count, so late bags refresh the links.
-    last_loot_count: i64,
     /// When the fight count was last polled.
     last_poll: Option<Instant>,
     /// Force a reload on the next frame (filters changed / tab entered).
@@ -938,9 +941,9 @@ pub struct CombatHistoryPanel {
     /// Whether the last reload filled the whole window, i.e. more rows may exist
     /// past the ones currently loaded. Drives scroll-triggered load-more.
     has_more: bool,
-    /// Query used for the last successful reload, so a filter/search/date change
-    /// resets the paging window while a poll/grow reload preserves it.
-    last_query: Option<FightQuery>,
+    /// Filter state used for the last successful reload, so a filter/search/date
+    /// change resets the paging window while a poll/grow reload preserves it.
+    last_query: Option<CombatFilterKey>,
     /// Whether the last reload attempt failed (throttles retries).
     last_refresh_failed: bool,
     /// Show the Raw DMG column in the detail table.
@@ -951,6 +954,8 @@ pub struct CombatHistoryPanel {
     show_damage_taken: bool,
     /// Show the Damage blocked column in the detail table.
     show_damage_blocked: bool,
+    /// Show the guarded-damage share column for O3 cards. Off by default.
+    show_guarded_pct: bool,
     /// Whether the Team Overview table shows the "Hits taken" column. Off by
     /// default: it is a per-player survivability detail, not a headline figure.
     show_hits_taken: bool,
@@ -997,7 +1002,62 @@ pub struct CombatHistoryPanel {
     /// Combat history database path for the short-lived delete writers. Injected
     /// so the panel resolves no path itself.
     combat_db_path: std::path::PathBuf,
+    loot_db_path: std::path::PathBuf,
+    loot_links_slot:
+        crate::async_slot::AsyncSlot<Result<HashMap<FightSelection, Vec<LootDropRecord>>, String>>,
+    autocomplete_slot: crate::async_slot::AsyncSlot<Result<AutocompleteCache, String>>,
+    list_slot: crate::async_slot::AsyncSlot<ListLoadResult>,
+    selections_slot: crate::async_slot::AsyncSlot<SelectionsLoadResult>,
+    list_request_id: u64,
+    in_flight_list_query: Option<CombatFilterKey>,
+    selections_request_id: u64,
+    next_cursor: Option<FightCardCursor>,
+    use_cursor_paging: bool,
+    load_more_pending: bool,
+    pending_select_all: bool,
+    loot_links_retry_at: Option<Instant>,
+    loot_links_pending_retry: bool,
+    autocomplete_retry_at: Option<Instant>,
+    last_combat_rev: Option<u64>,
+    last_loot_rev: Option<u64>,
+    pending_combat_mutated: bool,
 }
+
+/// Stable identity for the active Combat History filters. Unlike [`FightQuery`],
+/// this stores the [`DateFilter`] itself rather than resolved millisecond
+/// bounds so relative ranges (`Today`, `Last24Hours`, `ThisWeek`, `ThisMonth`)
+/// compare equal across frames while async queries are in flight or paginating.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CombatFilterKey {
+    text: Option<String>,
+    dungeon: Option<String>,
+    boss_object_type: Option<i32>,
+    char_id: Option<i32>,
+    player_name: Option<String>,
+    participant_count: Option<i64>,
+    date: DateFilter,
+    groups: std::collections::HashSet<&'static str>,
+    filter_lone_fighter: bool,
+    filter_last_hero: bool,
+    filter_most_damage_taken: bool,
+    filter_close_calls: bool,
+}
+
+type ListLoadResult = Result<
+    (
+        u64,
+        u64,
+        u64,
+        CombatFilterKey,
+        bool,
+        bool,
+        Vec<FightSummary>,
+        Option<FightCardCursor>,
+        bool,
+    ),
+    String,
+>;
+type SelectionsLoadResult = Result<(u64, CombatFilterKey, Vec<FightSelection>), String>;
 
 impl Default for CombatHistoryPanel {
     fn default() -> Self {
@@ -1016,8 +1076,6 @@ impl Default for CombatHistoryPanel {
             filter_player_count: None,
             filter_date: DateFilter::AllTime,
             date_menu_open: false,
-            last_count: -1,
-            last_loot_count: -1,
             last_poll: None,
             needs_refresh: true,
             loaded_limit: PAGE_SIZE,
@@ -1028,6 +1086,7 @@ impl Default for CombatHistoryPanel {
             show_hits: true,
             show_damage_taken: true,
             show_damage_blocked: true,
+            show_guarded_pct: false,
             show_hits_taken: false,
             show_performance: false,
             detail_scroll_offset: 0.0,
@@ -1049,6 +1108,24 @@ impl Default for CombatHistoryPanel {
             reset_scroll_pending: false,
             status_message: None,
             combat_db_path: std::path::PathBuf::new(),
+            loot_db_path: std::path::PathBuf::new(),
+            loot_links_slot: crate::async_slot::AsyncSlot::new(),
+            autocomplete_slot: crate::async_slot::AsyncSlot::new(),
+            list_slot: crate::async_slot::AsyncSlot::new(),
+            selections_slot: crate::async_slot::AsyncSlot::new(),
+            list_request_id: 0,
+            in_flight_list_query: None,
+            selections_request_id: 0,
+            next_cursor: None,
+            use_cursor_paging: false,
+            load_more_pending: false,
+            pending_select_all: false,
+            loot_links_retry_at: None,
+            loot_links_pending_retry: false,
+            autocomplete_retry_at: None,
+            last_combat_rev: None,
+            last_loot_rev: None,
+            pending_combat_mutated: false,
         }
     }
 }
@@ -1058,10 +1135,24 @@ impl CombatHistoryPanel {
         Self::default()
     }
 
-    /// Bind the combat history database path used by the short-lived delete
-    /// writers.
-    pub fn set_database_path(&mut self, combat_db_path: std::path::PathBuf) {
+    /// Bind the combat and loot history database paths used by short-lived
+    /// delete writers and background query workers.
+    pub fn set_database_paths(
+        &mut self,
+        combat_db_path: std::path::PathBuf,
+        loot_db_path: std::path::PathBuf,
+    ) {
         self.combat_db_path = combat_db_path;
+        self.loot_db_path = loot_db_path;
+    }
+
+    /// Block until any background reader threads exit and close their SQLite
+    /// handles (required before Windows account deletion).
+    pub fn drain_background_readers(&mut self) {
+        self.loot_links_slot.drain();
+        self.autocomplete_slot.drain();
+        self.list_slot.drain();
+        self.selections_slot.drain();
     }
 
     /// Filter the list to a specific character and open the list view. Invoked
@@ -1109,6 +1200,16 @@ impl CombatHistoryPanel {
         let Some(cur) = self.selected.clone() else {
             return;
         };
+        if let Some(idx) = self.summaries.iter().position(|s| s.selection() == cur) {
+            let new_idx = idx as i32 + delta;
+            if new_idx >= 0 && (new_idx as usize) < self.summaries.len() {
+                self.selected = Some(self.summaries[new_idx as usize].selection());
+                self.detail = None;
+                self.encounter = None;
+                self.expanded_phases.clear();
+            }
+            return;
+        }
         let Some(idx) = self.filtered_selection.iter().position(|s| *s == cur) else {
             return;
         };
@@ -1125,6 +1226,11 @@ impl CombatHistoryPanel {
     /// Whether the opened card has a previous/next neighbour in the filtered
     /// list, driving the enabled state of the navigation buttons.
     fn selection_neighbours(&self) -> (bool, bool) {
+        if let Some(cur) = self.selected.as_ref() {
+            if let Some(i) = self.summaries.iter().position(|s| s.selection() == *cur) {
+                return (i > 0, i + 1 < self.summaries.len());
+            }
+        }
         let idx = self
             .selected
             .as_ref()
@@ -1165,10 +1271,39 @@ impl CombatHistoryPanel {
         self.selected_for_delete.clear();
         self.filtered_selection.clear();
         self.autocomplete.loaded = false;
-        self.last_count = -1;
+        self.autocomplete_retry_at = None;
+        self.autocomplete_slot.cancel();
+        self.loot_links_retry_at = None;
+        self.loot_links_pending_retry = false;
+        self.loot_links_slot.cancel();
+        self.list_slot.cancel();
+        self.in_flight_list_query = None;
+        self.selections_slot.cancel();
+        self.next_cursor = None;
+        self.use_cursor_paging = false;
+        self.load_more_pending = false;
+        self.pending_select_all = false;
         self.loaded_limit = PAGE_SIZE;
         self.last_query = None;
         self.needs_refresh = true;
+    }
+
+    fn current_filter_key(&self) -> CombatFilterKey {
+        let t = self.search.trim();
+        CombatFilterKey {
+            text: (!t.is_empty()).then(|| t.to_string()),
+            dungeon: self.filter_dungeon.clone(),
+            boss_object_type: self.filter_boss.as_ref().map(|(t, _)| *t),
+            char_id: self.filter_char.as_ref().map(|(id, _)| *id),
+            player_name: self.filter_player.as_ref().map(|(n, ..)| n.clone()),
+            participant_count: self.filter_player_count,
+            date: self.filter_date,
+            groups: self.filter_groups.clone(),
+            filter_lone_fighter: self.filter_lone_fighter,
+            filter_last_hero: self.filter_last_hero,
+            filter_most_damage_taken: self.filter_most_damage_taken,
+            filter_close_calls: self.filter_close_calls,
+        }
     }
 
     fn current_query(&self) -> FightQuery {
@@ -1207,29 +1342,71 @@ impl CombatHistoryPanel {
         }
     }
 
-    fn reload(&mut self, db: &CombatDatabase, loot_db: Option<&LootDatabase>) -> bool {
+    fn reload(
+        &mut self,
+        db: &CombatDatabase,
+        loot_db: Option<&LootDatabase>,
+        egui_ctx: Option<&egui::Context>,
+    ) -> bool {
+        let filter_key = self.current_filter_key();
         let query = self.current_query();
+        if query
+            .groups
+            .as_ref()
+            .is_some_and(|g| g.len() == 1 && g[0] == NO_GROUPS_KEY)
+        {
+            self.summaries.clear();
+            self.filtered_selection.clear();
+            self.has_more = false;
+            self.next_cursor = None;
+            self.load_more_pending = false;
+            self.last_query = Some(filter_key);
+            self.rebuild_loot_links(loot_db, egui_ctx);
+            return true;
+        }
         // A new filter/search/date starts the window fresh at one page; a poll or
         // scroll-triggered grow keeps the (possibly enlarged) window.
-        if self.last_query.as_ref() != Some(&query) {
+        if self.last_query.as_ref() != Some(&filter_key) {
             self.loaded_limit = PAGE_SIZE;
+            self.next_cursor = None;
+            self.load_more_pending = false;
+            self.filtered_selection.clear();
+        }
+        if db.history_cards_ready().unwrap_or(false) {
+            let append = self.load_more_pending && self.last_query.as_ref() == Some(&filter_key);
+            let cursor = if append { self.next_cursor } else { None };
+            return match db.list_fights_cursor(&query, cursor, PAGE_SIZE) {
+                Ok((list, next_cursor, has_more)) => {
+                    if append {
+                        self.summaries.extend(list);
+                    } else {
+                        self.summaries = list;
+                    }
+                    self.next_cursor = next_cursor;
+                    self.use_cursor_paging = true;
+                    self.has_more = has_more;
+                    self.load_more_pending = false;
+                    self.last_query = Some(filter_key);
+                    self.rebuild_loot_links(loot_db, egui_ctx);
+                    true
+                }
+                Err(e) => {
+                    self.load_more_pending = false;
+                    tracing::warn!("[COMBAT] list_fights_cursor failed: {}", e);
+                    false
+                }
+            };
         }
         match db.list_fights(&query, self.loaded_limit) {
             Ok(list) => {
-                let selections = match db.selections_matching(&query) {
-                    Ok(selections) => selections,
-                    Err(e) => {
-                        // Keep the prior list and selection state on a transient query error.
-                        tracing::warn!("[COMBAT] selections_matching failed: {}", e);
-                        return false;
-                    }
-                };
                 // A full window means more rows may exist past what we loaded.
                 self.has_more = list.len() as i64 >= self.loaded_limit;
                 self.summaries = list;
-                self.filtered_selection = selections;
-                self.last_query = Some(query);
-                self.rebuild_loot_links(loot_db);
+                self.use_cursor_paging = false;
+                self.next_cursor = None;
+                self.load_more_pending = false;
+                self.last_query = Some(filter_key);
+                self.rebuild_loot_links(loot_db, egui_ctx);
                 true
             }
             Err(e) => {
@@ -1240,28 +1417,86 @@ impl CombatHistoryPanel {
         }
     }
 
-    /// Rebuild the fight->loot correlation cache from the current summaries.
-    /// Only killed cards are linked, matching the loot->fight predicate, so an
-    /// escaped run never shows loot. Cheap enough to run on each list reload or
-    /// when the loot count changes.
-    fn rebuild_loot_links(&mut self, loot_db: Option<&LootDatabase>) {
-        self.loot_links.clear();
-        let Some(loot_db) = loot_db else {
-            return;
-        };
-        // Gather candidate drops per eligible (killed) fight. For back-to-back
-        // kills of the same encounter in one realm the per-fight windows overlap,
-        // so a single bag can appear as a candidate for several fights. The
-        // exclusive assignment below resolves each bag to the one closest kill so
-        // it is not shown on every neighbouring card.
+    fn dispatch_list_load(
+        &mut self,
+        filter_key: CombatFilterKey,
+        query: FightQuery,
+        append: bool,
+        cursor: Option<FightCardCursor>,
+        limit: i64,
+        combat_rev: u64,
+        loot_rev: u64,
+        egui_ctx: &egui::Context,
+    ) {
+        self.list_request_id = self.list_request_id.wrapping_add(1);
+        let req_id = self.list_request_id;
+        self.in_flight_list_query = Some(filter_key.clone());
+        let path = self.combat_db_path.clone();
+        self.list_slot
+            .spawn("combat-history-list", egui_ctx.clone(), move || {
+                let db = CombatDatabase::open_reader_at(&path)
+                    .map_err(|e| format!("open combat reader failed: {e}"))?;
+                if db.history_cards_ready().unwrap_or(false) {
+                    let (rows, next_cursor, has_more) = db
+                        .list_fights_cursor(&query, cursor, PAGE_SIZE)
+                        .map_err(|e| format!("list_fights_cursor failed: {e}"))?;
+                    Ok((
+                        req_id,
+                        combat_rev,
+                        loot_rev,
+                        filter_key,
+                        append,
+                        true,
+                        rows,
+                        next_cursor,
+                        has_more,
+                    ))
+                } else {
+                    let rows = db
+                        .list_fights(&query, limit)
+                        .map_err(|e| format!("list_fights failed: {e}"))?;
+                    let has_more = rows.len() as i64 >= limit;
+                    Ok((
+                        req_id, combat_rev, loot_rev, filter_key, false, false, rows, None,
+                        has_more,
+                    ))
+                }
+            });
+    }
+
+    fn dispatch_selections_load(
+        &mut self,
+        filter_key: CombatFilterKey,
+        query: FightQuery,
+        egui_ctx: &egui::Context,
+    ) {
+        self.selections_request_id = self.selections_request_id.wrapping_add(1);
+        let req_id = self.selections_request_id;
+        let path = self.combat_db_path.clone();
+        self.selections_slot
+            .spawn("combat-history-selections", egui_ctx.clone(), move || {
+                let db = CombatDatabase::open_reader_at(&path)
+                    .map_err(|e| format!("open combat reader failed: {e}"))?;
+                let selections = db
+                    .selections_matching(&query)
+                    .map_err(|e| format!("selections_matching failed: {e}"))?;
+                Ok((req_id, filter_key, selections))
+            });
+    }
+
+    /// Build the batched loot-link queries from the current fight summaries.
+    fn build_loot_link_queries(
+        summaries: &[FightSummary],
+    ) -> (
+        Vec<(FightSelection, i64, i64)>,
+        Vec<(i32, Vec<i32>, i64, i64)>,
+    ) {
         let mut fights: Vec<(FightSelection, i64, i64)> = Vec::new();
-        let mut candidates: Vec<(usize, LootDropRecord)> = Vec::new();
-        for summary in &self.summaries {
+        let mut queries: Vec<(i32, Vec<i32>, i64, i64)> = Vec::new();
+        for summary in summaries {
             if summary.map_seed == 0 {
                 continue;
             }
-            // Standalone escaped fights were never eligible (their single
-            // `killed_bosses` entry is synthetic), so keep skipping them.
             let is_encounter = summary.encounter_run_id.is_some();
             if !is_encounter && !summary.killed {
                 continue;
@@ -1272,10 +1507,6 @@ impl CombatHistoryPanel {
                 .map(|(object_type, _)| *object_type)
                 .filter(|object_type| *object_type > 0)
                 .collect();
-            // An escaped run still has loot worth linking for the mini-bosses that
-            // *were* completed (e.g. Beisa before an O3 nexus): its `killed_bosses`
-            // holds those killed sections. A fully escaped run has none and stays
-            // skipped.
             if boss_types.is_empty() {
                 if !summary.killed || summary.boss_object_type <= 0 {
                     continue;
@@ -1287,9 +1518,6 @@ impl CombatHistoryPanel {
             if boss_types.is_empty() {
                 continue;
             }
-            // A self-destructing boss's loot is emitted by a proxy chest whose
-            // bags carry the chest's mob_type (Legacy Lair of Draconis dragons).
-            // Query those chest types too so the bags surface on the boss's card.
             for chest in boss_types
                 .iter()
                 .filter_map(|t| realmhound_core::assets::loot_emitter_for_boss(*t))
@@ -1297,10 +1525,6 @@ impl CombatHistoryPanel {
             {
                 boss_types.push(chest);
             }
-            // Reskin variants are separate object types with the same identity;
-            // their anonymously emitted bags are attributed to the canonical boss
-            // (e.g. Janus 8200 vs the Season 31 "Infested" reskin 46385), so query
-            // the whole family or the bags never surface on the reskin's card.
             for family in boss_types
                 .iter()
                 .map(|t| realmhound_core::assets::boss_loot_family(*t))
@@ -1313,19 +1537,25 @@ impl CombatHistoryPanel {
 
             let time_lo = summary.started_at - LOOT_LINK_PRE_MS;
             let time_hi = summary.ended_at + LOOT_LINK_POST_MS;
-            match loot_db.find_drops_for_run(summary.map_seed, &boss_types, time_lo, time_hi) {
-                Ok(drops) if !drops.is_empty() => {
-                    let idx = fights.len();
-                    fights.push((summary.selection(), summary.started_at, summary.ended_at));
-                    for drop in drops {
-                        candidates.push((idx, drop));
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("[COMBAT] find_drops_for_run failed: {}", e),
+            fights.push((summary.selection(), summary.started_at, summary.ended_at));
+            queries.push((summary.map_seed, boss_types, time_lo, time_hi));
+        }
+        (fights, queries)
+    }
+
+    fn assign_batched_loot_links(
+        fights: &[(FightSelection, i64, i64)],
+        per_fight_drops: Vec<Vec<LootDropRecord>>,
+    ) -> HashMap<FightSelection, Vec<LootDropRecord>> {
+        let mut candidates: Vec<(usize, LootDropRecord)> = Vec::new();
+        for (fi, drops) in per_fight_drops.into_iter().enumerate() {
+            for drop in drops {
+                candidates.push((fi, drop));
             }
         }
-
+        if candidates.is_empty() {
+            return HashMap::new();
+        }
         let windows: Vec<(i64, i64)> = fights.iter().map(|(_, s, e)| (*s, *e)).collect();
         let assign_input: Vec<(usize, i64, i64)> = candidates
             .iter()
@@ -1333,6 +1563,7 @@ impl CombatHistoryPanel {
             .collect();
         let chosen = assign_drops_exclusive(&windows, &assign_input);
 
+        let mut links: HashMap<FightSelection, Vec<LootDropRecord>> = HashMap::new();
         let mut seen: HashSet<i64> = HashSet::new();
         for (fi, drop) in candidates {
             if chosen.get(&drop.id) != Some(&fi) {
@@ -1341,16 +1572,99 @@ impl CombatHistoryPanel {
             if !seen.insert(drop.id) {
                 continue;
             }
-            self.loot_links
-                .entry(fights[fi].0.clone())
-                .or_default()
-                .push(drop);
+            links.entry(fights[fi].0.clone()).or_default().push(drop);
+        }
+        links
+    }
+
+    /// Rebuild the fight->loot correlation cache using batched SQLite queries
+    /// on a background thread (with synchronous batched fallback for in-memory tests).
+    fn rebuild_loot_links(
+        &mut self,
+        loot_db: Option<&LootDatabase>,
+        egui_ctx: Option<&egui::Context>,
+    ) {
+        let Some(loot_db) = loot_db else {
+            self.loot_links.clear();
+            self.loot_links_retry_at = None;
+            self.loot_links_pending_retry = false;
+            self.loot_links_slot.cancel();
+            return;
+        };
+        let (fights, queries) = Self::build_loot_link_queries(&self.summaries);
+        if queries.is_empty() {
+            self.loot_links.clear();
+            self.loot_links_retry_at = None;
+            self.loot_links_pending_retry = false;
+            self.loot_links_slot.cancel();
+            return;
+        }
+        if !self.loot_db_path.as_os_str().is_empty() {
+            if let Some(ctx) = egui_ctx {
+                let path = self.loot_db_path.clone();
+                self.loot_links_retry_at = None;
+                self.loot_links_pending_retry = false;
+                self.loot_links_slot
+                    .spawn("combat-loot-links", ctx.clone(), move || {
+                        let reader = LootDatabase::open_reader_at(&path)
+                            .map_err(|e| format!("open loot reader failed: {e}"))?;
+                        let per_fight = reader
+                            .find_drops_for_runs(&queries)
+                            .map_err(|e| format!("find_drops_for_runs failed: {e}"))?;
+                        Ok(Self::assign_batched_loot_links(&fights, per_fight))
+                    });
+                return;
+            }
+        }
+        match loot_db.find_drops_for_runs(&queries) {
+            Ok(per_fight) => {
+                self.loot_links = Self::assign_batched_loot_links(&fights, per_fight);
+                self.loot_links_retry_at = None;
+                self.loot_links_pending_retry = false;
+            }
+            Err(e) => tracing::warn!("[COMBAT] find_drops_for_runs failed: {}", e),
         }
     }
 
-    /// Load distinct bosses/dungeons for autocomplete (once, until invalidated).
-    fn load_autocomplete(&mut self, db: &CombatDatabase) {
-        if self.autocomplete.loaded {
+    /// Load distinct bosses/dungeons for autocomplete lazily (only when search
+    /// is open/active), offloaded to a background thread when backed by disk.
+    fn load_autocomplete(&mut self, db: &CombatDatabase, egui_ctx: &egui::Context) {
+        if self.autocomplete.loaded || !(self.search_popup_open || !self.search.is_empty()) {
+            return;
+        }
+        if let Some(retry_at) = self.autocomplete_retry_at {
+            let now = Instant::now();
+            if retry_at > now {
+                egui_ctx.request_repaint_after(retry_at.saturating_duration_since(now));
+                return;
+            }
+            self.autocomplete_retry_at = None;
+        }
+        if !self.combat_db_path.as_os_str().is_empty() {
+            if self.autocomplete_slot.is_pending() {
+                return;
+            }
+            let path = self.combat_db_path.clone();
+            self.autocomplete_slot
+                .spawn("combat-autocomplete", egui_ctx.clone(), move || {
+                    let reader = CombatDatabase::open_reader_at(&path)
+                        .map_err(|e| format!("open combat reader failed: {e}"))?;
+                    let mut cache = AutocompleteCache::default();
+                    cache.dungeons = reader
+                        .distinct_dungeons()
+                        .map_err(|e| format!("distinct_dungeons failed: {e}"))?;
+                    cache.bosses = reader
+                        .distinct_bosses()
+                        .map_err(|e| format!("distinct_bosses failed: {e}"))?;
+                    cache.players = reader
+                        .distinct_players()
+                        .map_err(|e| format!("distinct_players failed: {e}"))?;
+                    cache.participant_counts = reader
+                        .distinct_participant_counts()
+                        .map_err(|e| format!("distinct_participant_counts failed: {e}"))?;
+                    cache.loaded = true;
+                    Ok(cache)
+                });
             return;
         }
         if let Ok(d) = db.distinct_dungeons() {
@@ -1368,11 +1682,125 @@ impl CombatHistoryPanel {
         self.autocomplete.loaded = true;
     }
 
-    /// Poll for new fights on a throttle; reload when the count changes or a
-    /// refresh was explicitly requested. Never queries the DB every frame.
-    fn maybe_refresh(&mut self, db: &CombatDatabase, loot_db: Option<&LootDatabase>) {
+    /// Refresh when `DataRevisions` advance or an explicit reload was requested.
+    /// Zero SQLite polling on idle frames.
+    fn maybe_refresh(
+        &mut self,
+        db: &CombatDatabase,
+        loot_db: Option<&LootDatabase>,
+        data_revs: crate::panels::DataRevisions,
+        egui_ctx: &egui::Context,
+    ) {
+        const BG_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
         realmhound_core::prof_scope!("combat_db_refresh");
-        self.load_autocomplete(db);
+
+        if let Some(result) = self.loot_links_slot.poll() {
+            match result {
+                Ok(links) => {
+                    self.loot_links = links;
+                    self.loot_links_retry_at = None;
+                    self.loot_links_pending_retry = false;
+                }
+                Err(e) => {
+                    tracing::warn!("[COMBAT] {e}; preserving cached loot links and retrying");
+                    self.loot_links_retry_at = Some(Instant::now() + BG_RETRY_BACKOFF);
+                    self.loot_links_pending_retry = true;
+                    egui_ctx.request_repaint_after(BG_RETRY_BACKOFF);
+                }
+            }
+        }
+        if let Some(result) = self.autocomplete_slot.poll() {
+            match result {
+                Ok(cache) => {
+                    self.autocomplete = cache;
+                    self.autocomplete_retry_at = None;
+                }
+                Err(e) => {
+                    tracing::warn!("[COMBAT] {e}; preserving cached autocomplete and retrying");
+                    self.autocomplete_retry_at = Some(Instant::now() + BG_RETRY_BACKOFF);
+                    egui_ctx.request_repaint_after(BG_RETRY_BACKOFF);
+                }
+            }
+        }
+
+        if let Some(result) = self.list_slot.poll() {
+            self.in_flight_list_query = None;
+            match result {
+                Ok((
+                    req_id,
+                    fetched_combat_rev,
+                    fetched_loot_rev,
+                    filter_key,
+                    append,
+                    used_cursor,
+                    rows,
+                    next_cursor,
+                    has_more,
+                )) => {
+                    if req_id == self.list_request_id && filter_key == self.current_filter_key() {
+                        if append {
+                            self.summaries.extend(rows);
+                        } else {
+                            self.summaries = rows;
+                        }
+                        self.use_cursor_paging = used_cursor;
+                        self.next_cursor = next_cursor;
+                        self.has_more = has_more;
+                        self.load_more_pending = false;
+                        self.last_query = Some(filter_key);
+                        self.last_refresh_failed = false;
+                        self.last_combat_rev = Some(fetched_combat_rev);
+                        self.last_loot_rev = Some(fetched_loot_rev);
+                        // Only clear needs_refresh if no newer mutation arrived while in flight.
+                        if fetched_combat_rev == data_revs.combat {
+                            self.needs_refresh = false;
+                        }
+                        self.rebuild_loot_links(loot_db, Some(egui_ctx));
+                    }
+                }
+                Err(e) => {
+                    self.load_more_pending = false;
+                    self.last_refresh_failed = true;
+                    self.last_poll = Some(Instant::now());
+                    tracing::warn!("[COMBAT] async list load failed: {e}");
+                }
+            }
+        }
+        if let Some(result) = self.selections_slot.poll() {
+            match result {
+                Ok((req_id, filter_key, selections)) => {
+                    if req_id == self.selections_request_id
+                        && filter_key == self.current_filter_key()
+                    {
+                        if self.pending_select_all {
+                            self.selected_for_delete.extend(selections.iter().cloned());
+                            self.pending_select_all = false;
+                        }
+                        self.filtered_selection = selections;
+                    } else {
+                        self.pending_select_all = false;
+                    }
+                }
+                Err(e) => {
+                    self.pending_select_all = false;
+                    tracing::warn!("[COMBAT] async selections_matching failed: {e}");
+                }
+            }
+        }
+
+        let combat_changed = self.last_combat_rev != Some(data_revs.combat);
+        let loot_changed = self.last_loot_rev != Some(data_revs.loot);
+        if combat_changed {
+            self.needs_refresh = true;
+            self.load_more_pending = false;
+            self.next_cursor = None;
+            self.pending_select_all = false;
+            self.autocomplete.loaded = false;
+            self.autocomplete_retry_at = None;
+            self.autocomplete_slot.cancel();
+            self.filtered_selection.clear();
+        }
+        self.load_autocomplete(db, egui_ctx);
 
         let poll_due = self
             .last_poll
@@ -1380,43 +1808,80 @@ impl CombatHistoryPanel {
             .unwrap_or(true);
 
         if self.needs_refresh {
-            // A filter/search change refreshes immediately (snappy); only a
-            // failed attempt is throttled to avoid hammering an unavailable DB.
             if self.last_refresh_failed && !poll_due {
                 return;
             }
-            let ok = self.reload(db, loot_db);
+            let filter_key = self.current_filter_key();
+            let query = self.current_query();
+            if query
+                .groups
+                .as_ref()
+                .is_some_and(|g| g.len() == 1 && g[0] == NO_GROUPS_KEY)
+            {
+                self.list_slot.cancel();
+                self.in_flight_list_query = None;
+                self.selections_slot.cancel();
+                self.summaries.clear();
+                self.filtered_selection.clear();
+                self.has_more = false;
+                self.next_cursor = None;
+                self.load_more_pending = false;
+                self.pending_select_all = false;
+                self.last_query = Some(filter_key);
+                self.needs_refresh = false;
+                self.last_refresh_failed = false;
+                self.last_combat_rev = Some(data_revs.combat);
+                self.last_loot_rev = Some(data_revs.loot);
+                self.rebuild_loot_links(loot_db, Some(egui_ctx));
+                return;
+            }
+            if !self.combat_db_path.as_os_str().is_empty() {
+                if self.in_flight_list_query.as_ref() != Some(&filter_key) {
+                    let is_same_query = self.last_query.as_ref() == Some(&filter_key);
+                    if !is_same_query {
+                        self.loaded_limit = PAGE_SIZE;
+                        self.next_cursor = None;
+                        self.load_more_pending = false;
+                        self.pending_select_all = false;
+                        self.filtered_selection.clear();
+                    }
+                    let append = self.load_more_pending && self.use_cursor_paging && is_same_query;
+                    let cursor = if append { self.next_cursor } else { None };
+                    self.dispatch_list_load(
+                        filter_key,
+                        query,
+                        append,
+                        cursor,
+                        self.loaded_limit,
+                        data_revs.combat,
+                        data_revs.loot,
+                        egui_ctx,
+                    );
+                }
+                return;
+            }
+            let ok = self.reload(db, loot_db, Some(egui_ctx));
             self.last_refresh_failed = !ok;
             if ok {
                 self.needs_refresh = false;
-                if let Ok(count) = db.fight_count() {
-                    self.last_count = count;
-                }
+                self.last_combat_rev = Some(data_revs.combat);
+                self.last_loot_rev = Some(data_revs.loot);
             } else {
-                // Start a backoff window before retrying.
                 self.last_poll = Some(Instant::now());
             }
             return;
         }
 
-        if poll_due {
-            self.last_poll = Some(Instant::now());
-            if let Ok(count) = db.fight_count() {
-                if count != self.last_count && self.reload(db, loot_db) {
-                    self.last_count = count;
-                    // New fights may introduce new bosses/dungeons.
-                    self.autocomplete.loaded = false;
-                }
-            }
-            // Late-arriving loot bags (offscreen drops) don't create a fight, so
-            // refresh the correlation cache when the loot count changes even if
-            // the fight list is unchanged.
-            if let Some(loot_db) = loot_db {
-                if let Ok(loot_count) = loot_db.total_drops() {
-                    if loot_count != self.last_loot_count {
-                        self.rebuild_loot_links(Some(loot_db));
-                        self.last_loot_count = loot_count;
-                    }
+        if loot_changed {
+            self.last_loot_rev = Some(data_revs.loot);
+            self.rebuild_loot_links(loot_db, Some(egui_ctx));
+        } else if self.loot_links_pending_retry {
+            if let Some(retry_at) = self.loot_links_retry_at {
+                let now = Instant::now();
+                if retry_at <= now {
+                    self.rebuild_loot_links(loot_db, Some(egui_ctx));
+                } else {
+                    egui_ctx.request_repaint_after(retry_at.saturating_duration_since(now));
                 }
             }
         }
@@ -1797,18 +2262,36 @@ impl CombatHistoryPanel {
                 // clears the ENTIRE selection -- including entries hidden by a
                 // filter that has since been reset, which would otherwise be
                 // impossible to find and de-select.
-                let all_selected = !self.filtered_selection.is_empty()
-                    && self
-                        .filtered_selection
+                let all_selected = if !self.filtered_selection.is_empty() {
+                    self.filtered_selection
                         .iter()
-                        .all(|s| self.selected_for_delete.contains(s));
+                        .all(|s| self.selected_for_delete.contains(s))
+                } else {
+                    !self.has_more
+                        && !self.summaries.is_empty()
+                        && self
+                            .summaries
+                            .iter()
+                            .all(|s| self.selected_for_delete.contains(&s.selection()))
+                };
                 let mut select_all = all_selected;
                 if ui.checkbox(&mut select_all, "Select").changed() {
                     if all_selected {
                         self.selected_for_delete.clear();
-                    } else {
+                        self.pending_select_all = false;
+                    } else if !self.filtered_selection.is_empty() {
                         let filtered = self.filtered_selection.clone();
                         self.selected_for_delete.extend(filtered);
+                    } else if !self.combat_db_path.as_os_str().is_empty() {
+                        self.pending_select_all = true;
+                        let filter_key = self.current_filter_key();
+                        let query = self.current_query();
+                        self.dispatch_selections_load(filter_key, query, ui.ctx());
+                    } else if let Some(db) = ctx.combat_database {
+                        if let Ok(sels) = db.selections_matching(&self.current_query()) {
+                            self.selected_for_delete.extend(sels.iter().cloned());
+                            self.filtered_selection = sels;
+                        }
                     }
                 }
                 shadcn.band_divider(ui);
@@ -1816,29 +2299,14 @@ impl CombatHistoryPanel {
                 // Date-range filter (mirrors Loot History).
                 ui.label("Date Range:");
                 let old_date = self.filter_date;
-                let mut date_key = Some(
-                    match self.filter_date {
-                        DateFilter::Today => "today",
-                        DateFilter::ThisWeek => "week",
-                        DateFilter::ThisMonth => "month",
-                        DateFilter::AllTime => "all",
-                        DateFilter::Custom { .. } => "custom",
-                    }
-                    .to_string(),
-                );
+                let mut date_key = Some(self.filter_date.as_key().to_string());
                 let was_menu_open = self.date_menu_open;
                 let date_resp = shadcn.sel(
                     ui,
                     "combat_date_filter",
                     &mut date_key,
                     120.0,
-                    &[
-                        ("today", "Today"),
-                        ("week", "This Week"),
-                        ("month", "This Month"),
-                        ("all", "All Time"),
-                        ("custom", "Custom"),
-                    ],
+                    DateFilter::DROPDOWN_OPTIONS,
                 );
                 // Mirror the dropdown's open state: the trigger toggles it, and it
                 // closes on option select (keyboard), Escape, or any click that is
@@ -1855,24 +2323,7 @@ impl CombatHistoryPanel {
                     }
                 }
                 if let Some(key) = &date_key {
-                    self.filter_date = match key.as_str() {
-                        "today" => DateFilter::Today,
-                        "week" => DateFilter::ThisWeek,
-                        "month" => DateFilter::ThisMonth,
-                        "all" => DateFilter::AllTime,
-                        "custom" => {
-                            if matches!(self.filter_date, DateFilter::Custom { .. }) {
-                                self.filter_date
-                            } else {
-                                let today = Utc::now().date_naive();
-                                DateFilter::Custom {
-                                    start: today - chrono::Duration::days(30),
-                                    end: today,
-                                }
-                            }
-                        }
-                        _ => DateFilter::AllTime,
-                    };
+                    self.filter_date = DateFilter::from_key(key.as_str(), self.filter_date);
                 }
                 if let DateFilter::Custom { mut start, mut end } = self.filter_date {
                     shadcn.date_range_picker(ui, "combat_hist_range", &mut start, &mut end);
@@ -2232,13 +2683,22 @@ impl CombatHistoryPanel {
                     self.needs_refresh = true;
                 }
 
-                shadcn.band_divider(ui);
-
                 // Batch-delete control. Per-card checkboxes are
                 // always visible; deletion acts on the current selection. The
                 // filtered-delete flow is now: filter -> Select filtered ->
                 // Delete selected.
                 let n = self.selected_for_delete.len();
+                if self
+                    .status_message
+                    .as_ref()
+                    .is_some_and(|(_, time, _)| time.elapsed().as_secs() >= 5)
+                {
+                    self.status_message = None;
+                }
+                if n > 0 || self.status_message.is_some() {
+                    shadcn.band_divider(ui);
+                }
+
                 if n > 0 && shadcn.btn(ui, format!("Delete selected ({n})")).clicked() {
                     let sels: Vec<FightSelection> =
                         self.selected_for_delete.iter().cloned().collect();
@@ -2259,16 +2719,19 @@ impl CombatHistoryPanel {
                     }
                 }
 
-                if let Some((msg, time, is_err)) = &self.status_message {
-                    if time.elapsed().as_secs() < 5 {
-                        let color = if *is_err { Color32::LIGHT_RED } else { Color32::GREEN };
-                        ui.label(RichText::new(msg).color(color));
-                    } else {
-                        self.status_message = None;
-                    }
+                if let Some((msg, _, is_err)) = &self.status_message {
+                    let color = if *is_err { Color32::LIGHT_RED } else { Color32::GREEN };
+                    ui.label(RichText::new(msg).color(color));
                 }
 
-                shadcn.band_divider(ui);
+                let has_filter_chips = self.filter_dungeon.is_some()
+                    || self.filter_boss.is_some()
+                    || self.filter_char.is_some()
+                    || self.filter_player.is_some()
+                    || self.filter_player_count.is_some();
+                if has_filter_chips {
+                    shadcn.band_divider(ui);
+                }
 
                 // Active filter chips (icon + name pills, matching Loot History).
                 let portal_map = get_dungeon_portal_map();
@@ -2808,11 +3271,15 @@ impl CombatHistoryPanel {
         // the bottom and more rows may exist, grow the window by a page and
         // reload next frame. `!needs_refresh` avoids re-triggering while a grow
         // reload is already pending.
-        if self.has_more && !self.needs_refresh {
+        if self.has_more && !self.needs_refresh && !self.list_slot.is_pending() {
             let viewport = area_out.inner_rect.height();
             let remaining = area_out.content_size.y - (self.list_scroll_offset + viewport);
             if remaining <= CARD_HEIGHT * 2.0 {
-                self.loaded_limit += PAGE_SIZE;
+                if self.use_cursor_paging && self.next_cursor.is_some() {
+                    self.load_more_pending = true;
+                } else {
+                    self.loaded_limit += PAGE_SIZE;
+                }
                 self.needs_refresh = true;
                 ui.ctx().request_repaint();
             }
@@ -2848,17 +3315,15 @@ impl CombatHistoryPanel {
                             self.encounter = None;
                         }
                         self.selected_for_delete.remove(&sel);
+                        self.pending_combat_mutated = true;
                         if let Some(db) = ctx.combat_database {
-                            if self.reload(db, ctx.loot_database) {
-                                if let Ok(count) = db.fight_count() {
-                                    self.last_count = count;
-                                }
-                            } else {
+                            if !self.reload(db, ctx.loot_database, Some(ui.ctx())) {
                                 // Retry next tick so the deleted row does not linger.
                                 self.needs_refresh = true;
                             }
                         }
                         self.autocomplete.loaded = false;
+                        self.autocomplete_slot.cancel();
                     }
                     Err(e) => tracing::warn!("[COMBAT] delete_selection failed: {}", e),
                 },
@@ -2954,11 +3419,11 @@ impl CombatHistoryPanel {
         match std::fs::write(&path, json) {
             Ok(()) => {
                 let total = fights.len() + encounters.len();
-                tracing::info!(
+                tracing::debug!(
                     "[COMBAT] exported {} fight(s) + {} encounter(s) to {}",
                     fights.len(),
                     encounters.len(),
-                    path.display()
+                    realmhound_core::logging::redact_path(&path)
                 );
                 let noun = if total == 1 { "entry" } else { "entries" };
                 let msg = if failed > 0 {
@@ -2969,7 +3434,10 @@ impl CombatHistoryPanel {
                 self.status_message = Some((msg, Instant::now(), failed > 0));
             }
             Err(e) => {
-                tracing::warn!("[COMBAT] export: write {} failed: {e}", path.display());
+                tracing::warn!(
+                    "[COMBAT] export: write {} failed: {e}",
+                    realmhound_core::logging::redact_path(&path)
+                );
                 self.status_message = Some((format!("Export failed: {e}"), Instant::now(), true));
             }
         }
@@ -3037,18 +3505,16 @@ impl CombatHistoryPanel {
                 self.detail = None;
                 self.encounter = None;
                 self.selected_for_delete.clear();
+                self.pending_combat_mutated = true;
                 if let Some(db) = ctx.combat_database {
-                    if self.reload(db, ctx.loot_database) {
-                        if let Ok(count) = db.fight_count() {
-                            self.last_count = count;
-                        }
-                    } else {
+                    if !self.reload(db, ctx.loot_database, Some(ui.ctx())) {
                         // Reload failed this frame; force a retry next tick so
                         // deleted rows don't linger on screen.
                         self.needs_refresh = true;
                     }
                 }
                 self.autocomplete.loaded = false;
+                self.autocomplete_slot.cancel();
             }
             Err(e) => tracing::warn!("[COMBAT] batch delete failed: {}", e),
         }
@@ -3058,11 +3524,23 @@ impl CombatHistoryPanel {
         // Hydrate the detail record on demand.
         if self.detail.as_ref().map(|f| f.id) != Some(fight_id) {
             if let Some(db) = ctx.combat_database {
-                self.detail = db.fight_detail(fight_id).ok().flatten();
+                self.detail = db
+                    .fight_detail(fight_id)
+                    .ok()
+                    .flatten()
+                    .map(std::sync::Arc::new);
             }
         }
 
         let shadcn = ctx.shadcn;
+        let clip_mode = matches!(
+            ctx.clip.as_ref().map(|clip| &clip.target),
+            Some(crate::image_clip::ClipTarget::CombatSingle { fight_id: id }) if *id == fight_id
+        );
+        let is_o3 = self
+            .detail
+            .as_ref()
+            .is_some_and(|fight| fight.boss_object_type == O3_BOSS_TYPE);
         let (has_prev, has_next) = self.selection_neighbours();
         let mut go_back = false;
         let mut go_prev = false;
@@ -3089,6 +3567,17 @@ impl CombatHistoryPanel {
                 ui.checkbox(&mut self.show_damage_taken, "Damage taken");
                 ui.checkbox(&mut self.show_hits_taken, "Hits taken");
                 ui.checkbox(&mut self.show_damage_blocked, "Damage blocked");
+                if is_o3 {
+                    ui.checkbox(&mut self.show_guarded_pct, "% of guarded dmg");
+                }
+                if !clip_mode {
+                    ui.separator();
+                    crate::image_clip::clip_button_labeled(
+                        ui,
+                        crate::image_clip::ClipTarget::CombatSingle { fight_id },
+                        ctx.image_clip,
+                    );
+                }
             });
         });
         if go_back {
@@ -3122,12 +3611,26 @@ impl CombatHistoryPanel {
         if let Some(delta) = page_scroll_delta(ui) {
             self.detail_scroll_delta = Some(delta);
         }
-        let mut area = ScrollArea::vertical()
-            .id_salt("combat_history_fight_detail")
-            .auto_shrink([false, false]);
-        if let Some(delta) = self.detail_scroll_delta.take() {
-            area = area.vertical_scroll_offset((self.detail_scroll_offset + delta).max(0.0));
+        let clip_offset = ctx.clip.as_ref().map(|clip| clip.offset.y).unwrap_or(0.0);
+        let mut area = if clip_mode {
+            ScrollArea::vertical()
+                .id_salt("image_clip_combat_scroll")
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .vertical_scroll_offset(clip_offset)
+        } else {
+            ScrollArea::vertical()
+                .id_salt("combat_history_fight_detail")
+                .auto_shrink([false, false])
+        };
+        if !clip_mode {
+            if let Some(delta) = self.detail_scroll_delta.take() {
+                area = area.vertical_scroll_offset((self.detail_scroll_offset + delta).max(0.0));
+            }
         }
+        let mut clip_content_width: Option<f32> = None;
         let scroll_out = area.show(ui, |ui| {
             // --- Header: stylized boss HP bar + meta ---
             let portal_map = get_dungeon_portal_map();
@@ -3279,10 +3782,11 @@ impl CombatHistoryPanel {
                     self.render_my_performance(ui, ctx, &fight, width);
                 });
                 paint_divider_rows(ui, card.response.rect.shrink(CARD_PADDING));
+                clip_content_width = Some(card.response.rect.width());
                 return;
             }
 
-            let loot_x = self.render_participant_table(
+            let (loot_x, table_width) = self.render_participant_table(
                 ui,
                 ctx,
                 &fight.participants,
@@ -3291,9 +3795,20 @@ impl CombatHistoryPanel {
                 fight.boss_object_type == O3_BOSS_TYPE,
                 &mut player_click,
             );
+            clip_content_width = Some(table_width);
             self.render_boss_loot(ui, ctx, &FightSelection::Single(fight_id), None, loot_x);
         });
-        self.detail_scroll_offset = scroll_out.state.offset.y;
+        if clip_mode {
+            if let Some(clip) = ctx.clip.as_mut() {
+                clip.report.viewport_rect = scroll_out.inner_rect;
+                clip.report.viewport_size = scroll_out.inner_rect.size();
+                clip.report.content_size = scroll_out.content_size;
+                clip.report.applied_offset = scroll_out.state.offset;
+                clip.report.content_width = clip_content_width;
+            }
+        } else {
+            self.detail_scroll_offset = scroll_out.state.offset.y;
+        }
         if let Some((name, icon, tex1, tex2)) = player_click {
             self.apply_player_click(name, icon, tex1, tex2);
         }
@@ -3970,31 +4485,55 @@ impl CombatHistoryPanel {
 
         // One row per ability (item + enchants), with its activations and whatever
         // packet-borne damage could be credited across them.
+        struct FormRow {
+            skin: i32,
+            activations: usize,
+            damage: i64,
+            hits: u64,
+        }
         struct Row {
             item_id: i32,
             enchants: Vec<u16>,
             activations: usize,
             damage: i64,
             hits: u64,
+            /// Damage fired in a sigil's animal form, shown as an indented
+            /// sub-row under the item's total.
+            form: Option<FormRow>,
         }
         let mut rows: Vec<Row> = Vec::new();
         for a in &fight.abilities {
-            match rows
+            let row = match rows
                 .iter_mut()
                 .find(|r| r.item_id == a.item_id && r.enchants == a.enchants)
             {
-                Some(r) => {
-                    r.activations += 1;
-                    r.damage += a.damage;
-                    r.hits += a.hits;
+                Some(r) => r,
+                None => {
+                    rows.push(Row {
+                        item_id: a.item_id,
+                        enchants: a.enchants.clone(),
+                        activations: 0,
+                        damage: 0,
+                        hits: 0,
+                        form: None,
+                    });
+                    rows.last_mut().expect("just pushed")
                 }
-                None => rows.push(Row {
-                    item_id: a.item_id,
-                    enchants: a.enchants.clone(),
-                    activations: 1,
-                    damage: a.damage,
-                    hits: a.hits,
-                }),
+            };
+            row.activations += 1;
+            row.damage += a.damage;
+            row.hits += a.hits;
+            if let Some(skin) = a.form_skin {
+                let form = row.form.get_or_insert(FormRow {
+                    skin,
+                    activations: 0,
+                    damage: 0,
+                    hits: 0,
+                });
+                form.skin = skin;
+                form.activations += 1;
+                form.damage += a.damage;
+                form.hits += a.hits;
             }
         }
         rows.sort_by(|a, b| {
@@ -4043,6 +4582,36 @@ impl CombatHistoryPanel {
                         ui.label(RichText::new(note).color(Color32::GRAY).small());
                     }
                     ui.end_row();
+
+                    // Sub-row: the part of the item's damage fired in its
+                    // animal form, with the form's own sprite.
+                    if let Some(form) = &r.form {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add_space(26.0);
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                            ctx.sprite_renderer
+                                .draw_outlined_sprite_in_rect_native(ui, form.skin, rect);
+                            let name = get_asset_manager()
+                                .object_name(form.skin)
+                                .unwrap_or_else(|| "Animal form".to_string());
+                            ui.label(RichText::new(name).small());
+                        });
+                        ui.label(RichText::new(form.activations.to_string()).small());
+                        if form.damage > 0 {
+                            ui.label(RichText::new(form.damage.to_string()).strong());
+                            ui.label(RichText::new(format!("{} packet hit(s)", form.hits)).small());
+                        } else {
+                            ui.label(RichText::new("-").color(Color32::GRAY));
+                            ui.label(
+                                RichText::new("no packet-borne form damage")
+                                    .color(Color32::GRAY)
+                                    .small(),
+                            );
+                        }
+                        ui.end_row();
+                    }
                 }
             });
     }
@@ -4167,6 +4736,9 @@ impl CombatHistoryPanel {
         enc: &EncounterRecord,
         phase: &FightRecord,
         anchor_id: Option<i64>,
+        run_id: &str,
+        clip_mode: bool,
+        clip_content_width: &mut Option<f32>,
     ) {
         let phase_name = match phase.aux_member_count {
             Some(count) if count > 0 => format!("{} x{count}", phase.boss_name),
@@ -4184,10 +4756,20 @@ impl CombatHistoryPanel {
         } else {
             ("Escaped", Color32::GRAY)
         };
-        let expanded = self.expanded_phases.contains(&phase.id);
+        let expanded = clip_mode || self.expanded_phases.contains(&phase.id);
         let arrow = if expanded { "▼" } else { "▶" };
         let header = format!("{arrow}  {phase_name}   {phase_stats}");
         ui.horizontal(|ui| {
+            if !clip_mode {
+                crate::image_clip::clip_button_labeled(
+                    ui,
+                    crate::image_clip::ClipTarget::CombatEncounterPhase {
+                        run_id: run_id.to_string(),
+                        phase_id: phase.id,
+                    },
+                    ctx.image_clip,
+                );
+            }
             if phase.boss_object_type != 0 {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
@@ -4251,6 +4833,7 @@ impl CombatHistoryPanel {
                 self.render_my_performance(ui, ctx, phase, width);
             });
             paint_divider_rows(ui, card.response.rect.shrink(CARD_PADDING));
+            *clip_content_width = Some(card.response.rect.width());
         }
         ui.add_space(6.0);
     }
@@ -4371,7 +4954,11 @@ impl CombatHistoryPanel {
                                     egui::Vec2::splat(16.0),
                                     egui::Sense::hover(),
                                 );
-                                if skin != 0 {
+                                if skin != 0
+                                    && !ctx
+                                        .sprite_renderer
+                                        .draw_outlined_sprite_in_rect(ui, skin, rect)
+                                {
                                     ctx.sprite_renderer.draw_sprite_in_rect(ui, skin, rect);
                                 }
                                 let name = manager
@@ -4613,6 +5200,7 @@ impl CombatHistoryPanel {
         const DARK_YELLOW: Color32 = Color32::from_rgb(0xab, 0x83, 0x00);
         const DARK_BG: Color32 = Color32::from_rgb(0x0b, 0x0a, 0x10);
 
+        const LEFT_PAD: f32 = 1.0;
         const PORTAL: f32 = 40.0;
         const GAP: f32 = 10.0;
         const BAR_WIDTH: f32 = 360.0;
@@ -4623,22 +5211,25 @@ impl CombatHistoryPanel {
 
         // The diamond overhangs the bar's right end, so reserve half of it.
         let bar_inset = PORTAL + GAP;
-        let total_w = bar_inset + BAR_WIDTH + DIAMOND * 0.5;
+        let total_w = LEFT_PAD + bar_inset + BAR_WIDTH + DIAMOND * 0.5;
         let row_h = DIAMOND;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
         let painter = ui.painter().clone();
+        let content_left = rect.left() + LEFT_PAD;
 
-        // Location portal on the far left, vertically centered.
+        // Location portal on the far left, vertically centered. The baked 1px
+        // outline extends 1px past the 40x40 sprite rect, so keep it inside the
+        // allocated rect; clip captures crop at the scroll viewport's left edge.
         if portal_id != 0 {
             let p_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.left() + PORTAL * 0.5, rect.center().y),
+                egui::pos2(content_left + PORTAL * 0.5, rect.center().y),
                 egui::vec2(PORTAL, PORTAL),
             );
             sprite_renderer.draw_outlined_sprite_in_rect(ui, portal_id, p_rect);
         }
 
         // Fixed-width bar, vertically centered in the row.
-        let bar_left = rect.left() + bar_inset;
+        let bar_left = content_left + bar_inset;
         let bar_rect = egui::Rect::from_min_size(
             egui::pos2(bar_left, rect.center().y - BAR_HEIGHT * 0.5),
             egui::vec2(BAR_WIDTH, BAR_HEIGHT),
@@ -4728,7 +5319,7 @@ impl CombatHistoryPanel {
              scaling); once real damage lands the pool is frozen."
         });
 
-        bar_inset
+        LEFT_PAD + bar_inset
     }
 
     /// Render the participant DPS table for a set of rows.
@@ -4742,7 +5333,7 @@ impl CombatHistoryPanel {
         local_escaped: bool,
         show_guarded: bool,
         player_click: &mut Option<(String, i32, u32, u32)>,
-    ) -> f32 {
+    ) -> (f32, f32) {
         let attributed: i64 = participants.iter().map(|p| p.damage).sum();
         // Shares are taken against the damage we tracked, never against boss HP.
         // Boss HP is not a reliable damage denominator: it rescales with the
@@ -4801,11 +5392,15 @@ impl CombatHistoryPanel {
         // Denominator for the "%" column: the tracked total, always.
         let pct_base = attributed;
         let denom = pct_base.max(1);
+        let show_guarded_pct = show_guarded && self.show_guarded_pct;
 
         let mut col1_x: f32 = ui.min_rect().left();
+        let table_left = ui.available_rect_before_wrap().left();
+        let mut measured_right = table_left;
         egui::Grid::new(salt)
             .num_columns(
                 8 + show_guarded as usize
+                    + show_guarded_pct as usize
                     + self.show_damage_blocked as usize
                     + self.show_hits_taken as usize,
             )
@@ -4863,6 +5458,13 @@ impl CombatHistoryPanel {
                              Raw DMG. \"-\" means the fight predates this tracking.",
                     );
                 }
+                if show_guarded_pct {
+                    ui.label(RichText::new("% of guarded dmg").strong())
+                        .hover_tip(
+                            "This player's share of the party's total guarded damage. \
+                             \"-\" means the fight predates guarded-damage tracking.",
+                        );
+                }
                 ui.label(RichText::new("Gear").strong()).hover_tip(
                     "Only shows the items that contributed the most to the \
                          player's DPS.",
@@ -4881,6 +5483,13 @@ impl CombatHistoryPanel {
                 // instead of at their own (narrower) last cell.
                 let mut table_right = accuracy_header.rect.right();
                 let mut local_bands: Vec<(egui::layers::ShapeIdx, egui::Rect)> = Vec::new();
+                let am = get_asset_manager();
+                let is_renderable_pet = |pet: &realmhound_core::combat::PetInfo| {
+                    pet.pet_type > 0 && am.object_class(pet.pet_type).as_deref() != Some("Pet")
+                };
+                let any_renderable_pet = participants
+                    .iter()
+                    .any(|p| p.pet.as_ref().is_some_and(is_renderable_pet));
 
                 for (i, p) in participants.iter().enumerate() {
                     // Reserve a background shape up front so the local-player
@@ -4957,6 +5566,40 @@ impl CombatHistoryPanel {
                             }
                             ParticipantEndStatus::Present => {}
                         }
+                        if any_renderable_pet {
+                            let (pet_rect, pet_resp) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                            if let Some(ref pet) =
+                                p.pet.as_ref().filter(|pet| is_renderable_pet(pet))
+                            {
+                                if !ctx.sprite_renderer.draw_outlined_sprite_in_rect(
+                                    ui,
+                                    pet.pet_type,
+                                    pet_rect,
+                                ) {
+                                    ctx.sprite_renderer.draw_sprite_in_rect(
+                                        ui,
+                                        pet.pet_type,
+                                        pet_rect,
+                                    );
+                                }
+                                let pet_name = am
+                                    .object_name(pet.pet_type)
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or_else(|| "Pet".to_string());
+                                let tip = if pet.abilities.is_empty() {
+                                    pet_name
+                                } else {
+                                    let abilities: Vec<&str> = pet
+                                        .abilities
+                                        .iter()
+                                        .map(|&a| realmhound_core::api::pet_ability_name(a))
+                                        .collect();
+                                    format!("{pet_name}\n{}", abilities.join(" / "))
+                                };
+                                pet_resp.hover_tip(tip);
+                            }
+                        }
                     });
                     track(numstat.response.rect, &mut row_rect);
 
@@ -5011,8 +5654,6 @@ impl CombatHistoryPanel {
                             RichText::new(name)
                         };
                         ui.label(text);
-                        // Pet sprite display is temporarily excluded: it
-                        // rendered the wrong sprite (health potion).
                     });
                     track(name_resp.response.rect, &mut row_rect);
 
@@ -5133,6 +5774,26 @@ impl CombatHistoryPanel {
                                     &mut row_rect,
                                 );
                             }
+                        }
+                    }
+                    if show_guarded_pct {
+                        if let Some(pct) = guarded_damage_share(p.guarded_damage, total_guarded) {
+                            track(
+                                ui.label(dimmed(format!("{:.1}%", pct)))
+                                    .hover_tip(
+                                        "Share of the party's total guarded damage \
+                                         dealt by this player.",
+                                    )
+                                    .rect,
+                                &mut row_rect,
+                            );
+                        } else {
+                            track(
+                                ui.label(RichText::new("-").color(Color32::GRAY))
+                                    .hover_tip("This fight predates guarded-damage tracking.")
+                                    .rect,
+                                &mut row_rect,
+                            );
                         }
                     }
 
@@ -5257,12 +5918,21 @@ impl CombatHistoryPanel {
                             }
                         }
                     }
+                    if show_guarded_pct {
+                        if let Some(pct) = guarded_damage_share(total_guarded, total_guarded) {
+                            ui.label(RichText::new(format!("{:.1}%", pct)).strong());
+                        } else {
+                            ui.label(RichText::new("-").strong().color(Color32::GRAY));
+                        }
+                    }
                     ui.label("");
                     ui.label("");
                     ui.end_row();
                 }
+                measured_right = table_right;
             });
-        col1_x
+        let table_width = (measured_right - table_left + 4.0).max(1.0);
+        (col1_x, table_width)
     }
 
     /// Render a grouped multi-phase encounter: aggregated roster + Phases.
@@ -5270,7 +5940,11 @@ impl CombatHistoryPanel {
         // Hydrate on demand when the opened run changes.
         if self.encounter.as_ref().map(|e| e.run_id.as_str()) != Some(run_id) {
             if let Some(db) = ctx.combat_database {
-                self.encounter = db.encounter_detail(run_id).ok().flatten();
+                self.encounter = db
+                    .encounter_detail(run_id)
+                    .ok()
+                    .flatten()
+                    .map(std::sync::Arc::new);
             }
             // Default-expand the main (last real boss) section so its breakdown
             // is visible immediately on open.
@@ -5294,6 +5968,19 @@ impl CombatHistoryPanel {
         }
 
         let shadcn = ctx.shadcn;
+        let clip_phase_id = match ctx.clip.as_ref().map(|clip| &clip.target) {
+            Some(crate::image_clip::ClipTarget::CombatEncounterPhase {
+                run_id: clip_run,
+                phase_id,
+            }) if clip_run == run_id => Some(*phase_id),
+            _ => None,
+        };
+        let clip_mode = clip_phase_id.is_some();
+        let has_o3 = self.encounter.as_ref().is_some_and(|enc| {
+            enc.phases
+                .iter()
+                .any(|phase| phase.boss_object_type == O3_BOSS_TYPE)
+        });
         let (has_prev, has_next) = self.selection_neighbours();
         let mut go_back = false;
         let mut go_prev = false;
@@ -5320,6 +6007,9 @@ impl CombatHistoryPanel {
                 ui.checkbox(&mut self.show_damage_taken, "Damage taken");
                 ui.checkbox(&mut self.show_hits_taken, "Hits taken");
                 ui.checkbox(&mut self.show_damage_blocked, "Damage blocked");
+                if has_o3 {
+                    ui.checkbox(&mut self.show_guarded_pct, "% of guarded dmg");
+                }
             });
         });
         if go_back {
@@ -5399,6 +6089,17 @@ impl CombatHistoryPanel {
                 .then(b.started_at.cmp(&a.started_at))
                 .then(b.ended_at.cmp(&a.ended_at))
         });
+        let clip_phases: Vec<&FightRecord>;
+        let phases_to_show: &[&FightRecord] = if let Some(phase_id) = clip_phase_id {
+            clip_phases = visible_phases
+                .iter()
+                .copied()
+                .filter(|phase| phase.id == phase_id)
+                .collect();
+            &clip_phases
+        } else {
+            &visible_phases
+        };
 
         // Anchor sprite for the header icon: the main boss above.
         let icon_type = enc
@@ -5431,17 +6132,31 @@ impl CombatHistoryPanel {
             .map(|e| (e.anchor_type, e.display_name.to_string()))
             .unwrap_or((icon_type, header_title));
 
-        let mut area = ScrollArea::vertical()
-            .id_salt("combat_history_run_detail")
-            .auto_shrink([false, false]);
-        if let Some(delta) = self.detail_scroll_delta.take() {
-            area = area.vertical_scroll_offset((self.detail_scroll_offset + delta).max(0.0));
+        let clip_offset = ctx.clip.as_ref().map(|clip| clip.offset.y).unwrap_or(0.0);
+        let mut area = if clip_mode {
+            ScrollArea::vertical()
+                .id_salt("image_clip_combat_scroll")
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .vertical_scroll_offset(clip_offset)
+        } else {
+            ScrollArea::vertical()
+                .id_salt("combat_history_run_detail")
+                .auto_shrink([false, false])
+        };
+        if !clip_mode {
+            if let Some(delta) = self.detail_scroll_delta.take() {
+                area = area.vertical_scroll_offset((self.detail_scroll_offset + delta).max(0.0));
+            }
         }
 
         // The sub-tab row stays above the scrolling card, the same as a single fight.
         let local = enc.roster.iter().find(|p| p.is_local);
         self.render_performance_subtabs(ui, ctx, local);
 
+        let mut clip_content_width: Option<f32> = None;
         let scroll_out = area.show(ui, |ui| {
             // --- Header: stylized boss HP bar + meta ---
             let portal_map = get_dungeon_portal_map();
@@ -5695,12 +6410,21 @@ impl CombatHistoryPanel {
                 // rows use. A run-wide aggregate mixed the phases into a total
                 // that reconciled with no single roster row.
                 let mut shown = false;
-                for phase in &visible_phases {
-                    if !phase.participants.iter().any(|p| p.is_local) {
+                for phase in phases_to_show {
+                    if !clip_mode && !phase.participants.iter().any(|p| p.is_local) {
                         continue;
                     }
                     shown = true;
-                    self.render_boss_performance(ui, ctx, &enc, phase, anchor_id);
+                    self.render_boss_performance(
+                        ui,
+                        ctx,
+                        &enc,
+                        phase,
+                        anchor_id,
+                        run_id,
+                        clip_mode,
+                        &mut clip_content_width,
+                    );
                 }
                 if !shown {
                     // A phase can be hidden from the roster list while the run
@@ -5715,6 +6439,7 @@ impl CombatHistoryPanel {
                             self.render_my_performance(ui, ctx, &aggregate, width);
                         });
                         paint_divider_rows(ui, card.response.rect.shrink(CARD_PADDING));
+                        clip_content_width = Some(card.response.rect.width());
                     } else {
                         ui.label(
                             RichText::new("No local-player row was recorded for this run.")
@@ -5725,8 +6450,8 @@ impl CombatHistoryPanel {
                 return;
             }
 
-            for phase in &visible_phases {
-                let expanded = self.expanded_phases.contains(&phase.id);
+            for phase in phases_to_show {
+                let expanded = clip_mode || self.expanded_phases.contains(&phase.id);
                 let arrow = if expanded { "▼" } else { "▶" };
                 // A killed grouped encounter means every constituent phase was
                 // cleared; transition bosses (e.g. Cult Hideout cultists) lock at
@@ -5754,6 +6479,16 @@ impl CombatHistoryPanel {
                 );
                 let header = format!("{arrow}  {phase_name}   {phase_stats}");
                 ui.horizontal(|ui| {
+                    if !clip_mode {
+                        crate::image_clip::clip_button_labeled(
+                            ui,
+                            crate::image_clip::ClipTarget::CombatEncounterPhase {
+                                run_id: run_id.to_string(),
+                                phase_id: phase.id,
+                            },
+                            ctx.image_clip,
+                        );
+                    }
                     if phase.boss_object_type != 0 {
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
@@ -5803,7 +6538,7 @@ impl CombatHistoryPanel {
                 });
                 if expanded {
                     ui.add_space(2.0);
-                    let loot_x = self.render_participant_table(
+                    let (loot_x, table_width) = self.render_participant_table(
                         ui,
                         ctx,
                         &phase.participants,
@@ -5817,6 +6552,8 @@ impl CombatHistoryPanel {
                         phase.boss_object_type == O3_BOSS_TYPE,
                         &mut player_click,
                     );
+                    clip_content_width =
+                        Some(clip_content_width.map_or(table_width, |w| w.max(table_width)));
                     self.render_boss_loot(
                         ui,
                         ctx,
@@ -5828,7 +6565,17 @@ impl CombatHistoryPanel {
                 }
             }
         });
-        self.detail_scroll_offset = scroll_out.state.offset.y;
+        if clip_mode {
+            if let Some(clip) = ctx.clip.as_mut() {
+                clip.report.viewport_rect = scroll_out.inner_rect;
+                clip.report.viewport_size = scroll_out.inner_rect.size();
+                clip.report.content_size = scroll_out.content_size;
+                clip.report.applied_offset = scroll_out.state.offset;
+                clip.report.content_width = clip_content_width;
+            }
+        } else {
+            self.detail_scroll_offset = scroll_out.state.offset.y;
+        }
         if let Some((name, icon, tex1, tex2)) = player_click {
             self.apply_player_click(name, icon, tex1, tex2);
         }
@@ -5846,7 +6593,7 @@ impl Panel for CombatHistoryPanel {
             return Vec::new();
         };
 
-        self.maybe_refresh(db, ctx.loot_database);
+        self.maybe_refresh(db, ctx.loot_database, ctx.data_revs, ui.ctx());
 
         match self.selected.clone() {
             Some(FightSelection::Single(id)) => self.render_detail(ui, ctx, id),
@@ -5855,7 +6602,11 @@ impl Panel for CombatHistoryPanel {
             }
             None => self.render_list(ui, ctx),
         }
-        Vec::new()
+        if std::mem::take(&mut self.pending_combat_mutated) {
+            vec![AppAction::CombatDbMutated]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -5912,7 +6663,7 @@ mod tests {
     use super::{
         assign_drops_exclusive, boost_source_with, boss_bar_label, boss_row_hp_label,
         boss_row_stats_parts, condensed_boosts, dungeon_display_name, fight_ritual_id,
-        spirit_total_label, BoostIcon, RunModes, SourceOracle,
+        guarded_damage_share, spirit_total_label, BoostIcon, RunModes, SourceOracle,
     };
     use realmhound_core::assets::get_dungeon_portal_map;
     use realmhound_core::combat::BoostWindow;
@@ -6483,6 +7234,15 @@ mod tests {
         let chosen = assign_drops_exclusive(&windows, &candidates);
         assert_eq!(chosen.get(&5), Some(&1));
     }
+
+    #[test]
+    fn guarded_damage_share_is_relative_to_the_party_total() {
+        assert_eq!(guarded_damage_share(Some(25), Some(100)), Some(25.0));
+        assert_eq!(guarded_damage_share(Some(0), Some(100)), Some(0.0));
+        assert_eq!(guarded_damage_share(None, Some(100)), None);
+        assert_eq!(guarded_damage_share(Some(0), Some(0)), None);
+        assert_eq!(guarded_damage_share(Some(5), None), None);
+    }
 }
 
 #[cfg(test)]
@@ -6665,5 +7425,165 @@ mod my_performance_summons_tests {
         let (names, tooltip) = summon_source_labels(&[]);
         assert!(names.is_empty());
         assert!(tooltip.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod async_date_filter_tests {
+    use super::*;
+    use realmhound_core::combat::CompletedFight;
+
+    fn fight_at(started_at: i64, boss_name: &str) -> CompletedFight {
+        CompletedFight {
+            started_at,
+            ended_at: started_at + 30_000,
+            dungeon: "The Shatters".to_string(),
+            dungeon_entered_at: None,
+            dungeon_modifiers: Vec::new(),
+            map_seed: 1,
+            boss_object_type: 8200,
+            boss_name: boss_name.to_string(),
+            boss_max_hp: 100_000,
+            boss_start_hp: 100_000,
+            local_object_id: 1,
+            local_char_id: 1,
+            killed: true,
+            reached_zero: true,
+            joined_late: false,
+            encounter_id: None,
+            encounter_run_id: None,
+            local_close_calls: 0,
+            aux_member_count: None,
+            spirits: 0,
+            boss_uptime_ms: 30_000,
+            leisurely: false,
+            petless: false,
+            spectral_hm: false,
+            shatters_hm: false,
+            boosts: Vec::new(),
+            abilities: Vec::new(),
+            participants: Vec::new(),
+        }
+    }
+
+    fn settle_list(
+        panel: &mut CombatHistoryPanel,
+        reader: &CombatDatabase,
+        revs: crate::panels::DataRevisions,
+        ctx: &egui::Context,
+    ) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            panel.maybe_refresh(reader, None, revs, ctx);
+            if !panel.needs_refresh && !panel.list_slot.is_pending() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "combat history async list load did not settle"
+            );
+            // Advance wall clock between frames so relative DateFilter bounds change.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn relative_date_filter_settles_and_recovers_after_none_to_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("combat.db");
+        let mut writer = CombatDatabase::open_writer(&path).unwrap();
+        let now_ms = Local::now().timestamp_millis();
+        let three_days_ago_ms = now_ms - chrono::Duration::days(3).num_milliseconds();
+        writer
+            .insert_fight(&fight_at(three_days_ago_ms, "Old Boss"))
+            .unwrap();
+        writer
+            .insert_fight(&fight_at(now_ms, "Today Boss"))
+            .unwrap();
+        let reader = CombatDatabase::open_reader_at(&path).unwrap();
+
+        let mut panel = CombatHistoryPanel::default();
+        panel.combat_db_path = path;
+        let ctx = egui::Context::default();
+        let revs = crate::panels::DataRevisions {
+            combat: 1,
+            ..Default::default()
+        };
+
+        // Baseline: AllTime loads both fights.
+        settle_list(&mut panel, &reader, revs, &ctx);
+        assert_eq!(panel.summaries.len(), 2);
+
+        // Switching to Today must apply asynchronously without dropping or respawning.
+        panel.filter_date = DateFilter::Today;
+        panel.needs_refresh = true;
+        let req_before = panel.list_request_id;
+        settle_list(&mut panel, &reader, revs, &ctx);
+        assert_eq!(panel.list_request_id, req_before + 1);
+        assert_eq!(panel.summaries.len(), 1);
+        assert_eq!(panel.summaries[0].boss_name, "Today Boss");
+
+        // Selecting None clears the list; returning to All while Today is active
+        // must repopulate with today's fight.
+        panel.filter_groups.clear();
+        panel.filter_groups.insert(NO_GROUPS_KEY);
+        panel.needs_refresh = true;
+        settle_list(&mut panel, &reader, revs, &ctx);
+        assert!(panel.summaries.is_empty());
+
+        panel.filter_groups.clear();
+        panel.needs_refresh = true;
+        settle_list(&mut panel, &reader, revs, &ctx);
+        assert_eq!(panel.summaries.len(), 1);
+        assert_eq!(panel.summaries[0].boss_name, "Today Boss");
+
+        // Async "Select All" under Today must also accept its result across ticks.
+        panel.pending_select_all = true;
+        let filter_key = panel.current_filter_key();
+        let query = panel.current_query();
+        panel.dispatch_selections_load(filter_key, query, &ctx);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while panel.pending_select_all {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            panel.maybe_refresh(&reader, None, revs, &ctx);
+            assert!(
+                Instant::now() < deadline,
+                "async selections load did not settle"
+            );
+        }
+        assert_eq!(panel.selected_for_delete.len(), 1);
+    }
+
+    #[test]
+    fn last_24h_filter_includes_recent_and_excludes_older() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("combat.db");
+        let mut writer = CombatDatabase::open_writer(&path).unwrap();
+        let now_ms = Local::now().timestamp_millis();
+        let old_ms = now_ms - chrono::Duration::hours(25).num_milliseconds();
+        let recent_ms = now_ms - chrono::Duration::hours(12).num_milliseconds();
+        writer
+            .insert_fight(&fight_at(old_ms, "25h Ago Boss"))
+            .unwrap();
+        writer
+            .insert_fight(&fight_at(recent_ms, "12h Ago Boss"))
+            .unwrap();
+        let reader = CombatDatabase::open_reader_at(&path).unwrap();
+
+        let mut panel = CombatHistoryPanel::default();
+        panel.combat_db_path = path;
+        let ctx = egui::Context::default();
+        let revs = crate::panels::DataRevisions {
+            combat: 1,
+            ..Default::default()
+        };
+
+        panel.filter_date = DateFilter::Last24Hours;
+        panel.needs_refresh = true;
+        let req_before = panel.list_request_id;
+        settle_list(&mut panel, &reader, revs, &ctx);
+        assert_eq!(panel.list_request_id, req_before + 1);
+        assert_eq!(panel.summaries.len(), 1);
+        assert_eq!(panel.summaries[0].started_at, recent_ms);
     }
 }

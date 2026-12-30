@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use crate::api::character::parse_enchant_ids;
+use crate::api::character::{parse_enchant_ids, parse_enchant_slots};
 use crate::assets::get_asset_manager;
 use crate::assets::LethalStrikeParams;
 use crate::assets::SummonTrigger;
@@ -54,6 +54,12 @@ const BOSS_RESUME_WINDOW_MS: i64 = 180_000;
 /// Duration of the rogue Lethal Strike buff after exiting sneak (equip.xml
 /// `duration="2.4"`), during which shots get the LS bonus + 2 side procs.
 const LETHAL_STRIKE_WINDOW_MS: i64 = 2_400;
+/// How recently the Lethal Strike cloak must have been activated for an
+/// on-shoot Lethal Strike to apply. The server does not send the cloak's
+/// Stasis Immune bit to the owner, so a recent activation is the observable
+/// signal that the key is held; every cloak shot and its bubble stream lands
+/// within this window.
+const ON_SHOOT_LS_WINDOW_MS: i64 = 1_500;
 /// The shot that cancels sneak (and thus opens the window) can be sent just
 /// before the Invisible-off stat update is observed. Back-date the window start
 /// by this guard so that boundary shot is still credited.
@@ -107,6 +113,10 @@ const COND_INVISIBLE: i32 = 0x0000_1000;
 /// Primary condition bit (id 29) for Invulnerable: the target takes no damage,
 /// so no Lethal Strike bonus is attributed either.
 const COND_INVULNERABLE: i32 = 0x0100_0000;
+/// Primary condition bit (id 29) for Stasis Immune. Cloak of the Deep's
+/// on-shoot Lethal Strike only applies while this is held.
+#[cfg(test)]
+const COND_STASIS_IMMUNE: i32 = 0x0040_0000;
 /// Primary condition bits surfaced in the local player's boost log. Only bits
 /// whose meaning is known here are named; any other bit change is ignored rather
 /// than shown as a raw mask.
@@ -184,15 +194,7 @@ const LOCAL_SUMMON_MAX_AGE_MS: i64 = 60_000;
 /// mechanics damage the boss when they despawn.
 fn is_boss_damaging_mechanic(object_type: i32) -> bool {
     matches!(object_type, 0x0786 | 0x0796)
-        || get_asset_manager()
-            .object_name(object_type)
-            .map(|name| {
-                let lower = name.to_lowercase();
-                ["barrel", "cannon", "gunpowder"]
-                    .iter()
-                    .any(|key| lower.contains(key))
-            })
-            .unwrap_or(false)
+        || get_asset_manager().is_boss_damaging_mechanic(object_type)
 }
 
 /// The object type a mechanic's row is named and drawn by.
@@ -270,14 +272,21 @@ const PHASE_HANDOFF_MS: i64 = 3_000;
 /// current encounter; this just bounds memory between map changes.
 const MAX_INSTANCE_FIGHTS: usize = 32;
 
-/// Death/nexus detection. A departed participant is marked dead when
-/// a gravestone spawned within this many tiles of their last-seen position.
+/// Death/nexus detection. After a PlayerDeath notification confirms a death,
+/// a nearby gravestone supplies the missing grave type when the announcement
+/// carried none. Proximity alone does not prove a death.
 const GRAVE_MATCH_RADIUS: f32 = 3.0;
-/// ...and within this time window of their removal (covers a grave that arrives
-/// slightly before or after the removal packet in the same/adjacent tick). Also
-/// used by the combat-history database when applying a stored death broadcast to
-/// a fight that was already written.
+/// The window around a departure in which a grave may supply that missing type
+/// (covers a grave that arrives slightly before or after the removal packet in
+/// the same/adjacent tick). Also used by the combat-history database when
+/// applying a stored death notification to a fight that was already written.
 pub(crate) const GRAVE_MATCH_WINDOW_MS: i64 = 15_000;
+/// How far outside a fight's span a death event may still belong to it. This is
+/// deliberately much tighter than the grave-correlation window: a death at the
+/// next sequential boss must not mark the previous, already-finished fight.
+/// The small tail covers a PlayerDeath notification that arrives a packet or
+/// two after the boss-death event that finalized the fight.
+pub(crate) const DEATH_MATCH_GRACE_MS: i64 = 1_000;
 /// A departure only counts for a fight if it happened no earlier than this before
 /// the fight's start (guards against correlating a much older, unrelated exit).
 const DEPARTURE_GRACE_MS: i64 = 5_000;
@@ -307,6 +316,16 @@ struct Departure {
     time: i64,
 }
 
+/// An authoritative remote death observed from a `PlayerDeath` notification.
+#[derive(Debug, Clone, Copy)]
+struct RemoteDeath {
+    /// When the notification was received (unix ms).
+    time: i64,
+    /// Gravestone object type carried by the notification's `picture_type`.
+    /// 0 when a legacy/text fallback supplied no type.
+    grave_type: i32,
+}
+
 /// A server death broadcast observed for another player, handed to the caller to
 /// persist so a death announced after its fight was written can still be applied.
 #[derive(Debug, Clone)]
@@ -315,6 +334,9 @@ pub struct DeathBroadcast {
     pub player: String,
     /// Who killed them (best-effort context from the broadcast).
     pub killer: String,
+    /// Gravestone object type carried by the death notification, or 0 when the
+    /// announcement carried no type.
+    pub grave_type: i32,
     /// When the broadcast was received (unix ms).
     pub time: i64,
 }
@@ -326,8 +348,12 @@ pub struct DeathBroadcast {
 /// just before a boss dies still shows.
 #[derive(Debug, Clone, Default)]
 struct PetTrack {
-    /// Pet sprite / skin id (StatType::PetType).
+    /// Pet skin id (`StatType::SkinId`, 25); 0 if not reported.
+    pet_skin: i32,
+    /// Pet base type id (`StatType::PetType`, 83); fallback when `pet_skin == 0`.
     pet_type: i32,
+    /// Owner player's `object_id` (`StatType::PetOwnerObjectId`, 114); 0 if absent.
+    owner_id: i32,
     /// Pet ability type ids in slot order (0 = unused).
     pet_abilities: [i32; 3],
     /// player object id -> number of observations this pet was nearest to them.
@@ -373,8 +399,10 @@ struct IdentitySnapshot {
 /// Apply a non-empty identity snapshot onto a participant accumulator (each field
 /// only overwrites when the snapshot carries a resolved value).
 fn apply_identity_snapshot(accum: &mut ParticipantAccum, snap: &IdentitySnapshot) {
-    if snap.name.is_some() {
-        accum.last_name = snap.name.clone();
+    if let Some(name) = snap.name.as_deref() {
+        if accum.last_name.as_deref() != Some(name) {
+            accum.last_name = Some(name.to_string());
+        }
     }
     if snap.object_type != 0 {
         accum.last_object_type = snap.object_type;
@@ -408,6 +436,11 @@ struct TrackedObject {
     /// Per-slot enchant ids (weapon, ability, armor, ring) decoded from the
     /// `UniqueDataString` stat; empty when none/unknown.
     equipment_enchants: [Vec<u16>; 4],
+    /// Live meter value of the ability-slot item (druid sigils), decoded from
+    /// the same `UniqueDataString` stat. `ability_meter_seen` distinguishes a
+    /// real 0 from "this item has no meter / the stat has not arrived".
+    ability_meter: i32,
+    ability_meter_seen: bool,
     /// Attack stat (id 20); relevant for the local player's damage multiplier.
     attack: i32,
     /// AttackBoost stat (id 48). Not part of the damage math (stat 20 already
@@ -470,11 +503,15 @@ struct TrackedObject {
     /// Whether this object is a pet (carries a PetType stat); pets follow their
     /// owner and are associated to a player by proximity.
     is_pet: bool,
-    /// Pet sprite / skin id (StatType::PetType); 0 when not a pet.
+    /// Pet base type id (StatType::PetType); 0 when not a pet.
     pet_type: i32,
+    /// Owner player's `object_id` (StatType::PetOwnerObjectId); 0 when unknown.
+    pet_owner_id: i32,
     /// Pet ability type ids (StatType::Pet{First,Second,Third}AbilityType);
     /// 0 in unused slots.
     pet_abilities: [i32; 3],
+    /// Memoized `is_boss()` result keyed by `(assets_loaded, object_type, max_hp)`.
+    is_boss_cache: Option<(bool, i32, i32, bool)>,
 }
 
 impl Default for TrackedObject {
@@ -489,6 +526,8 @@ impl Default for TrackedObject {
             tex2: 0,
             equipment: [-1; 4],
             equipment_enchants: Default::default(),
+            ability_meter: 0,
+            ability_meter_seen: false,
             attack: 0,
             attack_boost: 0,
             defense: 0,
@@ -513,7 +552,9 @@ impl Default for TrackedObject {
             last_y: 0.0,
             is_pet: false,
             pet_type: 0,
+            pet_owner_id: 0,
             pet_abilities: [0; 3],
+            is_boss_cache: None,
         }
     }
 }
@@ -551,6 +592,21 @@ impl TrackedObject {
     /// which damage dealt is "wasted" and risks his Silence counter.
     fn is_o3_guarding(&self) -> bool {
         self.object_type == O3_BOSS_TYPE && O3_GUARD_ANIM.contains(&self.animation)
+    }
+
+    fn is_boss_cached(&mut self) -> bool {
+        let loaded = get_asset_manager().is_loaded();
+        if let Some((cached_loaded, cached_type, cached_hp, result)) = self.is_boss_cache {
+            if cached_loaded == loaded
+                && cached_type == self.object_type
+                && cached_hp == self.max_hp
+            {
+                return result;
+            }
+        }
+        let result = self.is_boss();
+        self.is_boss_cache = Some((loaded, self.object_type, self.max_hp, result));
+        result
     }
 
     fn is_boss(&self) -> bool {
@@ -621,7 +677,7 @@ impl TrackedObject {
 /// A local shot awaiting its `EnemyHit` confirmation, keyed by bullet id. The
 /// base (pre-defense) damage is rolled at shoot time; defense is applied per hit
 /// against the target's live stats (a piercing bullet may hit several targets).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct PendingShot {
     base_damage: i32,
     armor_piercing: bool,
@@ -634,7 +690,7 @@ struct PendingShot {
     /// and a loot-bonus weapon equipped for the last moments of a fight would
     /// otherwise collect every shot still in the air (the loot swapout then reads
     /// as the main damage weapon).
-    shot_gear: ([i32; 4], [Vec<u16>; 4]),
+    shot_gear: LoadoutKey,
     /// When this shot was fired (epoch millis), used to test membership in a
     /// Lethal Strike window at hit time (hits arrive after the window is known).
     shot_time: i64,
@@ -690,6 +746,14 @@ struct WeaponIdentity {
 }
 
 impl WeaponIdentity {
+    const fn empty() -> Self {
+        Self {
+            item_id: -1,
+            enchants: [0; 4],
+            len: 0,
+        }
+    }
+
     fn new(item_id: i32, enchants: &[u16]) -> Self {
         let mut packed = [0u16; 4];
         let len = enchants.len().min(packed.len());
@@ -707,6 +771,54 @@ impl WeaponIdentity {
 
     fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+/// Fixed-size `Copy` representation of a 4-slot loadout (weapon, ability, armor, ring)
+/// with up to 4 enchant IDs per slot (RotMG's protocol cap). Keeps per-hit
+/// `damage_by_equipment` lookups and `PendingShot` allocation-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LoadoutKey([WeaponIdentity; 4]);
+
+impl Default for LoadoutKey {
+    fn default() -> Self {
+        Self([WeaponIdentity::empty(); 4])
+    }
+}
+
+impl LoadoutKey {
+    fn from_gear(equipment: [i32; 4], enchants: &[Vec<u16>; 4]) -> Self {
+        Self([
+            WeaponIdentity::new(equipment[0], &enchants[0]),
+            WeaponIdentity::new(equipment[1], &enchants[1]),
+            WeaponIdentity::new(equipment[2], &enchants[2]),
+            WeaponIdentity::new(equipment[3], &enchants[3]),
+        ])
+    }
+
+    fn weapon(self) -> WeaponIdentity {
+        self.0[WEAPON_SLOT]
+    }
+
+    fn has_any_item(self) -> bool {
+        self.0.iter().any(|w| w.item_id != -1)
+    }
+
+    fn to_gear(self) -> ([i32; 4], [Vec<u16>; 4]) {
+        (
+            [
+                self.0[0].item_id,
+                self.0[1].item_id,
+                self.0[2].item_id,
+                self.0[3].item_id,
+            ],
+            [
+                self.0[0].as_slice().to_vec(),
+                self.0[1].as_slice().to_vec(),
+                self.0[2].as_slice().to_vec(),
+                self.0[3].as_slice().to_vec(),
+            ],
+        )
     }
 }
 
@@ -751,7 +863,7 @@ struct ParticipantAccum {
     /// worn at the moment of each hit. Used to surface the gear the player did
     /// the most damage with -- and its matching enchants -- rather than whatever
     /// they happened to have equipped when the boss died.
-    damage_by_equipment: HashMap<([i32; 4], [Vec<u16>; 4]), (i64, u64)>,
+    damage_by_equipment: HashMap<LoadoutKey, (i64, u64)>,
     /// Damage + hits fired from a specific firing pattern, keyed by
     /// `(weapon identity, reported projectile id, enchant that supplied it)`.
     /// Always a subset of `damage_by_equipment`, so the weapon row keeps the
@@ -832,6 +944,35 @@ struct LocalAbilityUse {
     /// activation time. `None` when the item declares no such effect, i.e. when a
     /// bulletless packet could not have come from it.
     server_effect_window_ms: Option<i64>,
+    /// Animal form the activation was fired in (`SelfTransform` skin), or
+    /// `None` for the normal ability. Captured at activation time so a volley
+    /// that lands after the form ends stays attributed to the mode it was fired
+    /// in.
+    form_skin: Option<i32>,
+}
+
+/// Live meter and animal-form state of the local player's meter-gated ability
+/// item (a druid sigil). The meter itself is authoritative on the wire (stat
+/// 80's ability-slot segment); the form is identified by the switch ability's
+/// `SelfTransform` skin, and timed by its declared duration.
+#[derive(Debug, Clone)]
+struct SigilState {
+    item_id: i32,
+    max_value: i32,
+    value: i32,
+    /// Last activation of the item (normal ability or switch).
+    last_use_ms: i64,
+    /// The active animal form, if the switch is currently up.
+    form: Option<SigilForm>,
+}
+
+/// One animal-form window opened by a sigil switch.
+#[derive(Debug, Clone)]
+struct SigilForm {
+    skin: i32,
+    ends_ms: i64,
+    /// Whether the animal-form ability was used before the form ended.
+    animal_ability_used: bool,
 }
 
 /// One item in the local player's loadout that declares a summon of the creature
@@ -915,6 +1056,21 @@ fn pick_summon_source(
 fn activation_claims_packet(use_: &LocalAbilityUse, time_ms: i64) -> bool {
     use_.server_effect_window_ms
         .is_some_and(|window| time_ms >= use_.time_ms && time_ms <= use_.time_ms + window)
+}
+
+/// Resolve a shot's reported firing item to the equipped ability it belongs
+/// to. Most ability shots name the ability itself; some name an external
+/// `BulletCreate` container item (Midnight Star's afterimage proc items).
+fn ability_owner(ability_item: i32, fired_item: i32) -> Option<i32> {
+    if ability_item < 0 || fired_item < 0 {
+        return None;
+    }
+    if ability_item == fired_item {
+        return Some(ability_item);
+    }
+    get_asset_manager()
+        .is_bullet_create_child(ability_item, fired_item)
+        .then_some(ability_item)
 }
 
 /// What produced one bulletless `DamagePacket` the server credited to the local
@@ -1461,6 +1617,10 @@ pub struct CombatTracker {
     /// on map change. A local weapon shot fired within a window gets the LS
     /// bonus + 2 side procs attributed at hit time.
     lethal_strike_windows: VecDeque<(i64, i64)>,
+    /// Live meter and animal-form state for the local player's meter-gated
+    /// ability item (a druid sigil). Cleared when the item leaves the slot, on
+    /// map change and on disconnect.
+    sigil_state: Option<SigilState>,
     /// Summon entity id -> its summoner (owning player) id, learned from
     /// `ServerPlayerShoot`. Covers both local and remote summons; used to
     /// redirect remote summon `DamagePacket`s to the owning player.
@@ -1478,6 +1638,10 @@ pub struct CombatTracker {
     /// packet. Kept disjoint from `pending_shots` (newest registration owns an
     /// id). Cleared on map change.
     pending_server_shots: HashMap<i16, (i32, bool, i32)>,
+    /// Lethal Strike snapshot for the local player's server-fired bullets, keyed
+    /// by bullet id. Parallel to `pending_server_shots` (same ids, same
+    /// lifetime); it is kept separate so the packet damage tuple stays small.
+    pending_server_ls: HashMap<i16, (LethalStrikeParams, i32)>,
     /// Object ids of every player-class object seen in the current map instance.
     /// Used at finalize to prove a fight was effectively solo (no *other* player
     /// present) before crediting unattributed boss-HP loss to the local player.
@@ -1497,24 +1661,24 @@ pub struct CombatTracker {
     /// Opaque run id for the current map instance (see `CompletedFight`). Minted
     /// on map change; stamped onto member fights of a curated encounter.
     current_run_id: Option<String>,
-    /// Gravestones observed spawning this run, newest last. Correlated with a
-    /// participant's departure position/time to detect deaths.
+    /// Gravestones observed spawning this run, newest last. Used only to fill in
+    /// a missing grave type after a death notification confirms the death; a
+    /// grave on its own never proves one.
     recent_graves: VecDeque<GraveSpawn>,
     /// Last-seen position/time of participants whose object left an active fight,
-    /// keyed by object id. Resolved at finalize into Died (grave nearby) or
-    /// Nexused (no grave).
+    /// keyed by object id. Resolved at finalize into Nexused unless a PlayerDeath
+    /// notification also confirms them dead.
     departures: HashMap<i32, Departure>,
     /// Authoritative local-player death from `CharacterDied`
     /// (char_id, gravestone_type, time). Overrides presence at finalize because
     /// the local object is still in `objects` when a map-change finalize runs.
     pending_local_grave: Option<(i32, i32, i64)>,
-    /// Authoritative remote-player deaths parsed from the server death-broadcast
-    /// text ("<name> died at level N, killed by <killer>"). Keyed by the
-    /// lowercased player name -> death time. This is the reliable death signal
-    /// (position-based grave correlation mis-assigns graves when several players
-    /// die in a tight cluster), so it overrides a Nexused verdict at finalize.
-    /// Cleared on map change / disconnect like the other correlation buffers.
-    remote_deaths: HashMap<String, i64>,
+    /// Authoritative remote-player deaths parsed from the server `PlayerDeath`
+    /// notification (`s.death`). Keyed by the lowercased player name. This is
+    /// the only remote death signal: position-based grave correlation supplies
+    /// a fallback sprite only after a death is confirmed, never the status
+    /// itself. Cleared on map change / disconnect like the other run buffers.
+    remote_deaths: HashMap<String, RemoteDeath>,
     /// Death broadcasts observed since the last drain, for the caller to persist.
     /// Never cleared on map change: the caller persists them and the persisted row
     /// is what lets a death announced after its fight was written be applied.
@@ -1641,6 +1805,14 @@ pub struct CombatTracker {
     /// each of the run's bosses is labelled from its own evidence. Reset on map
     /// change.
     shatters_hm_named: HashSet<i32>,
+    /// Currently spawned player-class object positions `(x, y)` (kept in sync
+    /// with `objects` on spawn, status update, type reuse, removal, map change,
+    /// and disconnect) so pet proximity voting scans a compact L1-resident map
+    /// with zero secondary `objects.get()` lookups.
+    active_player_pos: HashMap<i32, (f32, f32)>,
+    /// Cached activation-spawned summon creature IDs for the local player's
+    /// equipment: `(assets_loaded, equipment, creature_types)`.
+    cached_summon_loadout: Option<(bool, [i32; 4], Vec<i32>)>,
 }
 
 impl Default for CombatTracker {
@@ -1677,9 +1849,11 @@ impl CombatTracker {
             pending_shots: HashMap::new(),
             last_shot_trigger: None,
             lethal_strike_windows: VecDeque::new(),
+            sigil_state: None,
             summon_owners: HashMap::new(),
             pending_summon_shots: HashMap::new(),
             pending_server_shots: HashMap::new(),
+            pending_server_ls: HashMap::new(),
             seen_player_ids: std::collections::HashSet::new(),
             pending_enemy_shots: HashMap::new(),
             session_nonce: rand::random(),
@@ -1720,6 +1894,8 @@ impl CombatTracker {
             shatters_hm_late: false,
             shatters_bridge_engaged: false,
             shatters_hm_named: HashSet::new(),
+            active_player_pos: HashMap::new(),
+            cached_summon_loadout: None,
         }
     }
 
@@ -1958,6 +2134,7 @@ impl CombatTracker {
         self.objects.clear();
         self.fights.clear();
         self.aux_instances.clear();
+        self.sigil_state = None;
         // Re-seed the damage RNG for the new instance and re-enable self-damage.
         self.rng = Rng::new(map_seed);
         self.rng_seeded = true;
@@ -1970,6 +2147,7 @@ impl CombatTracker {
         self.object_removals.clear();
         self.pending_summon_shots.clear();
         self.pending_server_shots.clear();
+        self.pending_server_ls.clear();
         self.seen_player_ids.clear();
         self.pending_enemy_shots.clear();
         self.recent_graves.clear();
@@ -1995,6 +2173,8 @@ impl CombatTracker {
         self.shatters_hm_late = false;
         self.shatters_bridge_engaged = false;
         self.shatters_hm_named.clear();
+        self.active_player_pos.clear();
+        self.cached_summon_loadout = None;
         finished
     }
 
@@ -2008,6 +2188,7 @@ impl CombatTracker {
         self.objects.clear();
         self.fights.clear();
         self.aux_instances.clear();
+        self.sigil_state = None;
         // Leaving the world clears the current dungeon; the next map change stamps
         // a fresh entry time if it loads a dungeon.
         self.dungeon_entered_at = None;
@@ -2022,6 +2203,7 @@ impl CombatTracker {
         self.object_removals.clear();
         self.pending_summon_shots.clear();
         self.pending_server_shots.clear();
+        self.pending_server_ls.clear();
         self.seen_player_ids.clear();
         self.pending_enemy_shots.clear();
         // A different character may log in next; identity is re-set on CreateSuccess.
@@ -2047,6 +2229,8 @@ impl CombatTracker {
         self.shatters_hm_late = false;
         self.shatters_bridge_engaged = false;
         self.shatters_hm_named.clear();
+        self.active_player_pos.clear();
+        self.cached_summon_loadout = None;
         finished
     }
 
@@ -2080,7 +2264,8 @@ impl CombatTracker {
                 }
             }
         }
-        // Buffer gravestone spawns for death correlation at finalize.
+        // Buffer gravestone spawns as a fallback grave type after a death
+        // notification confirms the participant.
         if get_asset_manager().is_gravestone(object_type) {
             self.recent_graves.push_back(GraveSpawn {
                 grave_type: object_type,
@@ -2099,10 +2284,15 @@ impl CombatTracker {
         // teammate who later despawns still counts as "another player present".
         if class_ids::is_player_class(object_type) {
             self.seen_player_ids.insert(object_id);
+            self.active_player_pos
+                .insert(object_id, (status.pos.x, status.pos.y));
+        } else {
+            self.active_player_pos.remove(&object_id);
         }
         // Reset pet state: a recycled object ID must not inherit a prior pet.
         entry.is_pet = false;
         entry.pet_type = 0;
+        entry.pet_owner_id = 0;
         entry.pet_abilities = [0; 3];
         self.pet_tracks.remove(&object_id);
         apply_stats(entry, status, time_ms);
@@ -2199,17 +2389,32 @@ impl CombatTracker {
         if object_id == self.local_object_id {
             return;
         }
-        let declared = self
-            .activation_spawned_summons_of_local_loadout()
-            .into_iter()
-            .any(|(creature, _)| creature == object_type);
-        if !declared {
-            return;
-        }
         let Some(local) = self.objects.get(&self.local_object_id) else {
             return;
         };
-        let (dx, dy) = (x - local.last_x, y - local.last_y);
+        let local_equipment = local.equipment;
+        let (lx, ly) = (local.last_x, local.last_y);
+        let assets_loaded = get_asset_manager().is_loaded();
+        let needs_rebuild = match &self.cached_summon_loadout {
+            Some((loaded, eq, _)) => *loaded != assets_loaded || *eq != local_equipment,
+            None => true,
+        };
+        if needs_rebuild {
+            let creatures: Vec<i32> = self
+                .activation_spawned_summons_of_local_loadout()
+                .into_iter()
+                .map(|(creature, _)| creature)
+                .collect();
+            self.cached_summon_loadout = Some((assets_loaded, local_equipment, creatures));
+        }
+        let declared = self
+            .cached_summon_loadout
+            .as_ref()
+            .is_some_and(|(_, _, creatures)| creatures.contains(&object_type));
+        if !declared {
+            return;
+        }
+        let (dx, dy) = (x - lx, y - ly);
         if dx * dx + dy * dy > PET_ASSOC_MAX_DIST * PET_ASSOC_MAX_DIST {
             return;
         }
@@ -2337,7 +2542,7 @@ impl CombatTracker {
         } else {
             0
         };
-        let (new_hp, obj_type, obj_max_hp, previous_hp, previous_max_hp) = {
+        let (new_hp, obj_type, obj_max_hp, previous_hp, previous_max_hp, is_pet) = {
             let entry = self.objects.entry(object_id).or_default();
             let previous_hp = entry.hp as i64;
             let previous_max_hp = entry.max_hp;
@@ -2348,6 +2553,7 @@ impl CombatTracker {
                 entry.max_hp,
                 previous_hp,
                 previous_max_hp,
+                entry.is_pet,
             )
         };
         // Diff the local player's boost-relevant stats against the snapshot taken
@@ -2356,6 +2562,9 @@ impl CombatTracker {
             if let Some(after) = self.objects.get(&object_id).map(BoostSnapshot::of) {
                 self.note_local_stat_changes(&before, &after, time_ms);
             }
+        }
+        if object_id == self.local_object_id && self.local_object_id != 0 {
+            self.note_sigil_state(time_ms);
         }
         if self.fights.contains_key(&object_id) {
             let vulnerable_before = old_boss_condition & COND_INVULNERABLE == 0;
@@ -2386,13 +2595,11 @@ impl CombatTracker {
                 self.open_lethal_strike_window(time_ms);
             }
         }
+        if let Some(pos) = self.active_player_pos.get_mut(&object_id) {
+            *pos = (status.pos.x, status.pos.y);
+        }
         // A pet's per-tick position feeds owner-proximity voting.
-        if self
-            .objects
-            .get(&object_id)
-            .map(|o| o.is_pet)
-            .unwrap_or(false)
-        {
+        if is_pet {
             self.record_pet_observation(object_id);
         }
         // A tracked summoned creature keeps its last-seen position and time, which
@@ -2572,7 +2779,7 @@ impl CombatTracker {
         if let Some(name) = speaker {
             if let Some(boss_type) = crate::assets::shatters_hm_named_boss(name) {
                 if self.shatters_hm_named.insert(boss_type) {
-                    tracing::info!("[SHATTERS_HM] {name} speaks: that boss is hard mode");
+                    tracing::debug!("[COMBAT] Shatters HM: {name} speaks (boss is hard mode)");
                 }
             }
         }
@@ -2582,7 +2789,7 @@ impl CombatTracker {
         // inferred from these latches when his fight ends.
         if let Some(boss) = crate::assets::spectral_hm_taunt_boss(text) {
             if self.spectral_hm_bosses.insert(boss) {
-                tracing::info!("[SPECTRAL_HM] hard mode: {boss} cleared its objectives");
+                tracing::debug!("[COMBAT] Spectral HM: {boss} cleared its objectives");
             }
             return Vec::new();
         }
@@ -2633,7 +2840,9 @@ impl CombatTracker {
             .get(&target_id)
             .is_some_and(|o| o.object_type == crate::assets::MV_CHALLENGE_GATE_TYPE);
         if is_gate {
-            tracing::info!("[MV] Challenge Gate attacked by the local player: run is petless");
+            tracing::debug!(
+                "[COMBAT] MV Challenge Gate attacked by the local player: run is petless"
+            );
             self.mv_petless = true;
         }
     }
@@ -2722,8 +2931,8 @@ impl CombatTracker {
         // it, and the Sentinel stays regular. This is the accepted gap -- an Idol
         // killed out of view reads the same way.
         if self.shatters_bridge_engaged {
-            tracing::info!(
-                "[SHATTERS_HM] Stone Idol at {hp}/{max_hp} HP read after the bridge \
+            tracing::debug!(
+                "[COMBAT] Shatters HM: Stone Idol at {hp}/{max_hp} HP read after the bridge \
                  fight started: not proof of hard mode for the bridge"
             );
             return;
@@ -2744,7 +2953,7 @@ impl CombatTracker {
     /// diagnosed from the log.
     fn confirm_shatters_hm_bridge(&mut self, evidence: &str) {
         if !self.shatters_hm_bridge {
-            tracing::info!("[SHATTERS_HM] hard mode at the bridge stage: {evidence}");
+            tracing::debug!("[COMBAT] Shatters HM bridge stage: {evidence}");
             self.shatters_hm_bridge = true;
         }
     }
@@ -2753,7 +2962,7 @@ impl CombatTracker {
     /// the same logging as [`Self::confirm_shatters_hm_bridge`].
     fn confirm_shatters_hm_late(&mut self, evidence: &str) {
         if !self.shatters_hm_late {
-            tracing::info!("[SHATTERS_HM] hard mode at the late stage: {evidence}");
+            tracing::debug!("[COMBAT] Shatters HM late stage: {evidence}");
             self.shatters_hm_late = true;
         }
     }
@@ -2865,6 +3074,7 @@ impl CombatTracker {
         self.local_summons.remove(&object_id);
         self.pending_summon_shots
             .retain(|&(owner, _), _| owner != object_id);
+        self.active_player_pos.remove(&object_id);
         let last = self.objects.remove(&object_id);
         // Remember what left the world, when it is the kind of object that damages the
         // boss *for* the player (see [`is_boss_damaging_mechanic`]). Everything else is
@@ -2900,10 +3110,10 @@ impl CombatTracker {
         // [`Self::note_shatters_hm_unlock_object`]).
         // The Source needs no removal handling either: it only ever exists in
         // hard mode, so having it in view latched the route already.
-        // Record a participant departure for death/nexus detection:
-        // an object that is currently an attacker in some active fight is leaving
-        // view. Snapshot its last-seen position BEFORE it is dropped so a
-        // gravestone that spawns at that tile can be correlated at finalize.
+        // Record a participant departure for nexus detection: an object that is
+        // currently an attacker in some active fight is leaving view. Snapshot
+        // its last-seen position BEFORE it is dropped so a confirmed death can
+        // use a gravestone that spawned at that tile as its fallback type.
         if let Some(obj) = &last {
             if self.is_active_attacker(object_id) {
                 self.departures.insert(
@@ -2919,7 +3129,6 @@ impl CombatTracker {
         }
         let mut fight = self.fights.remove(&object_id)?;
         // Fold the final observed HP into the minimum before deciding.
-        let last_hp = last.as_ref().map(|obj| obj.hp as i64);
         if let Some(obj) = &last {
             fight.min_hp_seen = fight.min_hp_seen.min(obj.hp as i64);
         }
@@ -2954,43 +3163,6 @@ impl CombatTracker {
             if start_hp > 0 && total_damage * 10 >= start_hp * 9 {
                 fight.killed = true;
             }
-        }
-        // TEMP DIAGNOSTIC: self-destruct bosses (e.g. Kogbold
-        // Expedition Engine) can be misrecorded as Escaped in large groups where
-        // local-only tracked damage never reaches the 90% threshold. Log the raw
-        // signals from every self-destruct removal so a reliable death signal can
-        // be identified. Remove once a fix is in place.
-        if get_asset_manager().is_self_destruct_boss(fight.boss_object_type) {
-            let start_hp = fight.boss_start_hp as i64;
-            let total_damage: i64 = fight.attackers.values().map(|a| a.damage).sum();
-            let dmg_frac = if start_hp > 0 {
-                total_damage as f64 / start_hp as f64
-            } else {
-                0.0
-            };
-            let min_hp_frac = if max_hp > 0 {
-                fight.min_hp_seen as f64 / max_hp as f64
-            } else {
-                0.0
-            };
-            tracing::warn!(
-                "[KOGBOLD-DIAG] type={} id={} killed={} start_hp={} max_hp={} \
-                 min_hp_seen={} min_hp_frac={:.3} last_hp={:?} tracked_dmg={} \
-                 dmg_frac={:.3} attackers={} reached_zero={} dipped_lethal={}",
-                fight.boss_object_type,
-                fight.boss_object_id,
-                fight.killed,
-                start_hp,
-                max_hp,
-                fight.min_hp_seen,
-                min_hp_frac,
-                last_hp,
-                total_damage,
-                dmg_frac,
-                fight.attackers.len(),
-                reached_zero,
-                dipped_lethal,
-            );
         }
         self.suspend_or_finalize(fight, time_ms)
     }
@@ -3118,21 +3290,6 @@ impl CombatTracker {
             .get(&target_id)
             .map(|o| o.is_o3_guarding())
             .unwrap_or(false);
-        let (name, object_type, equipment, enchants, skin_id, tex1, tex2) = self
-            .objects
-            .get(&attacker_id)
-            .map(|o| {
-                (
-                    o.name.clone(),
-                    o.object_type,
-                    o.equipment,
-                    o.equipment_enchants.clone(),
-                    o.skin_id,
-                    o.tex1,
-                    o.tex2,
-                )
-            })
-            .unwrap_or((None, 0, [-1; 4], Default::default(), 0, 0, 0));
         // Boss uptime also accrues from other players' damage, so a fight the
         // local player is only watching still records a meaningful denominator.
         let vulnerable = if is_boss {
@@ -3151,8 +3308,11 @@ impl CombatTracker {
                 .map(|f| f.destination)
                 .expect("fight ensured"),
         };
+        if let Some(aux) = aux {
+            self.ensure_aux_fight(aux, time_ms);
+        }
         let fight = match aux {
-            Some(aux) => self.ensure_aux_fight(aux, time_ms),
+            Some(aux) => self.aux_fights.get_mut(aux.category).expect("aux ensured"),
             None => self.fights.get_mut(&target_id).expect("fight ensured"),
         };
         fight.account_uptime(time_ms, vulnerable);
@@ -3168,21 +3328,28 @@ impl CombatTracker {
             accum.guarded_hits += 1;
         }
         accum.is_local = is_local;
-        if name.is_some() {
-            accum.last_name = name;
-        }
-        if object_type != 0 {
-            accum.last_object_type = object_type;
-        }
-        if skin_id != 0 {
-            accum.last_skin_id = skin_id;
-        }
-        if tex1 != 0 {
-            accum.last_tex1 = tex1;
-        }
-        if tex2 != 0 {
-            accum.last_tex2 = tex2;
-        }
+        let loadout = if let Some(o) = self.objects.get(&attacker_id) {
+            if let Some(name) = o.name.as_deref() {
+                if accum.last_name.as_deref() != Some(name) {
+                    accum.last_name = Some(name.to_string());
+                }
+            }
+            if o.object_type != 0 {
+                accum.last_object_type = o.object_type;
+            }
+            if o.skin_id != 0 {
+                accum.last_skin_id = o.skin_id;
+            }
+            if o.tex1 != 0 {
+                accum.last_tex1 = o.tex1;
+            }
+            if o.tex2 != 0 {
+                accum.last_tex2 = o.tex2;
+            }
+            LoadoutKey::from_gear(o.equipment, &o.equipment_enchants)
+        } else {
+            LoadoutKey::default()
+        };
         if is_local {
             // A local damage packet is the server reporting damage it attributes to
             // the local player -- the only local damage that is packet-borne, since
@@ -3200,10 +3367,7 @@ impl CombatTracker {
                 removal: self.object_removal_near(target_id, time_ms),
             });
         } else {
-            let bucket = accum
-                .damage_by_equipment
-                .entry((equipment, enchants))
-                .or_default();
+            let bucket = accum.damage_by_equipment.entry(loadout).or_default();
             bucket.0 += amount;
             bucket.1 += 1;
         }
@@ -3350,13 +3514,64 @@ impl CombatTracker {
     /// damage-reduction window. Non-shield activations are ignored.
     /// `UseItem` is an outgoing packet, so it only ever reflects the local
     /// player.
-    pub fn on_use_item(&mut self, item_id: i32, _x: f32, _y: f32, time_ms: i64) {
+    pub fn on_use_item(
+        &mut self,
+        item_id: i32,
+        _x: f32,
+        _y: f32,
+        use_item_flag: i32,
+        time_ms: i64,
+    ) {
         if self.local_object_id == 0 || item_id < 0 {
             return;
         }
         if let Some(pct) = get_asset_manager().shield_reduction_pct(item_id) {
             self.shield_dr_until = time_ms + SHIELD_ACTIVE_MS;
             self.shield_dr_pct = pct;
+        }
+        // Meter-gated item (a sigil): a use while the animal form is up is the
+        // form's own ability (flag 1); otherwise it is the normal ability,
+        // whose declared on-use fill is applied here for immediate feedback.
+        // The wire's meter stat stays authoritative and overwrites this.
+        if let Some(effects) = get_asset_manager().ability_effects(item_id) {
+            if effects.has_meter() {
+                if self.sigil_state.as_ref().map(|s| s.item_id) != Some(item_id) {
+                    if let Some(def) = effects.meter().copied() {
+                        let (value, seen) = self
+                            .objects
+                            .get(&self.local_object_id)
+                            .map(|o| (o.ability_meter, o.ability_meter_seen))
+                            .unwrap_or((def.start_value as i32, false));
+                        self.sigil_state = Some(SigilState {
+                            item_id,
+                            max_value: def.max_value as i32,
+                            value: if seen { value } else { def.start_value as i32 },
+                            last_use_ms: 0,
+                            form: None,
+                        });
+                    }
+                }
+                if let Some(st) = self.sigil_state.as_mut().filter(|s| s.item_id == item_id) {
+                    st.last_use_ms = time_ms;
+                    match st.form.as_mut() {
+                        Some(form) if use_item_flag != 0 => {
+                            form.animal_ability_used = true;
+                        }
+                        Some(_) => {}
+                        None => {
+                            let fill: f32 = effects
+                                .fills
+                                .iter()
+                                .filter(|f| {
+                                    f.trigger == crate::assets::MeterFillTrigger::AbilityUse
+                                })
+                                .map(|f| f.amount_worn())
+                                .sum();
+                            st.value = (st.value + fill as i32).clamp(0, st.max_value.max(0));
+                        }
+                    }
+                }
+            }
         }
         // Two facts are all the performance sections need from a use: what the
         // local player used, and when. The item is remembered as the proposed
@@ -3369,12 +3584,29 @@ impl CombatTracker {
             .filter(|o| o.equipment[ABILITY_SLOT] == item_id)
             .map(|o| o.equipment_enchants[ABILITY_SLOT].clone());
         if let Some(enchants) = ability_enchants {
+            // Capture the mode at activation time: a volley fired in the form
+            // stays transformed even if it lands after the form ends. Flag 1 is
+            // the form's own ability, so fall back to the switch skin when the
+            // skin update has not arrived yet.
+            let form_skin = self
+                .sigil_state
+                .as_ref()
+                .filter(|s| s.item_id == item_id)
+                .and_then(|s| s.form.as_ref().map(|f| f.skin))
+                .or_else(|| {
+                    (use_item_flag != 0)
+                        .then(|| get_asset_manager().ability_effects(item_id))
+                        .flatten()
+                        .and_then(|e| e.switch)
+                        .and_then(|s| s.transform_skin)
+                });
             self.local_ability_uses.push_back(LocalAbilityUse {
                 time_ms,
                 item_id,
                 enchants,
                 server_effect_window_ms: get_asset_manager()
                     .server_applied_damage_window_ms(item_id),
+                form_skin,
             });
             self.trim_local_event_logs();
         }
@@ -3404,6 +3636,166 @@ impl CombatTracker {
             });
         }
         self.trim_local_event_logs();
+    }
+
+    /// Record the live meter and animal-form state of the local player's
+    /// meter-gated ability item (a druid sigil) from the stats just applied.
+    ///
+    /// The meter is authoritative on the wire (the ability slot's segment of
+    /// `UniqueDataString`). The animal form is identified by the switch
+    /// ability's `SelfTransform` skin -- the server sends it in the same update
+    /// that drops the meter to 0 -- and timed by the switch's declared
+    /// duration. Using the skin (rather than only the meter drop) also catches
+    /// a form that begins before any meter sample has been seen.
+    fn note_sigil_state(&mut self, time_ms: i64) {
+        if self.local_object_id == 0 {
+            return;
+        }
+        let Some((item_id, meter, meter_seen, skin)) =
+            self.objects.get(&self.local_object_id).map(|o| {
+                (
+                    o.equipment[ABILITY_SLOT],
+                    o.ability_meter,
+                    o.ability_meter_seen,
+                    o.skin_id,
+                )
+            })
+        else {
+            return;
+        };
+        let Some(effects) = get_asset_manager().ability_effects(item_id) else {
+            self.sigil_state = None;
+            return;
+        };
+        let Some(def) = effects.meter().copied() else {
+            self.sigil_state = None;
+            return;
+        };
+        if self.sigil_state.as_ref().map(|s| s.item_id) != Some(item_id) {
+            self.sigil_state = Some(SigilState {
+                item_id,
+                max_value: def.max_value as i32,
+                value: if meter_seen {
+                    meter
+                } else {
+                    def.start_value as i32
+                },
+                last_use_ms: 0,
+                form: None,
+            });
+        }
+        let switch = effects.switch.as_ref();
+        let form_skin = switch.and_then(|s| s.transform_skin);
+        let switch_duration_ms = effects.switch_duration_ms().unwrap_or(0);
+        let lethal_strike_duration_ms = switch
+            .and_then(|s| s.lethal_strike)
+            .map(|ls| (ls.duration.max(0.0) * 1000.0) as i64)
+            .unwrap_or(0);
+        let mut open_ls_ms: Option<i64> = None;
+        if let Some(st) = self.sigil_state.as_mut() {
+            let previous_value = st.value;
+            if meter_seen {
+                st.value = meter.clamp(0, st.max_value.max(0));
+            }
+            // The switch spends a full meter. Requiring that drop (rather than
+            // the skin alone) keeps a player who merely wears the same skin as
+            // the form from being read as transformed.
+            let meter_spent =
+                meter_seen && st.max_value > 0 && previous_value >= st.max_value && st.value <= 0;
+            // Start: the transform skin is the form's identity.
+            if st.form.is_none() && meter_spent {
+                if let Some(skin_id) = form_skin.filter(|&s| s == skin) {
+                    st.form = Some(SigilForm {
+                        skin: skin_id,
+                        ends_ms: time_ms + switch_duration_ms,
+                        animal_ability_used: false,
+                    });
+                    if lethal_strike_duration_ms > 0 {
+                        open_ls_ms = Some(lethal_strike_duration_ms);
+                    }
+                }
+            }
+            // End: the skin left the form, or the declared duration elapsed.
+            // The duration matters when a revert is missed (no status update
+            // while out of view); the skin check covers an early end.
+            if let Some((form_skin, ends_ms)) = st.form.as_ref().map(|f| (f.skin, f.ends_ms)) {
+                let skin_left = skin != 0 && skin != form_skin;
+                if skin_left || time_ms >= ends_ms {
+                    st.form = None;
+                }
+            }
+        }
+        if let Some(duration_ms) = open_ls_ms {
+            self.open_lethal_strike_window_for(time_ms, duration_ms);
+        }
+    }
+
+    /// Price one landed hit from a meter-gated ability item when no shoot packet
+    /// explains it (see the fallback in `on_local_hit`).
+    ///
+    /// The hit carries no projectile variant, so the burst with the most
+    /// projectiles -- the main volley -- is used, at the midpoint of its
+    /// declared damage. The mode comes from the owning ability activation's
+    /// captured form, so a volley fired in animal form still prices as
+    /// transformed after the skin reverts. Only a hit inside the active form or
+    /// within the activation's attribution window is claimed, so an unrelated
+    /// unresolved hit is not silently rewritten.
+    fn sigil_hit_damage(
+        &self,
+        defense: i32,
+        cond0: i32,
+        cond1: i32,
+        time_ms: i64,
+    ) -> Option<(i32, i32)> {
+        let local = self.objects.get(&self.local_object_id)?;
+        let item = local.equipment[ABILITY_SLOT];
+        let effects = get_asset_manager().ability_effects(item)?;
+        if !effects.has_meter() {
+            return None;
+        }
+        let state = self.sigil_state.as_ref().filter(|s| s.item_id == item)?;
+        let in_form = self
+            .local_ability_uses
+            .iter()
+            .rev()
+            .find(|u| {
+                u.item_id == item
+                    && u.time_ms <= time_ms
+                    && time_ms - u.time_ms <= ABILITY_ATTRIBUTION_WINDOW_MS
+            })
+            .map(|u| u.form_skin.is_some())
+            .unwrap_or(state.form.is_some());
+        if !in_form && time_ms.saturating_sub(state.last_use_ms) > ABILITY_ATTRIBUTION_WINDOW_MS {
+            return None;
+        }
+        let bursts = if in_form {
+            effects
+                .switch
+                .as_ref()
+                .map(|s| s.bursts.as_slice())
+                .unwrap_or(&[])
+        } else {
+            effects.normal_bursts.as_slice()
+        };
+        let burst = bursts.iter().max_by_key(|b| {
+            let stat = b
+                .scaling_stat
+                .and_then(|s| local.effective_scaling_stat(s))
+                .unwrap_or(0);
+            b.shots_for(stat)
+        })?;
+        let stat = burst
+            .scaling_stat
+            .and_then(|s| local.effective_scaling_stat(s))
+            .unwrap_or(0);
+        let base = (burst.min_for(stat) + burst.max_for(stat)) / 2;
+        if base <= 0 {
+            return None;
+        }
+        Some((
+            damage::damage_with_defense(base, burst.armor_piercing, defense, cond0, cond1),
+            item,
+        ))
     }
 
     /// Record the live character's Blood Ritual, Crucible and pet as they stand
@@ -3525,6 +3917,9 @@ impl CombatTracker {
         };
         if !o.is_pet || o.pet_type == 0 {
             return false;
+        }
+        if o.pet_owner_id > 0 {
+            return o.pet_owner_id == self.local_object_id;
         }
         let mine = self.local_snapshot.pet_type;
         if mine != 0 {
@@ -3805,6 +4200,7 @@ impl CombatTracker {
                 window_ms: (until - use_.time_ms).max(0),
                 damage: credited[i].0,
                 hits: credited[i].1,
+                form_skin: use_.form_skin,
             });
         }
         out
@@ -3938,6 +4334,7 @@ impl CombatTracker {
         // the same id (newest registration owns an id). Done before the guards so
         // the maps stay disjoint even when self-damage is disabled for this map.
         self.pending_server_shots.remove(&bullet_id);
+        self.pending_server_ls.remove(&bullet_id);
         // On-shoot procs (an "OnShoot Attack Boost IV" enchantment, say) apply with
         // the shot that fired them, so the moment of the last shot is what tells a
         // proc from an ally's buff landing at the same time.
@@ -4006,17 +4403,26 @@ impl CombatTracker {
         // through here. Detecting it up front keeps the ability's damage out of
         // the weapon breakdown, which would otherwise read as a weapon row named
         // after the ability.
-        let ability_item = if weapon_id >= 0 && weapon_id == local_equipment[ABILITY_SLOT] {
-            Some(weapon_id)
+        let ability_item = if weapon_id >= 0
+            && !(weapon_id == local_equipment[WEAPON_SLOT]
+                && weapon_id != local_equipment[ABILITY_SLOT])
+        {
+            ability_owner(local_equipment[ABILITY_SLOT], weapon_id)
         } else {
             None
         };
         // A weapon shot can benefit from the weapon's Lethal Strike cloak; an
         // ability's own shot cannot, and its bonus would otherwise be invented.
-        let lethal_strike = if ability_item.is_some() {
+        // The exception is a meter-gated ability that grants Lethal Strike to
+        // *all* shots (Sharktooth Sigil's shark form): then its own volley is
+        // empowered too, with the switch's own duration.
+        let ability_grants_ls = ability_item
+            .and_then(|id| get_asset_manager().lethal_strike_params(id))
+            .is_some();
+        let lethal_strike = if ability_item.is_some() && !ability_grants_ls {
             None
         } else {
-            self.lethal_strike_snapshot()
+            self.lethal_strike_snapshot(Some(time_ms))
         };
         let ls_cloak = if lethal_strike.is_some() {
             local_equipment[ABILITY_SLOT]
@@ -4111,17 +4517,16 @@ impl CombatTracker {
             damage::roll_base_damage(&mut self.rng, min, max, min_mult, max_mult, slot, &atk);
         // The gear this shot is credited to, snapshotted now: the hit may arrive
         // after a swap (see `PendingShot::shot_gear`).
-        let mut shot_gear = (local_equipment, local_enchants);
+        let mut shot_gear = LoadoutKey::from_gear(local_equipment, &local_enchants);
         if ability_item.is_some() {
             // The firing item is the ability, not a weapon, so the weapon slot
             // keeps the gear actually worn: overwriting it here is what turned an
             // ability's shots into a weapon row named after the ability.
-        } else if shot_gear.0[WEAPON_SLOT] != weapon_id {
+        } else if shot_gear.0[WEAPON_SLOT].item_id != weapon_id {
             // The equipment snapshot lags the swap (same condition the damage-roll
             // guard above covers): trust the packet's weapon and drop the stale
             // weapon enchants rather than pair one weapon with another's.
-            shot_gear.0[WEAPON_SLOT] = weapon_id;
-            shot_gear.1[WEAPON_SLOT].clear();
+            shot_gear.0[WEAPON_SLOT] = WeaponIdentity::new(weapon_id, &[]);
         }
         self.pending_shots.insert(
             bullet_id,
@@ -4185,17 +4590,47 @@ impl CombatTracker {
         None
     }
 
+    /// The equipped ability item that owns `fired_item`: the ability itself or
+    /// one of the external `BulletCreate` containers it creates.
+    fn ability_item_for_shot(&self, fired_item: i32) -> Option<i32> {
+        let local = self.objects.get(&self.local_object_id)?;
+        ability_owner(local.equipment[ABILITY_SLOT], fired_item)
+    }
+
     /// Snapshot the local player's Lethal Strike state at shoot time: the
     /// equipped cloak's params + effective WIS. `None` unless the ability slot
     /// holds a cloak that grants Lethal Strike and a base Wisdom stat has been
     /// observed (so non-rogues and unknown-WIS shots are unaffected).
-    fn lethal_strike_snapshot(&self) -> Option<(LethalStrikeParams, i32)> {
+    fn lethal_strike_snapshot(&self, now: Option<i64>) -> Option<(LethalStrikeParams, i32)> {
         let local = self.objects.get(&self.local_object_id)?;
         let cloak = local.equipment[ABILITY_SLOT];
         if cloak < 0 {
             return None;
         }
         let params = get_asset_manager().lethal_strike_params(cloak)?;
+        if params.on_shoot {
+            // The server does not always send Stasis Immune back to the owner,
+            // so the condition bit can be clear even while the cloak is held.
+            // Accept either the condition (when it is observable) or a recent
+            // cloak activation; without one of those, a normal weapon shot must
+            // not be empowered.
+            if let Some(now) = now {
+                let condition_active = params.required_condition_bit != 0
+                    && local.condition & params.required_condition_bit != 0;
+                let recently_used = self.local_ability_uses.iter().any(|u| {
+                    u.item_id == cloak
+                        && now >= u.time_ms
+                        && now - u.time_ms <= ON_SHOOT_LS_WINDOW_MS
+                });
+                if !condition_active && !recently_used {
+                    return None;
+                }
+            }
+        } else if params.required_condition_bit != 0
+            && local.condition & params.required_condition_bit == 0
+        {
+            return None;
+        }
         let stat_val = local.effective_scaling_stat(params.scaling_stat)?;
         Some((params, stat_val))
     }
@@ -4211,8 +4646,15 @@ impl CombatTracker {
     /// a small guard so the shot that canceled sneak is still credited. Keeps the
     /// window list small and prunes stale entries.
     fn open_lethal_strike_window(&mut self, time_ms: i64) {
+        self.open_lethal_strike_window_for(time_ms, LETHAL_STRIKE_WINDOW_MS);
+    }
+
+    /// Open a Lethal Strike window of the caller's own duration (a sigil's
+    /// `OnSwitchAbilityActivate` declares its form's duration rather than the
+    /// cloak's fixed 2.4s sneak window).
+    fn open_lethal_strike_window_for(&mut self, time_ms: i64, duration_ms: i64) {
         let start = time_ms - LETHAL_STRIKE_GUARD_MS;
-        let end = time_ms + LETHAL_STRIKE_WINDOW_MS;
+        let end = time_ms + duration_ms.max(0);
         self.lethal_strike_windows.push_back((start, end));
         self.lethal_strike_windows
             .retain(|&(_, w_end)| w_end >= time_ms - 10_000);
@@ -4253,6 +4695,12 @@ impl CombatTracker {
         // can't be resolved we skip registration so the hit stays SelfPartial
         // rather than claim an exact (possibly wrong) value.
         if owner_id == self.local_object_id && self.local_object_id != 0 {
+            // A shot can name an external container item created by the equipped
+            // ability (Midnight Star's afterimages); attribute it to the ability
+            // itself so its hits still belong to that ability's activation.
+            let attributed_item = self
+                .ability_item_for_shot(container_type)
+                .unwrap_or(container_type);
             // This packet claims these bullet ids for a local server shot, so
             // enforce newest-wins: evict any stale entry for the same id from
             // both maps first, then register only when damage and the AP flag
@@ -4270,16 +4718,30 @@ impl CombatTracker {
             } else {
                 None
             };
+            // Snapshot Lethal Strike once per volley. For Cloak of the Deep the
+            // server-fired extra bubbles are real shots: their damage is in this
+            // packet, so the bonus has to be carried to each hit here (there is
+            // no PlayerShoot to snapshot it from).
+            let ls = self.lethal_strike_snapshot(Some(self.last_shot_ms));
             for i in 0..count {
                 let bid = bullet_id.wrapping_add(i);
                 self.pending_shots.remove(&bid);
                 match resolved {
                     Some(ap) => {
                         self.pending_server_shots
-                            .insert(bid, (damage as i32, ap, container_type));
+                            .insert(bid, (damage as i32, ap, attributed_item));
+                        match ls {
+                            Some(snapshot) => {
+                                self.pending_server_ls.insert(bid, snapshot);
+                            }
+                            None => {
+                                self.pending_server_ls.remove(&bid);
+                            }
+                        }
                     }
                     None => {
                         self.pending_server_shots.remove(&bid);
+                        self.pending_server_ls.remove(&bid);
                     }
                 }
             }
@@ -4375,7 +4837,7 @@ impl CombatTracker {
         let shot_gear = self
             .pending_shots
             .get(&bullet_id)
-            .map(|shot| shot.shot_gear.clone());
+            .map(|shot| shot.shot_gear);
         // Set when this hit came from a volley the server fired for a local
         // ability activation; its damage is that ability's, not the weapon's.
         let mut volley_item: Option<i32> = None;
@@ -4403,7 +4865,7 @@ impl CombatTracker {
         let resolved = if shooter_id == self.local_object_id {
             // Weapon shot: damage was rolled from the map RNG at shoot time.
             let weapon_resolved = if self.self_damage_available {
-                self.pending_shots.get(&bullet_id).cloned().map(|shot| {
+                self.pending_shots.get(&bullet_id).copied().map(|shot| {
                     enchant_source = shot.enchant_source;
                     raw_projectile_id = shot.raw_projectile_id;
                     ls_cloak = shot.ls_cloak;
@@ -4423,19 +4885,24 @@ impl CombatTracker {
                     // the client), so add all of it here. Skip Invulnerable targets.
                     if cond0 & COND_INVULNERABLE == 0 {
                         if let Some((params, wis)) = shot.lethal_strike {
-                            if self.in_lethal_strike_window(shot.shot_time) {
+                            if params.on_shoot || self.in_lethal_strike_window(shot.shot_time) {
                                 let bonus = damage::lethal_strike_bonus(&params, wis, defense);
                                 // Main-shot bonus: once per resolved hit (so a
                                 // piercing bullet's several hits each get it).
                                 dmg += bonus as i32;
                                 ls_extra += bonus as i64;
                                 ls_empowered = true;
-                                // Side procs: fire once per trigger, so credit
-                                // them on the first hit only to avoid piercing
-                                // duplication, and only on the primary projectile
-                                // so a multi-projectile weapon does not credit the
-                                // two procs once per projectile.
-                                if !shot.procs_credited && !shot.extra_projectile {
+                                // Post-sneak LS spawns two invisible side procs
+                                // that must be simulated when its params declare
+                                // extra shots. An on-shoot LS (Cloak of the Deep)
+                                // fires real BulletCreate bullets observed as their
+                                // own shots, and a sigil's shark form declares no
+                                // side shots, so either would double-count.
+                                if !params.on_shoot
+                                    && params.extra_shots != 0
+                                    && !shot.procs_credited
+                                    && !shot.extra_projectile
+                                {
                                     // Each side proc spawns 4.6 tiles from the
                                     // player along the shot angle +/- 9 degrees
                                     // and flies outward, so a proc only lands if
@@ -4483,6 +4950,7 @@ impl CombatTracker {
                 Some(dmg) => Some(dmg),
                 None => {
                     let volley = self.pending_server_shots.get(&bullet_id).copied();
+                    let volley_ls = self.pending_server_ls.get(&bullet_id).copied();
                     // The packet named the item that fired this bullet. When that
                     // item is one the local player activated, the hit is that
                     // ability's own damage (a spell volley), not the weapon's, so
@@ -4506,9 +4974,52 @@ impl CombatTracker {
                             volley_item = Some(item_id);
                         }
                     }
-                    volley.map(|(base, ap, _)| {
-                        damage::damage_with_defense(base, ap, defense, cond0, cond1)
-                    })
+                    match volley {
+                        Some((base, ap, _)) => {
+                            let mut dmg =
+                                damage::damage_with_defense(base, ap, defense, cond0, cond1);
+                            // On-shoot Lethal Strike (Cloak of the Deep) is
+                            // carried from the ServerPlayerShoot that spawned
+                            // this bullet; each observed bubble gets its own
+                            // bonus rather than a simulated side proc.
+                            if cond0 & COND_INVULNERABLE == 0 {
+                                if let Some((params, wis)) = volley_ls {
+                                    if params.on_shoot || self.in_lethal_strike_window(time_ms) {
+                                        let bonus =
+                                            damage::lethal_strike_bonus(&params, wis, defense);
+                                        dmg += bonus as i32;
+                                        ls_extra += bonus as i64;
+                                        ls_empowered = true;
+                                        ls_cloak = self
+                                            .objects
+                                            .get(&self.local_object_id)
+                                            .map(|o| o.equipment[ABILITY_SLOT])
+                                            .unwrap_or(0);
+                                    }
+                                }
+                            }
+                            Some(dmg)
+                        }
+                        // No shoot packet behind this hit. A meter-gated ability
+                        // (a sigil's burst/nova) fires bullets whose damage the
+                        // client never receives, so price it from the item's own
+                        // XML instead of leaving the boss's HP loss unattributed.
+                        None => {
+                            // Only when self-compute is healthy: with it disabled
+                            // every weapon hit is unresolved, and claiming those
+                            // as ability damage would be a misattribution.
+                            if self.self_damage_available {
+                                self.sigil_hit_damage(defense, cond0, cond1, time_ms).map(
+                                    |(dmg, item)| {
+                                        volley_item = Some(item);
+                                        dmg
+                                    },
+                                )
+                            } else {
+                                None
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -4547,7 +5058,11 @@ impl CombatTracker {
                     let is_pet = o.is_pet && o.pet_type != 0;
                     (
                         if is_pet {
-                            self.local_pet_identity(o.pet_type)
+                            if o.skin_id > 0 {
+                                o.skin_id
+                            } else {
+                                self.local_pet_identity(o.pet_type)
+                            }
                         } else {
                             0
                         },
@@ -4565,21 +5080,19 @@ impl CombatTracker {
         } else {
             None
         };
-        let (name, object_type, equipment, enchants, skin_id, tex1, tex2) = self
+        let (object_type, loadout, skin_id, tex1, tex2) = self
             .objects
             .get(&local_id)
             .map(|o| {
                 (
-                    o.name.clone(),
                     o.object_type,
-                    o.equipment,
-                    o.equipment_enchants.clone(),
+                    LoadoutKey::from_gear(o.equipment, &o.equipment_enchants),
                     o.skin_id,
                     o.tex1,
                     o.tex2,
                 )
             })
-            .unwrap_or((None, 0, [-1; 4], Default::default(), 0, 0, 0));
+            .unwrap_or((0, LoadoutKey::default(), 0, 0, 0));
         // Boss uptime advances on every hit: the boss was reachable and being shot
         // at. Aux summaries have no invulnerability concept, so they count as
         // always vulnerable.
@@ -4599,8 +5112,11 @@ impl CombatTracker {
                 .map(|f| f.destination)
                 .expect("fight ensured"),
         };
+        if let Some(aux) = aux {
+            self.ensure_aux_fight(aux, time_ms);
+        }
         let fight = match aux {
-            Some(aux) => self.ensure_aux_fight(aux, time_ms),
+            Some(aux) => self.aux_fights.get_mut(aux.category).expect("aux ensured"),
             None => self.fights.get_mut(&target_id).expect("fight ensured"),
         };
         fight.account_uptime(time_ms, vulnerable);
@@ -4612,8 +5128,10 @@ impl CombatTracker {
         if target_guarded {
             accum.guarded_hits += 1;
         }
-        if name.is_some() {
-            accum.last_name = name;
+        if let Some(name) = self.objects.get(&local_id).and_then(|o| o.name.as_deref()) {
+            if accum.last_name.as_deref() != Some(name) {
+                accum.last_name = Some(name.to_string());
+            }
         }
         if object_type != 0 {
             accum.last_object_type = object_type;
@@ -4639,9 +5157,8 @@ impl CombatTracker {
                 // own shot has no weapon row to sit under, so it is left out here
                 // and credited to the ability activation below.
                 if ability_shot_item.is_none() {
-                    if let Some((gear, gear_enchants)) = shot_gear.as_ref() {
-                        let weapon =
-                            WeaponIdentity::new(gear[WEAPON_SLOT], &gear_enchants[WEAPON_SLOT]);
+                    if let Some(gear_key) = shot_gear {
+                        let weapon = gear_key.weapon();
                         let entry = accum
                             .damage_by_pattern
                             .entry((weapon, raw_projectile_id, enchant_source))
@@ -4663,14 +5180,9 @@ impl CombatTracker {
                 // weapon, so it belongs to that weapon's line with the item's icon.
                 if let Some(item_id) = proc_item {
                     if local_weapon >= 0 {
-                        let weapon = shot_gear
-                            .as_ref()
-                            .map(|(gear, gear_enchants)| {
-                                WeaponIdentity::new(gear[WEAPON_SLOT], &gear_enchants[WEAPON_SLOT])
-                            })
-                            .unwrap_or_else(|| {
-                                WeaponIdentity::new(local_weapon, &enchants[WEAPON_SLOT])
-                            });
+                        let weapon = shot_gear.map(LoadoutKey::weapon).unwrap_or_else(|| {
+                            WeaponIdentity::new(local_weapon, loadout.weapon().as_slice())
+                        });
                         let e = accum.damage_by_item.entry((weapon, item_id)).or_default();
                         e.0 += dmg as i64;
                         e.1 += 1;
@@ -4730,7 +5242,7 @@ impl CombatTracker {
             // gear snapshot (the gear that fired it); a server-fired shot (an
             // ability proc or volley) has no shot record, so the gear equipped when
             // it lands is the best available.
-            let key = shot_gear.unwrap_or((equipment, enchants));
+            let key = shot_gear.unwrap_or(loadout);
             let bucket = accum.damage_by_equipment.entry(key).or_default();
             bucket.0 += dmg;
             bucket.1 += 1;
@@ -4783,10 +5295,10 @@ impl CombatTracker {
         if self.fights.contains_key(&target_id) {
             return true;
         }
-        let Some(obj) = self.objects.get(&target_id) else {
+        let Some(obj) = self.objects.get_mut(&target_id) else {
             return false;
         };
-        if !obj.is_boss() {
+        if !obj.is_boss_cached() {
             return false;
         }
         let object_type = obj.object_type;
@@ -5561,9 +6073,9 @@ impl CombatTracker {
             let best = accum
                 .damage_by_equipment
                 .iter()
-                .filter(|((gear, _), _)| gear.iter().any(|&s| s != -1))
+                .filter(|(loadout, _)| loadout.has_any_item())
                 .max_by_key(|(_, &(dmg, hits))| (dmg, hits))
-                .map(|(loadout, _)| loadout.clone());
+                .map(|(loadout, _)| loadout.to_gear());
             match best {
                 Some((gear, enchants)) => (gear, enchants),
                 None => (
@@ -5745,51 +6257,107 @@ impl CombatTracker {
         }
     }
 
-    /// Record a proximity observation for a pet: upsert its identity and add a
-    /// vote to the nearest player object within `PET_ASSOC_MAX_DIST`. Called on every pet spawn / status tick.
     fn record_pet_observation(&mut self, pet_id: i32) {
-        let (px, py, pet_type, pet_abilities) = match self.objects.get(&pet_id) {
-            Some(o) => (o.last_x, o.last_y, o.pet_type, o.pet_abilities),
+        let (px, py, skin_id, pet_type, owner_id, pet_abilities) = match self.objects.get(&pet_id) {
+            Some(o) => (
+                o.last_x,
+                o.last_y,
+                o.skin_id,
+                o.pet_type,
+                o.pet_owner_id,
+                o.pet_abilities,
+            ),
             None => return,
         };
-        // Nearest player object (excluding pets and the pet itself).
-        let mut best: Option<(i32, f32)> = None;
-        for (&oid, o) in &self.objects {
-            if oid == pet_id || o.is_pet || !class_ids::is_player_class(o.object_type) {
-                continue;
-            }
-            let dx = o.last_x - px;
-            let dy = o.last_y - py;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= PET_ASSOC_MAX_DIST && best.map_or(true, |(_, bd)| dist < bd) {
-                best = Some((oid, dist));
-            }
-        }
         let track = self.pet_tracks.entry(pet_id).or_default();
+        if skin_id > 0 {
+            track.pet_skin = skin_id;
+        }
         if pet_type != 0 {
             track.pet_type = pet_type;
+        }
+        if owner_id > 0 {
+            track.owner_id = owner_id;
         }
         if pet_abilities.iter().any(|&a| a != 0) {
             track.pet_abilities = pet_abilities;
         }
-        if let Some((player_id, _)) = best {
-            *track.votes.entry(player_id).or_insert(0) += 1;
+        // Proximity voting is only needed when the server didn't report PetOwnerObjectId (114).
+        if track.owner_id == 0 {
+            let max_dist_sq = PET_ASSOC_MAX_DIST * PET_ASSOC_MAX_DIST;
+            let mut best: Option<(i32, f32)> = None;
+            for (&oid, &(ox, oy)) in &self.active_player_pos {
+                if oid == pet_id {
+                    continue;
+                }
+                let dx = ox - px;
+                let dy = oy - py;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq <= max_dist_sq && best.map_or(true, |(_, bd)| dist_sq < bd) {
+                    best = Some((oid, dist_sq));
+                }
+            }
+            if let Some((player_id, _)) = best {
+                *track.votes.entry(player_id).or_insert(0) += 1;
+            }
         }
     }
 
-    /// Attach each tracked pet to the participant it most often followed. Greedy by vote count with deterministic tie-breaks; each pet and
-    /// each player is matched at most once.
+    /// Attach each tracked pet to its owner: deterministically via
+    /// `PetOwnerObjectId` (114) first, falling back to proximity votes for
+    /// legacy captures without stat 114.
     fn assign_pets(&self, participants: &mut [FightParticipant]) {
         if self.pet_tracks.is_empty() {
             return;
         }
-        // Candidate (votes, pet_id, player_id) for each pet's top-voted player.
-        let mut candidates: Vec<(u32, i32, i32)> = Vec::new();
-        for (&pet_id, track) in &self.pet_tracks {
-            if track.pet_type == 0 {
+        let mut used_pets: std::collections::HashSet<i32> = std::collections::HashSet::new();
+        let mut used_players: std::collections::HashSet<i32> = std::collections::HashSet::new();
+
+        let make_pet_info = |track: &PetTrack, is_local: bool| -> PetInfo {
+            let sprite_id = if track.pet_skin > 0 {
+                track.pet_skin
+            } else if is_local {
+                self.local_pet_identity(track.pet_type)
+            } else {
+                track.pet_type
+            };
+            PetInfo {
+                pet_type: sprite_id,
+                abilities: track
+                    .pet_abilities
+                    .iter()
+                    .copied()
+                    .filter(|&a| a != 0)
+                    .collect(),
+            }
+        };
+
+        // Pass 1: deterministic owner id (StatType::PetOwnerObjectId = 114).
+        let mut direct: Vec<(i32, i32)> = self
+            .pet_tracks
+            .iter()
+            .filter(|(_, t)| t.owner_id > 0 && (t.pet_skin > 0 || t.pet_type != 0))
+            .map(|(&pet_id, t)| (pet_id, t.owner_id))
+            .collect();
+        direct.sort_unstable();
+        for (pet_id, player_id) in direct {
+            if used_players.contains(&player_id) {
                 continue;
             }
-            // Highest votes; tie-break on lowest player id for determinism.
+            let Some(p) = participants.iter_mut().find(|p| p.object_id == player_id) else {
+                continue;
+            };
+            p.pet = Some(make_pet_info(&self.pet_tracks[&pet_id], p.is_local));
+            used_pets.insert(pet_id);
+            used_players.insert(player_id);
+        }
+
+        // Pass 2: proximity-vote fallback for legacy captures without stat 114.
+        let mut candidates: Vec<(u32, i32, i32)> = Vec::new();
+        for (&pet_id, track) in &self.pet_tracks {
+            if used_pets.contains(&pet_id) || (track.pet_skin == 0 && track.pet_type == 0) {
+                continue;
+            }
             let best = track
                 .votes
                 .iter()
@@ -5800,11 +6368,8 @@ impl CombatTracker {
                 }
             }
         }
-        // Strongest evidence first; deterministic tie-break on ids.
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
-        let mut used_pets: std::collections::HashSet<i32> = std::collections::HashSet::new();
-        let mut used_players: std::collections::HashSet<i32> = std::collections::HashSet::new();
         for (_, pet_id, player_id) in candidates {
             if used_pets.contains(&pet_id) || used_players.contains(&player_id) {
                 continue;
@@ -5812,23 +6377,7 @@ impl CombatTracker {
             let Some(p) = participants.iter_mut().find(|p| p.object_id == player_id) else {
                 continue;
             };
-            let track = &self.pet_tracks[&pet_id];
-            // The local player's pet carries its identity from the character cache
-            // instead of the type id the wire sent (see `local_pet_identity`).
-            let pet_type = if p.is_local {
-                self.local_pet_identity(track.pet_type)
-            } else {
-                track.pet_type
-            };
-            p.pet = Some(PetInfo {
-                pet_type,
-                abilities: track
-                    .pet_abilities
-                    .iter()
-                    .copied()
-                    .filter(|&a| a != 0)
-                    .collect(),
-            });
+            p.pet = Some(make_pet_info(&self.pet_tracks[&pet_id], p.is_local));
             used_pets.insert(pet_id);
             used_players.insert(player_id);
         }
@@ -5872,8 +6421,12 @@ impl CombatTracker {
     ) -> Option<i32> {
         let local = self.objects.get(&self.local_object_id)?;
         let (lx, ly) = (local.last_x, local.last_y);
+        let max_dist_sq = PET_ASSOC_MAX_DIST * PET_ASSOC_MAX_DIST;
         let mut best: Option<(f32, i32)> = None;
-        for (&oid, o) in &self.objects {
+        for &oid in self.pet_tracks.keys() {
+            let Some(o) = self.objects.get(&oid) else {
+                continue;
+            };
             if !o.is_pet || o.pet_type == 0 {
                 continue;
             }
@@ -5885,12 +6438,14 @@ impl CombatTracker {
             }
             let dx = o.last_x - lx;
             let dy = o.last_y - ly;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > PET_ASSOC_MAX_DIST {
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq > max_dist_sq {
                 continue;
             }
-            if best.map_or(true, |(bd, bid)| dist < bd || (dist == bd && oid < bid)) {
-                best = Some((dist, oid));
+            if best.map_or(true, |(bd, bid)| {
+                dist_sq < bd || (dist_sq == bd && oid < bid)
+            }) {
+                best = Some((dist_sq, oid));
             }
         }
         best.map(|(_, oid)| oid)
@@ -5907,6 +6462,9 @@ impl CombatTracker {
         let Some(track) = self.pet_tracks.get(&pet_id) else {
             return true;
         };
+        if track.owner_id > 0 {
+            return track.owner_id == self.local_object_id;
+        }
         match track
             .votes
             .iter()
@@ -6054,7 +6612,14 @@ impl CombatTracker {
                     let (pet_type, object_type) = self
                         .objects
                         .get(&pet_id)
-                        .map(|o| (self.local_pet_identity(o.pet_type), o.object_type))
+                        .map(|o| {
+                            let sprite = if o.skin_id > 0 {
+                                o.skin_id
+                            } else {
+                                self.local_pet_identity(o.pet_type)
+                            };
+                            (sprite, o.object_type)
+                        })
                         .unwrap_or((0, 0));
                     (pet_id, true, pet_type, object_type)
                 }
@@ -6125,11 +6690,11 @@ impl CombatTracker {
     /// grave at all (and mark them Nexused despite having died).
     fn match_graves_nearest_first(
         &mut self,
-        departures: &[(usize, Departure, bool)],
+        departures: &[(usize, Departure)],
     ) -> Vec<Option<i32>> {
         let r2 = GRAVE_MATCH_RADIUS * GRAVE_MATCH_RADIUS;
         let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
-        for (di, (_, d, _)) in departures.iter().enumerate() {
+        for (di, (_, d)) in departures.iter().enumerate() {
             for (gi, g) in self.recent_graves.iter().enumerate() {
                 if (g.time - d.time).abs() > GRAVE_MATCH_WINDOW_MS {
                     continue;
@@ -6164,8 +6729,14 @@ impl CombatTracker {
         assigned
     }
 
-    /// Resolve each participant's end status (present / died / nexused), consuming
-    /// matched gravestone spawns so no grave is claimed by two participants.
+    /// Resolve each participant's end status (present / died / nexused).
+    ///
+    /// A remote `Died` verdict requires an authoritative `PlayerDeath`
+    /// notification (or the local `Death` packet). A departure on its own is
+    /// only ever a nexus/out-of-range verdict: a grave near the departure tile
+    /// is never enough to declare someone dead. Once a death is confirmed, an
+    /// actual grave spawn is used only to fill in a missing grave type; the
+    /// notification normally supplies the exact type itself.
     fn resolve_end_statuses(
         &mut self,
         participants: &mut [FightParticipant],
@@ -6174,11 +6745,10 @@ impl CombatTracker {
         local_char_id: i32,
         local_left: bool,
     ) {
-        // Participants that left the fight and may still own a gravestone, with
-        // their departure and whether the death broadcast confirmed them. Graves
-        // are assigned after the loop so the matching can run nearest-first across
-        // the whole roster instead of in roster order (see `match_graves_nearest_first`).
-        let mut departed: Vec<(usize, Departure, bool)> = Vec::new();
+        // Confirmed deaths that left the fight, with their departure and the
+        // grave type carried by the death notification (0 when unknown). Graves
+        // are matched after the loop, and only for entries whose type is unknown.
+        let mut departed: Vec<(usize, Departure, i32)> = Vec::new();
 
         for (idx, p) in participants.iter_mut().enumerate() {
             // The local player's death is authoritative (from `CharacterDied`), and
@@ -6188,10 +6758,7 @@ impl CombatTracker {
                 if let Some((char_id, grave, gtime)) = self.pending_local_grave {
                     let matches_char =
                         char_id == 0 || local_char_id == 0 || char_id == local_char_id;
-                    if matches_char
-                        && gtime >= started - GRAVE_MATCH_WINDOW_MS
-                        && gtime <= ended + GRAVE_MATCH_WINDOW_MS
-                    {
+                    if matches_char && gtime >= started && gtime <= ended + DEATH_MATCH_GRACE_MS {
                         p.end_status = ParticipantEndStatus::Died { grave_type: grave };
                         continue;
                     }
@@ -6210,36 +6777,49 @@ impl CombatTracker {
                 p.end_status = ParticipantEndStatus::Present;
                 continue;
             }
-            // The server death broadcast ("<name> died at level N, killed by ...")
-            // is the authoritative death signal, matched by name within this
-            // fight's window. Position-based grave correlation is only used to
-            // supply the exact grave-tier sprite; when no grave can be matched
-            // (one was stolen by a nearby simultaneous death, or none was seen)
-            // a name-confirmed death is still recorded with a generic grave
-            // (type 0, which the UI renders as the default gravestone).
-            let name_died = self.remote_death_in_window(&p.name, started, ended);
-            // Only a departure inside this fight's lifetime can carry a grave.
+            // The `PlayerDeath` notification (matched by name inside this fight's
+            // window) is the only remote death signal. Its picture_type is the
+            // exact grave type. A departure without this signal is a nexus /
+            // out-of-range, not a death.
+            let death_grave = self.remote_death_in_window(&p.name, started, ended);
             match self
                 .departures
                 .get(&p.object_id)
                 .copied()
                 .filter(|d| d.time >= started - DEPARTURE_GRACE_MS)
             {
-                Some(dep) => departed.push((idx, dep, name_died)),
-                None if name_died => p.end_status = ParticipantEndStatus::Died { grave_type: 0 },
-                None => p.end_status = ParticipantEndStatus::Present,
+                Some(dep) => match death_grave {
+                    Some(grave_type) => departed.push((idx, dep, grave_type)),
+                    None => p.end_status = ParticipantEndStatus::Nexused,
+                },
+                None => {
+                    p.end_status = match death_grave {
+                        Some(grave_type) => ParticipantEndStatus::Died { grave_type },
+                        None => ParticipantEndStatus::Present,
+                    }
+                }
             }
         }
 
-        let graves = self.match_graves_nearest_first(&departed);
-        for (i, (idx, _, name_died)) in departed.iter().enumerate() {
-            participants[*idx].end_status = match (graves[i], name_died) {
-                (Some(grave_type), _) => ParticipantEndStatus::Died { grave_type },
-                (None, true) => ParticipantEndStatus::Died { grave_type: 0 },
-                // No death evidence: a departure inside the fight means they left
-                // (nexused); no departure means they were simply present.
-                (None, false) => ParticipantEndStatus::Nexused,
+        // Only death-notification rows with no grave type need a spatial fallback.
+        let unknown: Vec<(usize, Departure)> = departed
+            .iter()
+            .filter(|(_, _, grave_type)| *grave_type == 0)
+            .map(|(idx, dep, _)| (*idx, *dep))
+            .collect();
+        let matched: HashMap<usize, i32> = self
+            .match_graves_nearest_first(&unknown)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, grave_type)| grave_type.map(|g| (unknown[i].0, g)))
+            .collect();
+        for (idx, _, grave_type) in departed {
+            let grave_type = if grave_type > 0 {
+                grave_type
+            } else {
+                matched.get(&idx).copied().unwrap_or(0)
             };
+            participants[idx].end_status = ParticipantEndStatus::Died { grave_type };
         }
     }
 
@@ -6250,25 +6830,39 @@ impl CombatTracker {
         self.pending_local_grave = Some((char_id, gravestone_type, time_ms));
     }
 
-    /// Record a remote player's death from the server death broadcast (`s.death`,
-    /// rendering as "<name> died at level N, killed by <killer>"). Buffered by name
-    /// until the current fight(s) finalize; this authoritative signal is what marks
-    /// a clustered-death player as Died even when their gravestone couldn't be
-    /// position-correlated (see `resolve_end_statuses`). The raw broadcast is also
-    /// queued for the caller to persist (see `take_pending_death_broadcasts`), so a
-    /// death announced after its fight was written can still be applied to it.
-    pub fn on_remote_death(&mut self, player_name: &str, killer: &str, time_ms: i64) {
+    /// Record a remote player's death from the server `PlayerDeath` notification
+    /// (`s.death`) or a legacy text announcement. Buffered by name until the
+    /// current fight(s) finalize; this authoritative signal is what marks a
+    /// player as Died. `grave_type` is the notification's `picture_type` (the
+    /// exact gravestone object type), or 0 when a legacy text path supplied none.
+    /// The raw broadcast is also queued for the caller to persist (see
+    /// `take_pending_death_broadcasts`), so a death announced after its fight was
+    /// written can still be applied to it.
+    pub fn on_remote_death(
+        &mut self,
+        player_name: &str,
+        killer: &str,
+        grave_type: i32,
+        time_ms: i64,
+    ) {
         let key = sanitize_player_name(player_name).to_ascii_lowercase();
         if key.is_empty() {
             return;
         }
-        self.remote_deaths.insert(key, time_ms);
+        self.remote_deaths.insert(
+            key,
+            RemoteDeath {
+                time: time_ms,
+                grave_type,
+            },
+        );
         if self.pending_death_broadcasts.len() >= CORRELATION_MAX_ENTRIES {
             self.pending_death_broadcasts.remove(0);
         }
         self.pending_death_broadcasts.push(DeathBroadcast {
             player: player_name.trim().to_string(),
             killer: killer.trim().to_string(),
+            grave_type,
             time: time_ms,
         });
     }
@@ -6278,20 +6872,22 @@ impl CombatTracker {
         std::mem::take(&mut self.pending_death_broadcasts)
     }
 
-    /// Whether a remote death broadcast named `name` and it landed within this
-    /// fight's window (matching the local-death gate). Gating to the fight window
-    /// keeps a death at a later sequential boss from bleeding back onto an earlier
-    /// boss the player cleared alive.
-    fn remote_death_in_window(&self, name: &str, started: i64, ended: i64) -> bool {
+    /// The grave type of a remote death notification for `name` inside this
+    /// fight's window, or `None` when no notification named them. A `Some(0)`
+    /// means the death is confirmed but the announcement carried no grave type.
+    /// Gating to the fight window keeps a death at a later sequential boss from
+    /// bleeding back onto an earlier boss the player cleared alive.
+    fn remote_death_in_window(&self, name: &str, started: i64, ended: i64) -> Option<i32> {
         if self.remote_deaths.is_empty() {
-            return false;
+            return None;
         }
         let key = sanitize_player_name(name).to_ascii_lowercase();
         if key.is_empty() {
-            return false;
+            return None;
         }
-        self.remote_deaths.get(&key).is_some_and(|&t| {
-            t >= started - GRAVE_MATCH_WINDOW_MS && t <= ended + GRAVE_MATCH_WINDOW_MS
+        self.remote_deaths.get(&key).and_then(|death| {
+            (death.time >= started && death.time <= ended + DEATH_MATCH_GRACE_MS)
+                .then_some(death.grave_type)
         })
     }
 }
@@ -6323,8 +6919,22 @@ fn apply_stats(obj: &mut TrackedObject, status: &ObjectStatusData, time_ms: i64)
             x if x == StatType::Texture1 as u8 => obj.tex1 = stat.stat_value as u32,
             x if x == StatType::Texture2 as u8 => obj.tex2 = stat.stat_value as u32,
             x if x == StatType::UniqueDataString as u8 => {
-                obj.equipment_enchants =
-                    parse_equipment_enchants(stat.string_stat_value.as_deref());
+                let data = stat.string_stat_value.as_deref();
+                obj.equipment_enchants = parse_equipment_enchants(data);
+                // Ability-slot meter (slot 1): the first `<Meter>` value.
+                // The same segment carries the slot's enchants, so this is
+                // decoded alongside them rather than with a second pass.
+                let meters = data
+                    .and_then(|d| d.split(',').nth(ABILITY_SLOT))
+                    .map(|seg| parse_enchant_slots(seg).meters)
+                    .unwrap_or_default();
+                if let Some(&value) = meters.first() {
+                    obj.ability_meter = value as i32;
+                    obj.ability_meter_seen = true;
+                } else {
+                    obj.ability_meter = 0;
+                    obj.ability_meter_seen = false;
+                }
             }
             x if x == StatType::Attack as u8 => {
                 obj.attack = stat.stat_value;
@@ -6356,6 +6966,10 @@ fn apply_stats(obj: &mut TrackedObject, status: &ObjectStatusData, time_ms: i64)
             x if x == StatType::PetType as u8 => {
                 obj.is_pet = true;
                 obj.pet_type = stat.stat_value;
+            }
+            x if x == StatType::PetOwnerObjectId as u8 => {
+                obj.is_pet = true;
+                obj.pet_owner_id = stat.stat_value;
             }
             x if x == StatType::PetName as u8 => obj.is_pet = true,
             x if x == StatType::PetFirstAbilityType as u8 => obj.pet_abilities[0] = stat.stat_value,
@@ -6712,7 +7326,7 @@ fn effective_weapon_enchants(
 /// The per-pattern buckets are attached as a subset of their weapon's row.
 /// Highest damage first.
 fn aggregate_weapons(
-    buckets: &HashMap<([i32; 4], [Vec<u16>; 4]), (i64, u64)>,
+    buckets: &HashMap<LoadoutKey, (i64, u64)>,
     pattern_buckets: &HashMap<(WeaponIdentity, i32, Option<u16>), (i64, u64)>,
     ls_buckets: &HashMap<(WeaponIdentity, i32), (i64, u64)>,
     item_buckets: &HashMap<(WeaponIdentity, i32), (i64, u64)>,
@@ -6722,24 +7336,25 @@ fn aggregate_weapons(
     // enchant list. Fold those into the same weapon's enchanted row rather than
     // showing a one-hit ghost line beside it.
     let mut enchants_by_weapon: HashMap<i32, Vec<u16>> = HashMap::new();
-    for ((gear, enchants), _) in buckets {
-        let weapon_id = gear[WEAPON_SLOT];
-        if !enchants[WEAPON_SLOT].is_empty() {
-            enchants_by_weapon.insert(weapon_id, enchants[WEAPON_SLOT].clone());
+    for (loadout, _) in buckets {
+        let w = loadout.weapon();
+        if !w.is_empty() {
+            enchants_by_weapon.insert(w.item_id, w.as_slice().to_vec());
         }
     }
-    for ((gear, enchants), &(damage, hits)) in buckets {
-        let weapon_id = gear[WEAPON_SLOT];
+    for (loadout, &(damage, hits)) in buckets {
+        let w = loadout.weapon();
+        let weapon_id = w.item_id;
         if weapon_id < 0 {
             continue;
         }
-        let weapon_enchants = if enchants[WEAPON_SLOT].is_empty() {
+        let weapon_enchants = if w.is_empty() {
             enchants_by_weapon
                 .get(&weapon_id)
                 .cloned()
                 .unwrap_or_default()
         } else {
-            enchants[WEAPON_SLOT].clone()
+            w.as_slice().to_vec()
         };
         match out
             .iter_mut()
@@ -7004,6 +7619,297 @@ mod tests {
     fn ls_proc_beyond_range_misses() {
         // Target far past the proc's travel distance is never reached.
         assert_eq!(ls_proc_hits(0.0, 0.0, 0.0, 40.0, 0.0, 2.0), 0);
+    }
+
+    #[test]
+    fn sigil_meter_charges_and_animal_form_tracks_its_declared_duration() {
+        // Sharktooth Sigil: 425 meter, 7s shark form. The wire is authoritative
+        // for the meter; the form is the switch's `SelfTransform` skin.
+        if let Some(dir) = crate::assets::find_assets_dir() {
+            get_asset_manager().set_assets_dir(&dir);
+        }
+        if get_asset_manager().ability_effects(0x7b73).is_none() {
+            return; // installed game assets are not available here
+        }
+        let mut t = CombatTracker::new();
+        t.on_map_change("Guild Hall", 1, 0, &[]);
+        t.on_player_loaded(1000, 1);
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    stat(StatType::Inventory1, 0x7b73),
+                    stat(StatType::SkinId, 40912),
+                    stat(StatType::Attack, 100),
+                    stat(StatType::Speed, 60),
+                    stat(StatType::Dexterity, 60),
+                ],
+            ),
+            10,
+        );
+        // The meter arrives in the ability slot's UniqueDataString segment; the
+        // decoder is covered in `storage`, so set the decoded value directly.
+        {
+            let obj = t.objects.get_mut(&1000).expect("local object");
+            obj.ability_meter = 425;
+            obj.ability_meter_seen = true;
+        }
+        t.on_object_status(1000, &status(1000, vec![stat(StatType::SkinId, 40912)]), 20);
+        assert_eq!(
+            t.sigil_state.as_ref().expect("sigil state").value,
+            425,
+            "full meter is observed"
+        );
+
+        // Switch: the form skin appears and the meter is spent in the same
+        // update, which is the server's shape for the activation.
+        {
+            let obj = t.objects.get_mut(&1000).expect("local object");
+            obj.ability_meter = 0;
+            obj.ability_meter_seen = true;
+        }
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    stat(StatType::SkinId, 0x7b17),
+                    stat(StatType::Inventory1, 0x7b73),
+                ],
+            ),
+            30,
+        );
+        let state = t.sigil_state.as_ref().expect("sigil state");
+        let form = state.form.as_ref().expect("animal form");
+        assert_eq!(form.ends_ms, 30 + 7_000, "form uses the declared duration");
+        assert_eq!(state.value, 0, "the switch spends the meter");
+        assert!(t.in_lethal_strike_window(31));
+        assert!(t.in_lethal_strike_window(7_029));
+        assert!(!t.in_lethal_strike_window(7_031));
+
+        // Flag 1 is the animal-form ability.
+        t.on_use_item(0x7b73, 0.0, 0.0, 1, 40);
+        assert_eq!(
+            t.local_ability_uses.back().and_then(|u| u.form_skin),
+            Some(0x7b17),
+            "the activation is tagged with the form it was fired in"
+        );
+        assert!(
+            t.sigil_state
+                .as_ref()
+                .unwrap()
+                .form
+                .as_ref()
+                .unwrap()
+                .animal_ability_used,
+            "the form's own ability is distinguished from a normal use"
+        );
+
+        // Back to the normal skin ends the form.
+        t.on_object_status(1000, &status(1000, vec![stat(StatType::SkinId, 40912)]), 50);
+        assert!(
+            t.sigil_state.as_ref().unwrap().form.is_none(),
+            "reverting the skin ends the form"
+        );
+    }
+
+    #[test]
+    fn sigil_form_ends_at_its_duration_when_the_revert_is_missed() {
+        if let Some(dir) = crate::assets::find_assets_dir() {
+            get_asset_manager().set_assets_dir(&dir);
+        }
+        if get_asset_manager().ability_effects(0x7b73).is_none() {
+            return;
+        }
+        let mut t = CombatTracker::new();
+        t.on_map_change("Guild Hall", 1, 0, &[]);
+        t.on_player_loaded(1000, 1);
+        // Full meter first, so the switch has something to spend.
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    stat(StatType::Inventory1, 0x7b73),
+                    stat(StatType::SkinId, 40912),
+                ],
+            ),
+            5,
+        );
+        {
+            let obj = t.objects.get_mut(&1000).expect("local object");
+            obj.ability_meter = 425;
+            obj.ability_meter_seen = true;
+        }
+        t.on_object_status(1000, &status(1000, vec![stat(StatType::SkinId, 40912)]), 6);
+        {
+            let obj = t.objects.get_mut(&1000).expect("local object");
+            obj.ability_meter = 0;
+        }
+        t.on_object_status(
+            1000,
+            &status(1000, vec![stat(StatType::SkinId, 0x7b17)]),
+            10,
+        );
+        assert!(t.sigil_state.as_ref().unwrap().form.is_some());
+        // A later status with no skin change (the revert was never observed).
+        t.on_object_status(
+            1000,
+            &status(1000, vec![stat(StatType::Speed, 60)]),
+            10 + 7_001,
+        );
+        assert!(
+            t.sigil_state.as_ref().unwrap().form.is_none(),
+            "the declared duration closes a form whose revert was missed"
+        );
+    }
+
+    #[test]
+    fn sigil_hit_after_revert_prices_with_the_activations_captured_form() {
+        // Sharktooth Sigil (0x7B73): a transformed volley fired while the shark
+        // form was up is still priced from the form's burst if its hit lands
+        // after the skin has reverted.
+        use crate::assets::ProjectileBurstEffect;
+        if let Some(dir) = crate::assets::find_assets_dir() {
+            get_asset_manager().set_assets_dir(&dir);
+        }
+        let Some(effects) = get_asset_manager().ability_effects(0x7b73) else {
+            return;
+        };
+        let Some(switch) = effects.switch.as_ref() else {
+            return;
+        };
+        let Some(form_skin) = switch.transform_skin else {
+            return;
+        };
+        let Some(meter) = effects.meter().copied() else {
+            return;
+        };
+        let normal_skin = if form_skin == 40912 { 40913 } else { 40912 };
+
+        let mut t = CombatTracker::new();
+        t.on_map_change("Mad Lab", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 500_000),
+                    stat(StatType::HP, 500_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    stat(StatType::Inventory1, 0x7b73),
+                    stat(StatType::SkinId, normal_skin),
+                    stat(StatType::Speed, 60),
+                    stat(StatType::Attack, 100),
+                    stat(StatType::Dexterity, 60),
+                ],
+            ),
+            10,
+        );
+        {
+            let obj = t.objects.get_mut(&1000).expect("local object");
+            obj.ability_meter = meter.max_value as i32;
+            obj.ability_meter_seen = true;
+        }
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    stat(StatType::Inventory1, 0x7b73),
+                    stat(StatType::SkinId, normal_skin),
+                ],
+            ),
+            20,
+        );
+        {
+            let obj = t.objects.get_mut(&1000).expect("local object");
+            obj.ability_meter = 0;
+        }
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    stat(StatType::SkinId, form_skin),
+                    stat(StatType::Inventory1, 0x7b73),
+                ],
+            ),
+            30,
+        );
+        assert!(
+            t.sigil_state
+                .as_ref()
+                .and_then(|s| s.form.as_ref())
+                .is_some(),
+            "the spent meter and form skin open the shark form"
+        );
+
+        t.on_use_item(0x7b73, 0.0, 0.0, 1, 40);
+        t.on_object_status(
+            1000,
+            &status(1000, vec![stat(StatType::SkinId, normal_skin)]),
+            50,
+        );
+        assert!(
+            t.sigil_state.as_ref().unwrap().form.is_none(),
+            "reverting the skin ends the form before the hit lands"
+        );
+
+        let (transformed, charging) = {
+            let local = t.objects.get(&1000).expect("local object");
+            let price = |bursts: &[ProjectileBurstEffect]| -> i32 {
+                let burst = bursts
+                    .iter()
+                    .max_by_key(|b| {
+                        let stat = b
+                            .scaling_stat
+                            .and_then(|s| local.effective_scaling_stat(s))
+                            .unwrap_or(0);
+                        b.shots_for(stat)
+                    })
+                    .expect("burst");
+                let stat = burst
+                    .scaling_stat
+                    .and_then(|s| local.effective_scaling_stat(s))
+                    .unwrap_or(0);
+                (burst.min_for(stat) + burst.max_for(stat)) / 2
+            };
+            (price(&switch.bursts), price(&effects.normal_bursts))
+        };
+        assert_ne!(
+            transformed, charging,
+            "the asset's two modes must price differently for this test"
+        );
+
+        t.on_local_hit(500, 90, 1000, 1000, 60);
+        // A later normal activation prices the charging burst.
+        t.on_use_item(0x7b73, 0.0, 0.0, 0, 100);
+        t.on_local_hit(500, 91, 1000, 1000, 110);
+        let done = t.on_map_change("Nexus", 0, 200, &[]);
+        let local = done[0]
+            .participants
+            .iter()
+            .find(|p| p.is_local)
+            .expect("local");
+        assert_eq!(
+            local.damage,
+            transformed as i64 + charging as i64,
+            "the reverted-form hit keeps the transformed price ({transformed}), \
+             and the later charging hit uses the normal price ({charging})"
+        );
     }
 
     fn stat(id: StatType, value: i32) -> StatData {
@@ -7689,9 +8595,10 @@ mod tests {
                     damage_taken_hits: 1,
                     ..Default::default()
                 };
-                accum
-                    .damage_by_equipment
-                    .insert(([123, 456, 789, 100], Default::default()), (900, 10));
+                accum.damage_by_equipment.insert(
+                    LoadoutKey::from_gear([123, 456, 789, 100], &Default::default()),
+                    (900, 10),
+                );
                 accum.summons.insert(
                     1,
                     SummonAccum {
@@ -7812,6 +8719,73 @@ mod tests {
         assert_eq!(alice_pet.pet_type, 1234);
         assert_eq!(alice_pet.abilities, vec![404, 407]);
         assert_eq!(bob.pet.as_ref().expect("Bob pet matched").pet_type, 5678);
+    }
+
+    #[test]
+    fn pet_uses_skin_id_and_owner_object_id_over_proximity() {
+        let mut t = CombatTracker::new();
+        t.on_map_change("Mad Lab", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![stat(StatType::MaxHP, 300_000), stat(StatType::HP, 300_000)],
+            ),
+            100,
+        );
+        t.on_object_spawn(
+            600,
+            0x0321,
+            &status_at(600, 10.0, 10.0, vec![name_stat("Alice")]),
+            100,
+        );
+        t.on_object_spawn(
+            700,
+            0x0321,
+            &status_at(700, 50.0, 50.0, vec![name_stat("Bob")]),
+            100,
+        );
+
+        // Bob's pet is standing right next to Alice, but PetOwnerObjectId (114)
+        // names Bob (700) and SkinId (25) carries the renderable skin (32885).
+        t.on_object_spawn(
+            800,
+            32633,
+            &status_at(
+                800,
+                10.1,
+                10.1,
+                vec![
+                    stat(StatType::PetType, 32633),
+                    stat(StatType::SkinId, 32885),
+                    stat(StatType::PetOwnerObjectId, 700),
+                    stat(StatType::PetFirstAbilityType, 407),
+                ],
+            ),
+            100,
+        );
+        t.on_damage(500, 600, 5000, 200);
+        t.on_damage(500, 700, 5000, 200);
+        t.on_local_hit(500, 7, 1000, 1000, 250);
+        t.on_object_status(500, &status(500, vec![stat(StatType::HP, 0)]), 500);
+
+        let done = t.on_tick(500);
+        let alice = done[0]
+            .participants
+            .iter()
+            .find(|p| p.name == "Alice")
+            .expect("Alice");
+        let bob = done[0]
+            .participants
+            .iter()
+            .find(|p| p.name == "Bob")
+            .expect("Bob");
+        assert!(alice.pet.is_none());
+        let bob_pet = bob.pet.as_ref().expect("Bob pet matched via stat 114");
+        assert_eq!(bob_pet.pet_type, 32885);
+        assert_eq!(bob_pet.abilities, vec![407]);
     }
 
     #[test]
@@ -8062,7 +9036,9 @@ mod tests {
         let mut t = CombatTracker::new();
         // Participant 3 is still in view -> Present.
         t.objects.insert(3, TrackedObject::default());
-        // Participant 1 left near (10,10); a grave spawned close by -> Died.
+        // Participant 1 left near (10,10) and was confirmed dead by the
+        // PlayerDeath notification, which carried no type; a nearby grave then
+        // supplies the sprite -> Died.
         t.departures.insert(
             1,
             Departure {
@@ -8086,12 +9062,11 @@ mod tests {
             y: 9.7,
             time: 1_300,
         });
+        t.on_remote_death("One", "a Spider", 0, 1_000);
 
-        let mut ps = vec![
-            participant(1, false),
-            participant(2, false),
-            participant(3, false),
-        ];
+        let mut p1 = participant(1, false);
+        p1.name = "One".into();
+        let mut ps = vec![p1, participant(2, false), participant(3, false)];
         t.resolve_end_statuses(&mut ps, 0, 5_000, 0, false);
 
         assert_eq!(
@@ -8140,8 +9115,14 @@ mod tests {
             y: 12.1,
             time: 1_100,
         });
+        t.on_remote_death("One", "a Spider", 0, 1_000);
+        t.on_remote_death("Two", "a Spider", 0, 1_000);
 
-        let mut ps = vec![participant(1, false), participant(2, false)];
+        let mut p1 = participant(1, false);
+        p1.name = "One".into();
+        let mut p2 = participant(2, false);
+        p2.name = "Two".into();
+        let mut ps = vec![p1, p2];
         t.resolve_end_statuses(&mut ps, 0, 5_000, 0, false);
 
         assert_eq!(
@@ -8186,9 +9167,11 @@ mod tests {
             y: 10.0,
             time: 1_100,
         });
-        // Both deaths were broadcast during the fight window.
-        t.on_remote_death("Zannmp", "Oryx the Mad God", 1_050);
-        t.on_remote_death("Yumiho", "Oryx the Mad God", 1_050);
+        // Both deaths were broadcast during the fight window. Neither packet
+        // carried a type in this legacy-style case, so the one available grave
+        // supplies the sprite for one of them.
+        t.on_remote_death("Zannmp", "Oryx the Mad God", 0, 1_050);
+        t.on_remote_death("Yumiho", "Oryx the Mad God", 0, 1_050);
 
         let mut p1 = participant(1, false);
         p1.name = "Zannmp".into();
@@ -8224,13 +9207,14 @@ mod tests {
     #[test]
     fn remote_death_broadcasts_are_queued_for_persistence() {
         let mut t = CombatTracker::new();
-        t.on_remote_death("Pillar", "Oryx the Mad God", 1_234);
+        t.on_remote_death("Pillar", "Oryx the Mad God", 1837, 1_234);
         // A broadcast carrying no player name persists nothing.
-        t.on_remote_death("   ", "a Spider", 2_000);
+        t.on_remote_death("   ", "a Spider", 0, 2_000);
         let queued = t.take_pending_death_broadcasts();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].player, "Pillar");
         assert_eq!(queued[0].killer, "Oryx the Mad God");
+        assert_eq!(queued[0].grave_type, 1837);
         assert_eq!(queued[0].time, 1_234);
         assert!(t.take_pending_death_broadcasts().is_empty());
     }
@@ -8248,12 +9232,146 @@ mod tests {
                 time: 1_000,
             },
         );
-        t.on_remote_death("Later", "Oryx the Mad God", 500_000);
+        t.on_remote_death("Later", "Oryx the Mad God", 1837, 500_000);
         let mut p1 = participant(1, false);
         p1.name = "Later".into();
         let mut ps = vec![p1];
         t.resolve_end_statuses(&mut ps, 0, 5_000, 0, false);
         assert_eq!(ps[0].end_status, ParticipantEndStatus::Nexused);
+    }
+
+    #[test]
+    fn end_status_death_at_next_boss_does_not_mark_the_previous_fight() {
+        // The reported Zlenkku/Gunaj case: they cleared an earlier boss alive,
+        // then died at the next boss a few seconds later. The next death must
+        // not be applied to the previous fight's roster even though both are
+        // within the old 15s grave-correlation window.
+        let mut t = CombatTracker::new();
+        t.departures.insert(
+            1,
+            Departure {
+                x: 10.0,
+                y: 10.0,
+                time: 4_000,
+            },
+        );
+        t.on_remote_death("NextBoss", "Oryx the Mad God", 1837, 12_000);
+        let mut p1 = participant(1, false);
+        p1.name = "NextBoss".into();
+        let mut ps = vec![p1];
+        t.resolve_end_statuses(&mut ps, 0, 5_000, 0, false);
+        assert_eq!(ps[0].end_status, ParticipantEndStatus::Nexused);
+    }
+
+    #[test]
+    fn end_status_death_just_after_finalize_still_counts() {
+        // A PlayerDeath notification can trail the boss-death event by a packet
+        // or two. The small tail keeps that same-fight death.
+        let mut t = CombatTracker::new();
+        t.departures.insert(
+            1,
+            Departure {
+                x: 10.0,
+                y: 10.0,
+                time: 4_000,
+            },
+        );
+        t.on_remote_death("SameFight", "Oryx the Mad God", 1837, 5_500);
+        let mut p1 = participant(1, false);
+        p1.name = "SameFight".into();
+        let mut ps = vec![p1];
+        t.resolve_end_statuses(&mut ps, 0, 5_000, 0, false);
+        assert_eq!(
+            ps[0].end_status,
+            ParticipantEndStatus::Died { grave_type: 1837 }
+        );
+    }
+
+    #[test]
+    fn departure_without_death_notification_near_grave_stays_nexused() {
+        // The Aifumi case: a living player's object leaves the observer's view
+        // (a desync, teleport, or simply walking out of range) just as another
+        // player's grave is nearby. Proximity alone must never mark them dead.
+        let mut t = CombatTracker::new();
+        t.departures.insert(
+            1,
+            Departure {
+                x: 10.0,
+                y: 10.0,
+                time: 1_000,
+            },
+        );
+        t.recent_graves.push_back(GraveSpawn {
+            grave_type: 1837,
+            x: 10.1,
+            y: 10.0,
+            time: 1_100,
+        });
+
+        let mut ps = vec![participant(1, false)];
+        t.resolve_end_statuses(&mut ps, 0, 5_000, 0, false);
+
+        assert_eq!(ps[0].end_status, ParticipantEndStatus::Nexused);
+        assert_eq!(
+            t.recent_graves.len(),
+            1,
+            "the unknown grave stays unclaimed"
+        );
+    }
+
+    #[test]
+    fn notification_grave_type_wins_over_nearby_grave() {
+        // The PlayerDeath notification's picture_type is the exact grave. A
+        // nearby grave belonging to another player must not override it.
+        let mut t = CombatTracker::new();
+        t.departures.insert(
+            1,
+            Departure {
+                x: 10.0,
+                y: 10.0,
+                time: 1_000,
+            },
+        );
+        t.recent_graves.push_back(GraveSpawn {
+            grave_type: 1830,
+            x: 10.1,
+            y: 10.0,
+            time: 1_100,
+        });
+        t.on_remote_death("One", "a Spider", 1837, 1_000);
+
+        let mut p1 = participant(1, false);
+        p1.name = "One".into();
+        let mut ps = vec![p1];
+        t.resolve_end_statuses(&mut ps, 0, 5_000, 0, false);
+
+        assert_eq!(
+            ps[0].end_status,
+            ParticipantEndStatus::Died { grave_type: 1837 }
+        );
+        assert_eq!(
+            t.recent_graves.len(),
+            1,
+            "the notification supplied the type, so the nearby grave was not claimed"
+        );
+    }
+
+    #[test]
+    fn notification_without_departure_is_died_with_exact_grave() {
+        // A PlayerDeath notification is enough on its own even when the object
+        // removal was never observed as a departure.
+        let mut t = CombatTracker::new();
+        t.on_remote_death("One", "a Spider", 1837, 1_000);
+
+        let mut p1 = participant(1, false);
+        p1.name = "One".into();
+        let mut ps = vec![p1];
+        t.resolve_end_statuses(&mut ps, 0, 5_000, 0, false);
+
+        assert_eq!(
+            ps[0].end_status,
+            ParticipantEndStatus::Died { grave_type: 1837 }
+        );
     }
 
     #[test]
@@ -8350,6 +9468,8 @@ mod tests {
             scaling_stat: ScalingStat::Wisdom,
             duration: 2.4,
             extra_shots: 2,
+            on_shoot: false,
+            required_condition_bit: 0,
         };
         let mut t = CombatTracker::new();
         t.on_map_change("Mad Lab", 42, 0, &[]);
@@ -8400,6 +9520,61 @@ mod tests {
         // primary: 1000 + 100 (main) + 200 (procs) = 1300
         // secondary: 1000 + 100 (main) = 1100  (procs NOT re-credited)
         assert_eq!(local.damage, 2400);
+    }
+
+    #[test]
+    fn lethal_strike_without_extra_shots_credits_no_side_procs() {
+        // Sharktooth Sigil's shark form grants Lethal Strike without declaring
+        // any side-projectile BulletCreate entries (extra_shots == 0), so a hit
+        // gets only the main-shot bonus. Simulating two procs would credit it
+        // three times.
+        use crate::assets::ScalingStat;
+        let params = LethalStrikeParams {
+            ignore_flat: 25.0,
+            ignore_perc: 0.0,
+            stat_mod_flat: 0.0,
+            stat_mod_perc: 0.0,
+            stat_mod_scaling_min: 50.0,
+            scaling_stat: ScalingStat::Speed,
+            duration: 7.0,
+            extra_shots: 0,
+            on_shoot: false,
+            required_condition_bit: 0,
+        };
+        let mut t = CombatTracker::new();
+        t.on_map_change("Mad Lab", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 500_000),
+                    stat(StatType::HP, 500_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        t.lethal_strike_windows.push_back((0, 10_000));
+        t.pending_shots.insert(
+            10,
+            PendingShot {
+                base_damage: 1000,
+                shot_time: 100,
+                lethal_strike: Some((params, 0)),
+                ..Default::default()
+            },
+        );
+        t.on_local_hit(500, 10, 1000, 1000, 100);
+        let done = t.on_map_change("Nexus", 0, 200, &[]);
+        let local = done[0]
+            .participants
+            .iter()
+            .find(|p| p.is_local)
+            .expect("local");
+        assert_eq!(local.damage, 1025, "1000 base + one 25 main bonus");
     }
 
     #[test]
@@ -9447,6 +10622,59 @@ mod tests {
             done.iter().any(|cf| cf.boss_name == "Orb of Light"),
             "aggregated orb row must finalize on the boss kill, before any map change",
         );
+    }
+
+    #[test]
+    fn sunken_treasure_groups_jewel_angler_adds_as_one_aux_row() {
+        let mut t = CombatTracker::new();
+        t.on_map_change("Realm", 1, 0, &[]);
+        t.on_player_loaded(1000, 1);
+        t.on_object_spawn(
+            500,
+            34519,
+            &status(
+                500,
+                vec![stat(StatType::MaxHP, 250_000), stat(StatType::HP, 250_000)],
+            ),
+            0,
+        );
+        t.on_damage(500, 600, 1000, 10);
+        t.on_local_hit(500, 7, 1000, 1000, 12);
+        // Two Jewel Angler add-on instances fought alongside the Treasure.
+        for (id, at) in [(700, 15), (701, 20)] {
+            t.on_object_spawn(
+                id,
+                34520,
+                &status(
+                    id,
+                    vec![stat(StatType::MaxHP, 15_000), stat(StatType::HP, 15_000)],
+                ),
+                at,
+            );
+            t.on_damage(id, 600, 5000, at + 1);
+            t.on_local_hit(id, 8, 1000, 1000, at + 2);
+        }
+        assert_eq!(
+            t.fights.len(),
+            1,
+            "Jewel Anglers must not create standalone fights"
+        );
+        t.on_object_status(500, &status(500, vec![stat(StatType::HP, 0)]), 30);
+        let treasure = t.on_object_removed(500, 35).expect("treasure finalized");
+        assert_eq!(treasure.boss_object_type, 34519);
+        assert!(treasure.killed);
+        assert_eq!(treasure.encounter_id.as_deref(), Some("sunken_treasure"));
+        let done = t.on_tick(45);
+        let anglers: Vec<_> = done
+            .iter()
+            .filter(|cf| cf.boss_name == "Jewel Angler")
+            .collect();
+        assert_eq!(anglers.len(), 1, "Jewel Anglers aggregate into one row");
+        let angler = anglers[0];
+        assert_eq!(angler.boss_object_type, 34520);
+        assert_eq!(angler.aux_member_count, Some(2));
+        assert_eq!(angler.encounter_id.as_deref(), Some("sunken_treasure"));
+        assert_eq!(angler.encounter_run_id, treasure.encounter_run_id);
     }
 
     #[test]
@@ -10540,16 +11768,19 @@ mod tests {
     fn weapon_buckets_aggregate_by_weapon_across_loadouts() {
         // The same weapon fired with two different armors must read as one row;
         // the enchant that was on the weapon rides with it.
-        let mut buckets: HashMap<([i32; 4], [Vec<u16>; 4]), (i64, u64)> = HashMap::new();
+        let mut buckets: HashMap<LoadoutKey, (i64, u64)> = HashMap::new();
         buckets.insert(
-            ([100, 1, 2, 3], [vec![7], vec![], vec![], vec![]]),
+            LoadoutKey::from_gear([100, 1, 2, 3], &[vec![7], vec![], vec![], vec![]]),
             (500, 5),
         );
         buckets.insert(
-            ([100, 1, 9, 3], [vec![7], vec![], vec![], vec![]]),
+            LoadoutKey::from_gear([100, 1, 9, 3], &[vec![7], vec![], vec![], vec![]]),
             (300, 3),
         );
-        buckets.insert(([200, 1, 2, 3], [vec![], vec![], vec![], vec![]]), (100, 2));
+        buckets.insert(
+            LoadoutKey::from_gear([200, 1, 2, 3], &[vec![], vec![], vec![], vec![]]),
+            (100, 2),
+        );
         let mut ls = HashMap::new();
         ls.insert((WeaponIdentity::new(100, &[7]), 2855), (250i64, 4u64));
         ls.insert((WeaponIdentity::new(100, &[7]), 2600), (90i64, 2u64));
@@ -10589,13 +11820,13 @@ mod tests {
         // Two copies of the same weapon id with different enchants were fired in
         // one fight. Parent rows are distinct; the pattern/LS/proc subsets must
         // attach to their own copy instead of whichever row is visited first.
-        let mut buckets: HashMap<([i32; 4], [Vec<u16>; 4]), (i64, u64)> = HashMap::new();
+        let mut buckets: HashMap<LoadoutKey, (i64, u64)> = HashMap::new();
         buckets.insert(
-            ([100, -1, -1, -1], [vec![1], vec![], vec![], vec![]]),
+            LoadoutKey::from_gear([100, -1, -1, -1], &[vec![1], vec![], vec![], vec![]]),
             (1_000, 10),
         );
         buckets.insert(
-            ([100, -1, -1, -1], [vec![2], vec![], vec![], vec![]]),
+            LoadoutKey::from_gear([100, -1, -1, -1], &[vec![2], vec![], vec![], vec![]]),
             (1_000, 10),
         );
         let mut patterns = HashMap::new();
@@ -10660,7 +11891,7 @@ mod tests {
             7,
             PendingShot {
                 base_damage: 100,
-                shot_gear: ([3073, -1, -1, -1], Default::default()),
+                shot_gear: LoadoutKey::from_gear([3073, -1, -1, -1], &Default::default()),
                 enchant_source: Some(0x4008),
                 raw_projectile_id: 1,
                 ..Default::default()
@@ -10696,12 +11927,15 @@ mod tests {
     fn a_weapon_bucket_without_enchants_merges_into_its_enchanted_row() {
         // A hit recorded before the weapon's enchant list arrived must not show as
         // a second, one-hit line for the same weapon.
-        let mut buckets: HashMap<([i32; 4], [Vec<u16>; 4]), (i64, u64)> = HashMap::new();
+        let mut buckets: HashMap<LoadoutKey, (i64, u64)> = HashMap::new();
         buckets.insert(
-            ([100, 1, 2, 3], [vec![7], vec![], vec![], vec![]]),
+            LoadoutKey::from_gear([100, 1, 2, 3], &[vec![7], vec![], vec![], vec![]]),
             (500, 5),
         );
-        buckets.insert(([100, 1, 9, 3], [vec![], vec![], vec![], vec![]]), (50, 1));
+        buckets.insert(
+            LoadoutKey::from_gear([100, 1, 9, 3], &[vec![], vec![], vec![], vec![]]),
+            (50, 1),
+        );
         let weapons =
             aggregate_weapons(&buckets, &HashMap::new(), &HashMap::new(), &HashMap::new());
         assert_eq!(
@@ -10750,7 +11984,7 @@ mod tests {
         t.pending_shots.insert(
             7,
             PendingShot {
-                shot_gear: ([MAIN, -1, -1, -1], Default::default()),
+                shot_gear: LoadoutKey::from_gear([MAIN, -1, -1, -1], &Default::default()),
                 ..Default::default()
             },
         );
@@ -10787,7 +12021,7 @@ mod tests {
         // A consumable use immediately before the jump, so the change is sourced
         // to it (the item name may be unresolvable in tests, so only the inferred
         // marker is asserted).
-        t.on_use_item(0x0B50, 0.0, 0.0, 15);
+        t.on_use_item(0x0B50, 0.0, 0.0, 0, 15);
         t.on_object_status(1000, &status(1000, vec![stat(StatType::Attack, 80)]), 20);
 
         let changes: Vec<(&str, i32, i32)> = t
@@ -10907,11 +12141,11 @@ mod tests {
             10,
         );
 
-        t.on_use_item(999, 0.0, 0.0, 100);
+        t.on_use_item(999, 0.0, 0.0, 0, 100);
         // Damage the server itself attributed to the local player afterwards.
         t.on_damage(500, 1000, 700, 120);
         // A second activation with no packet-borne damage in its window.
-        t.on_use_item(999, 0.0, 0.0, 400);
+        t.on_use_item(999, 0.0, 0.0, 0, 400);
 
         let acts = t.ability_activations_for(0, 1_000, FightDestination::Boss(500));
         assert_eq!(acts.len(), 2);
@@ -10931,6 +12165,58 @@ mod tests {
         // The packet is still the fight's own packet-borne figure.
         let p = &t.fights.get(&500).unwrap().attackers[&1000];
         assert_eq!((p.packet_damage, p.packet_hits), (700, 1));
+    }
+
+    #[test]
+    fn trap_packet_damage_is_credited_to_the_trap_activation() {
+        // Trap damage is owner-credited DamagePacket (bulletId 0), not a shot.
+        // Once the trap declares a server-applied window, both the trigger hit
+        // and the delayed bomb belong to the activation instead of staying in
+        // packet_damage.
+        let mut t = CombatTracker::new();
+        t.on_map_change("Sprite World", 1, 0, &[]);
+        t.on_player_loaded(1000, 1);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 12_000),
+                    stat(StatType::HP, 12_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![name_stat("You"), stat(StatType::Inventory1, 0x205e)],
+            ),
+            10,
+        );
+        // The activation and the window its item declares (Depthchaser Trap:
+        // throw 0.6s + lifetime 8s + bomb 0.8s + grace).
+        t.local_ability_uses.push_back(LocalAbilityUse {
+            time_ms: 100,
+            item_id: 0x205e,
+            enchants: Vec::new(),
+            server_effect_window_ms: Some(10_000),
+            form_skin: None,
+        });
+        // Trigger hit, then the delayed bomb.
+        t.on_damage(500, 1000, 700, 1_000);
+        t.on_damage(500, 1000, 900, 1_500);
+
+        let acts = t.ability_activations_for(0, 2_000, FightDestination::Boss(500));
+        assert_eq!(acts.len(), 1);
+        assert_eq!((acts[0].damage, acts[0].hits), (1_600, 2));
+        // The packets are still the fight's packet-borne figure; crediting them
+        // to the activation must not remove or duplicate them.
+        let p = &t.fights.get(&500).unwrap().attackers[&1000];
+        assert_eq!((p.packet_damage, p.packet_hits), (1_600, 2));
     }
 
     #[test]
@@ -10998,7 +12284,7 @@ mod tests {
             ),
             10,
         );
-        t.on_use_item(777, 0.0, 0.0, 100);
+        t.on_use_item(777, 0.0, 0.0, 0, 100);
         // The volley's per-bullet pre-defense damage, as on_ally_shot registers it
         // for the local player's own server-fired bullets.
         t.pending_server_shots.insert(5, (300, false, 777));
@@ -11017,6 +12303,151 @@ mod tests {
             p.damage_by_equipment.is_empty(),
             "a spell volley is not the weapon's self-computed damage"
         );
+    }
+
+    #[test]
+    fn midnight_star_afterimage_volley_is_credited_to_the_ability() {
+        // Midnight Star's afterimages are server-fired bullets whose
+        // `ServerPlayerShoot` names the afterimage proc item, not the star
+        // itself. Their hits still belong to the star's activation, otherwise
+        // only the main projectile lands on the ability row.
+        use crate::assets::get_asset_manager;
+        let Some(dir) = crate::assets::find_assets_dir() else {
+            eprintln!("skipping: game assets not available");
+            return;
+        };
+        let am = get_asset_manager();
+        am.set_assets_dir(&dir);
+        if !am.try_load() {
+            eprintln!("skipping: game assets not available");
+            return;
+        }
+        let Some(effects) = am.ability_effects(2326) else {
+            eprintln!("skipping: Midnight Star not in assets");
+            return;
+        };
+        let Some(&afterimage) = effects.bullet_create_children.first() else {
+            panic!("Midnight Star should record its afterimage container items");
+        };
+        assert_eq!(afterimage, 55398, "Midnight Star Proc 80");
+        assert!(am.weapon_projectile(afterimage, 0).is_some());
+
+        let mut t = CombatTracker::new();
+        t.on_map_change("Sprite World", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 12_000),
+                    stat(StatType::HP, 12_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![name_stat("You"), stat(StatType::Inventory1, 2326)],
+            ),
+            10,
+        );
+        t.on_use_item(2326, 0.0, 0.0, 0, 100);
+        t.on_ally_shot(1000, 0, 10, 1, 450, afterimage, 0);
+        t.on_local_hit(500, 10, 1000, 1000, 150);
+
+        let acts = t.ability_activations_for(0, 1_000, FightDestination::Boss(500));
+        assert_eq!(acts.len(), 1);
+        assert_eq!(
+            (acts[0].item_id, acts[0].damage, acts[0].hits),
+            (2326, 450, 1),
+            "the afterimage hit belongs to Midnight Star's activation"
+        );
+        let p = &t.fights.get(&500).unwrap().attackers[&1000];
+        assert_eq!((p.damage, p.hits), (450, 1));
+        assert!(
+            p.damage_by_equipment.is_empty(),
+            "the afterimage is ability damage, not a weapon bucket"
+        );
+    }
+
+    #[test]
+    fn midnight_star_afterimage_client_shot_is_credited_to_the_ability() {
+        // The same child-item mapping applies when the client itself fires the
+        // afterimage projectile via PlayerShoot.
+        use crate::assets::get_asset_manager;
+        let Some(dir) = crate::assets::find_assets_dir() else {
+            eprintln!("skipping: game assets not available");
+            return;
+        };
+        let am = get_asset_manager();
+        am.set_assets_dir(&dir);
+        if !am.try_load() {
+            eprintln!("skipping: game assets not available");
+            return;
+        }
+        let Some(effects) = am.ability_effects(2326) else {
+            eprintln!("skipping: Midnight Star not in assets");
+            return;
+        };
+        let Some(&afterimage) = effects.bullet_create_children.first() else {
+            panic!("Midnight Star should record its afterimage container items");
+        };
+
+        let mut t = CombatTracker::new();
+        t.on_map_change("Sprite World", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 12_000),
+                    stat(StatType::HP, 12_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        t.on_object_status(
+            1000,
+            &status(
+                1000,
+                vec![
+                    name_stat("You"),
+                    stat(StatType::Attack, 65),
+                    stat(StatType::Speed, 70),
+                    stat(StatType::Inventory1, 2326),
+                ],
+            ),
+            10,
+        );
+        t.on_use_item(2326, 0.0, 0.0, 0, 100);
+        t.on_local_shot(afterimage, -1, 10, 100, 0.0, 0.0, 0.0, 110);
+        assert_eq!(
+            t.pending_shots
+                .get(&10)
+                .expect("shot recorded")
+                .ability_item,
+            Some(2326),
+            "the afterimage shot is attributed to Midnight Star"
+        );
+        t.on_local_hit(500, 10, 1000, 1000, 150);
+
+        let acts = t.ability_activations_for(0, 1_000, FightDestination::Boss(500));
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].item_id, 2326);
+        assert_eq!(acts[0].hits, 1);
+        assert!(acts[0].damage > 0);
+        let p = &t.fights.get(&500).unwrap().attackers[&1000];
+        assert_eq!(p.damage, acts[0].damage);
+        assert!(p.damage_by_equipment.is_empty());
+        assert!(p.damage_by_pattern.is_empty());
     }
 
     #[test]
@@ -11049,7 +12480,7 @@ mod tests {
             9,
             PendingShot {
                 base_damage: 1000,
-                shot_gear: ([-1, 0xC07, -1, -1], Default::default()),
+                shot_gear: LoadoutKey::from_gear([-1, 0xC07, -1, -1], &Default::default()),
                 ability_item: Some(0xC07),
                 ..Default::default()
             },
@@ -11105,7 +12536,7 @@ mod tests {
             9,
             PendingShot {
                 base_damage: 1000,
-                shot_gear: ([-1, 0xC07, -1, -1], Default::default()),
+                shot_gear: LoadoutKey::from_gear([-1, 0xC07, -1, -1], &Default::default()),
                 ability_item: Some(0xC07),
                 ..Default::default()
             },
@@ -11159,7 +12590,7 @@ mod tests {
             .expect("the ability's shot recorded");
         assert_eq!(shot.ability_item, Some(0xC07));
         assert_eq!(
-            shot.shot_gear.0[WEAPON_SLOT], 3072,
+            shot.shot_gear.0[WEAPON_SLOT].item_id, 3072,
             "the weapon slot keeps the equipped weapon, not the firing ability"
         );
         assert!(
@@ -11210,7 +12641,7 @@ mod tests {
             shot.ability_item, None,
             "an item in the weapon slot is a weapon, whatever else is equipped"
         );
-        assert_eq!(shot.shot_gear.0[WEAPON_SLOT], 0xC07);
+        assert_eq!(shot.shot_gear.0[WEAPON_SLOT].item_id, 0xC07);
     }
 
     #[test]
@@ -11220,10 +12651,12 @@ mod tests {
         // Rolling the bare projectile range values every shot at about half its
         // damage, which is what made a quiver-only solo read 49% of a boss's HP.
         use crate::assets::get_asset_manager;
-        if let Some(dir) = crate::assets::find_assets_dir() {
-            get_asset_manager().set_assets_dir(&dir);
-        }
+        let Some(dir) = crate::assets::find_assets_dir() else {
+            eprintln!("skipping: game assets not available");
+            return;
+        };
         let am = get_asset_manager();
+        am.set_assets_dir(&dir);
         if !am.try_load() {
             eprintln!("skipping: game assets not available");
             return;
@@ -11386,7 +12819,7 @@ mod tests {
             ),
             10,
         );
-        t.on_use_item(0x04b3, 0.0, 0.0, 1_000);
+        t.on_use_item(0x04b3, 0.0, 0.0, 0, 1_000);
         // Nova pulses 0.28s and 2.5s later (inside the mushroom's life)...
         t.on_damage(500, 1000, 1_088, 1_280);
         t.on_damage(500, 1000, 1_088, 3_500);
@@ -12255,6 +13688,8 @@ mod tests {
             scaling_stat: ScalingStat::Vitality,
             duration: 2.4,
             extra_shots: 2,
+            on_shoot: false,
+            required_condition_bit: 0,
         };
         let mut t = CombatTracker::new();
         t.on_map_change("Mad Lab", 42, 0, &[]);
@@ -12320,6 +13755,106 @@ mod tests {
             .expect("local");
         // weapon 1000 - 65 DEF = 935, plus the main bonus and both side procs.
         assert_eq!(local.damage, 935 + 3 * 476);
+    }
+
+    #[test]
+    fn on_shoot_lethal_strike_applies_without_a_post_sneak_window() {
+        // Cloak of the Deep grants LS on every shot while Stasis Immune is
+        // held, not from a post-decloak window. It also fires real BulletCreate
+        // projectiles, so no invisible side procs may be simulated here.
+        use crate::assets::ScalingStat;
+        let params = LethalStrikeParams {
+            ignore_flat: 100.0,
+            ignore_perc: 0.0,
+            stat_mod_flat: 0.0,
+            stat_mod_perc: 0.0,
+            stat_mod_scaling_min: 0.0,
+            scaling_stat: ScalingStat::Wisdom,
+            duration: 1.4,
+            extra_shots: 9,
+            on_shoot: true,
+            required_condition_bit: COND_STASIS_IMMUNE,
+        };
+        let mut t = CombatTracker::new();
+        t.on_map_change("Mad Lab", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 500_000),
+                    stat(StatType::HP, 500_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        // No window is opened: on-shoot LS must not depend on one.
+        t.pending_shots.insert(
+            10,
+            PendingShot {
+                base_damage: 1000,
+                shot_time: 100,
+                lethal_strike: Some((params, 0)),
+                ..Default::default()
+            },
+        );
+        t.on_local_hit(500, 10, 1000, 1000, 100);
+        let done = t.on_map_change("Nexus", 0, 200, &[]);
+        let local = done[0]
+            .participants
+            .iter()
+            .find(|p| p.is_local)
+            .expect("local");
+        // 1000 base + 100 main bonus; the nine real bubbles are separate hits.
+        assert_eq!(local.damage, 1100);
+    }
+
+    #[test]
+    fn server_fired_on_shoot_lethal_strike_bubbles_get_the_bonus() {
+        // The cloak's extra bubbles arrive as ServerPlayerShoot: their base is
+        // in the packet and the LS snapshot is carried alongside it.
+        use crate::assets::ScalingStat;
+        let params = LethalStrikeParams {
+            ignore_flat: 100.0,
+            ignore_perc: 0.0,
+            stat_mod_flat: 0.0,
+            stat_mod_perc: 0.0,
+            stat_mod_scaling_min: 0.0,
+            scaling_stat: ScalingStat::Wisdom,
+            duration: 1.4,
+            extra_shots: 9,
+            on_shoot: true,
+            required_condition_bit: COND_STASIS_IMMUNE,
+        };
+        let mut t = CombatTracker::new();
+        t.on_map_change("Mad Lab", 42, 0, &[]);
+        t.on_player_loaded(1000, 42);
+        t.on_object_spawn(
+            500,
+            0x10E4,
+            &status(
+                500,
+                vec![
+                    stat(StatType::MaxHP, 500_000),
+                    stat(StatType::HP, 500_000),
+                    stat(StatType::Defense, 0),
+                ],
+            ),
+            0,
+        );
+        t.pending_server_shots.insert(5, (1000, false, 0x51ad));
+        t.pending_server_ls.insert(5, (params, 0));
+        t.on_local_hit(500, 5, 1000, 1000, 100);
+        let done = t.on_map_change("Nexus", 0, 200, &[]);
+        let local = done[0]
+            .participants
+            .iter()
+            .find(|p| p.is_local)
+            .expect("local");
+        assert_eq!(local.damage, 1100);
     }
 
     #[test]
@@ -12637,10 +14172,12 @@ mod tests {
         // damage pool past anything dealt, so the overkill trim let the card read
         // 24,225 for an 18,500 boss.
         use crate::assets::get_asset_manager;
-        if let Some(dir) = crate::assets::find_assets_dir() {
-            get_asset_manager().set_assets_dir(&dir);
-        }
+        let Some(dir) = crate::assets::find_assets_dir() else {
+            eprintln!("skipping: game assets not available");
+            return;
+        };
         let am = get_asset_manager();
+        am.set_assets_dir(&dir);
         if !am.try_load() {
             eprintln!("skipping: game assets not available");
             return;
@@ -15350,6 +16887,7 @@ mod tests {
             item_id,
             enchants: Vec::new(),
             server_effect_window_ms: window_ms,
+            form_skin: None,
         }
     }
 
@@ -15996,6 +17534,7 @@ mod tests {
             item_id,
             enchants: enchants.to_vec(),
             server_effect_window_ms: None,
+            form_skin: None,
         }
     }
 

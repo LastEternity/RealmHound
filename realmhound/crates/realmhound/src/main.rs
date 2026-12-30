@@ -15,14 +15,15 @@ use realmhound_core::Settings;
 use std::fs;
 use std::sync::{mpsc, Arc, RwLock};
 use std::time::{Duration, Instant};
-use tracing::{info, Level};
-use tracing_subscriber::{filter::Targets, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing::info;
+use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 #[cfg(windows)]
 mod power_throttling;
 mod single_instance;
 
 mod app;
+mod async_slot;
 mod audio;
 mod capture_manager;
 mod client_process;
@@ -30,7 +31,9 @@ mod clipboard;
 mod discovery;
 #[cfg(target_os = "macos")]
 mod dock_icon;
+mod dungeon_sound;
 mod enchant_sound;
+mod image_clip;
 mod memo;
 mod modals;
 mod overlay;
@@ -46,6 +49,9 @@ mod tab_icons;
 mod ui_colors;
 mod ui_ext;
 mod virtual_list;
+
+#[cfg(test)]
+mod ui_perf_bench;
 
 #[cfg(test)]
 mod test_support {
@@ -125,7 +131,13 @@ fn main() -> Result<()> {
     // In release builds: log to file (no console window)
     let _guard = init_logging();
 
-    info!("{} v{} starting...", PKG_NAME, VERSION);
+    info!(
+        "[STARTUP] RealmHound v{} starting (os={}, arch={}, install={})",
+        VERSION,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        realmhound_core::install::detect_install_kind().label()
+    );
     #[cfg(feature = "latency-diagnostics")]
     info!(
         "[LATENCY] Diagnostic instrumentation enabled pipeline_age_warn_ms=500 \
@@ -406,8 +418,7 @@ fn format_memory(bytes: u64) -> String {
     }
 }
 
-#[cfg(all(feature = "latency-diagnostics", windows))]
-fn sanitize_system_label(value: &str) -> String {
+pub(crate) fn sanitize_system_label(value: &str) -> String {
     value
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -529,6 +540,9 @@ fn into_launch(resolution: StartupResolution) -> StartupLaunch {
         StartupResolution::Recovery(recovery) => {
             StartupLaunch::Recovery(recovery.into_error().to_string())
         }
+        StartupResolution::NeedsBridge { found_epoch } => {
+            StartupLaunch::NeedsBridge { found_epoch }
+        }
     }
 }
 
@@ -605,6 +619,12 @@ impl RootApp {
                 info!("[STARTUP] Recovery: {message}");
                 Box::new(BoundedApp::recovery(message))
             }
+            StartupLaunch::NeedsBridge { found_epoch } => {
+                info!(
+                    "[STARTUP] Existing data at compat epoch {found_epoch} requires bridge release"
+                );
+                Box::new(BoundedApp::needs_bridge(found_epoch, None))
+            }
         };
         Self {
             state: RootState::Active(app),
@@ -668,7 +688,7 @@ impl eframe::App for RootApp {
 
         if self.restore_maximized {
             self.restore_maximized = false;
-            info!("[WINDOW] Restoring maximized window state");
+            tracing::debug!("[WINDOW] Restoring maximized window state");
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
 
@@ -888,6 +908,9 @@ enum StartupLaunch {
     Discovery(DiscoveryStartup),
     /// A recoverable startup error, shown to the user.
     Recovery(String),
+    /// Existing data requires an intermediate bridge release before this build
+    /// may open it.
+    NeedsBridge { found_epoch: u32 },
 }
 
 /// Parse the `--wait-pid <pid>` argument a relaunch replacement carries, if any.
@@ -942,12 +965,22 @@ fn make_credential_store() -> Arc<dyn CredentialStore> {
     }
 }
 
-/// Bounded startup window for discovery and recovery. Opens no account-scoped
-/// resource.
+/// State for `BoundedApp::needs_bridge`: upfront self-updater blocker check and
+/// optional automatic step-down to the bridge release.
+struct BridgeState {
+    found_epoch: u32,
+    artifact: Option<realmhound_core::update::PlatformArtifact>,
+    updater: realmhound_core::update::SelfUpdater,
+    blocker: Option<String>,
+}
+
+/// Bounded startup window for discovery, recovery, and bridge-release gating.
+/// Opens no account-scoped resource.
 struct BoundedApp {
     heading: &'static str,
     message: String,
     discovery: Option<DiscoveryStartup>,
+    bridge: Option<BridgeState>,
     capture_handle: Option<discovery::DiscoveryCaptureHandle>,
     candidate_rx: Option<std::sync::mpsc::Receiver<discovery::DiscoveredCandidate>>,
     candidates: Vec<discovery::DiscoveredCandidate>,
@@ -963,6 +996,37 @@ impl BoundedApp {
             heading: "Startup recovery",
             message,
             discovery: None,
+            bridge: None,
+            capture_handle: None,
+            candidate_rx: None,
+            candidates: Vec::new(),
+            selected_idx: None,
+            action_error: None,
+            committed: false,
+        }
+    }
+
+    fn needs_bridge(
+        found_epoch: u32,
+        artifact: Option<realmhound_core::update::PlatformArtifact>,
+    ) -> Self {
+        let install_kind = realmhound_core::install::detect_install_kind();
+        let updater = realmhound_core::update::SelfUpdater::new(install_kind);
+        let blocker = updater.evaluate_blocker(artifact.as_ref());
+        Self {
+            heading: "Bridge release required",
+            message: format!(
+                "Your existing RealmHound data (compat epoch {found_epoch}) must be upgraded by a \
+                 bridge release before this version of RealmHound can open it. Your files have not \
+                 been modified."
+            ),
+            discovery: None,
+            bridge: Some(BridgeState {
+                found_epoch,
+                artifact,
+                updater,
+                blocker,
+            }),
             capture_handle: None,
             candidate_rx: None,
             candidates: Vec::new(),
@@ -1007,6 +1071,7 @@ impl BoundedApp {
                       Access tokens are kept in memory only."
                 .to_string(),
             discovery: Some(discovery),
+            bridge: None,
             capture_handle,
             candidate_rx,
             candidates: Vec::new(),
@@ -1184,6 +1249,102 @@ impl eframe::App for BoundedApp {
                     if ui.button("Cancel").clicked() {
                         self.cancel_discovery(ctx);
                     }
+                } else if let Some(bridge) = &self.bridge {
+                    ui.label(&self.message);
+                    ui.add_space(12.0);
+                    if let Some(blocker) = &bridge.blocker {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Automatic upgrade is unavailable for this installation: {blocker}"
+                            ))
+                            .weak(),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(format!(
+                            "Download and run the bridge release once to upgrade your epoch {} data, \
+                             then relaunch this version:",
+                            bridge.found_epoch
+                        ));
+                        ui.add_space(6.0);
+                        ui.hyperlink_to(
+                            "Download from GitHub Releases",
+                            "https://github.com/pillarzz/RealmHound/releases",
+                        );
+                    } else {
+                        use realmhound_core::update::SelfUpdateState;
+                        match bridge.updater.state() {
+                            SelfUpdateState::Idle => {
+                                if ui.button("Upgrade automatically").clicked() {
+                                    bridge.updater.start_download(bridge.artifact.clone());
+                                }
+                            }
+                            SelfUpdateState::Downloading(progress) => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    if let Some(total) = progress.total {
+                                        let pct = (progress.downloaded as f32 / total as f32
+                                            * 100.0)
+                                            as u32;
+                                        ui.label(format!("Downloading bridge release... {pct}%"));
+                                    } else {
+                                        ui.label("Downloading bridge release...");
+                                    }
+                                });
+                            }
+                            SelfUpdateState::ReadyToApply => {
+                                if ui.button("Restart to run bridge release").clicked() {
+                                    match bridge.updater.stage_swap() {
+                                        Ok(staged) => {
+                                            let exe = staged.exe_path().to_path_buf();
+                                            let launcher = if bridge.updater.install_kind()
+                                                == realmhound_core::install::InstallKind::OfficialUser
+                                            {
+                                                realmhound_core::install::official_launcher_path()
+                                                    .filter(|path| path.is_file())
+                                            } else {
+                                                None
+                                            };
+                                            if launcher.is_none() {
+                                                realmhound_core::update::record_launch_attempt(
+                                                    &exe,
+                                                );
+                                            }
+                                            let launch_target = launcher.unwrap_or(exe);
+                                            if let Err(err) =
+                                                realmhound_core::relaunch::spawn_replacement(
+                                                    &launch_target,
+                                                    std::process::id(),
+                                                )
+                                            {
+                                                realmhound_core::update::rollback_executable_swap(
+                                                    &staged,
+                                                );
+                                                self.action_error =
+                                                    Some(format!("Relaunch failed: {err}"));
+                                            } else {
+                                                ctx.send_viewport_cmd(
+                                                    egui::ViewportCommand::Close,
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            self.action_error =
+                                                Some(format!("Failed to apply update: {err}"));
+                                        }
+                                    }
+                                }
+                            }
+                            SelfUpdateState::Failed(msg) => {
+                                ui.label(
+                                    egui::RichText::new(format!("Upgrade failed: {msg}"))
+                                        .color(egui::Color32::from_rgb(255, 100, 100)),
+                                );
+                                if ui.button("Retry").clicked() {
+                                    bridge.updater.reset();
+                                }
+                            }
+                        }
+                    }
                 } else {
                     // Recovery mode: static message only.
                     ui.label(&self.message);
@@ -1191,8 +1352,8 @@ impl eframe::App for BoundedApp {
             });
         });
 
-        // Keep repainting while discovery is active (polling candidates).
-        if self.discovery.is_some() {
+        // Keep repainting while discovery or bridge download is active.
+        if self.discovery.is_some() || self.bridge.as_ref().is_some_and(|b| b.updater.is_busy()) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
@@ -1239,7 +1400,7 @@ static NORMAL_WINDOW_PLACEMENT_CHECKED: std::sync::atomic::AtomicBool =
 /// Center the window when the saved position's title bar is unreachable.
 fn validated_window_position(x: f32, y: f32, size: [f32; 2]) -> Option<[f32; 2]> {
     if !x.is_finite() || !y.is_finite() || !size[0].is_finite() || !size[1].is_finite() {
-        tracing::info!("[WINDOW] Ignoring invalid saved window geometry {x},{y} {size:?}");
+        tracing::warn!("[WINDOW] Ignoring invalid saved window geometry {x},{y} {size:?}");
         return None;
     }
     // Windows parks minimized windows near -32000.
@@ -1279,7 +1440,7 @@ fn launch_window_position(
     }
 
     let work_area = primary.or_else(|| work_areas.first().copied())?;
-    tracing::info!("[WINDOW] Ignoring off-screen saved position {x:.0},{y:.0}; centering instead");
+    tracing::warn!("[WINDOW] Ignoring off-screen saved position {x:.0},{y:.0}; centering instead");
     let [centered_x, centered_y, ..] = centered_window(window, work_area);
     Some([centered_x, centered_y])
 }
@@ -1439,7 +1600,7 @@ fn ensure_window_visible<W: raw_window_handle::HasWindowHandle>(window: &W) {
         ) != 0
         {
             NORMAL_WINDOW_PLACEMENT_CHECKED.store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!("[WINDOW] Recentered window after display layout change");
+            tracing::debug!("[WINDOW] Recentered window after display layout change");
         }
     }
 }
@@ -1576,81 +1737,102 @@ unsafe extern "system" fn keep_caption_active_subclass(
 
 #[cfg(windows)]
 const KEEP_ACTIVE_SUBCLASS_ID: usize = 1;
-/// Global log filter: keep `level` for our crates, but silence the noisy
-/// per-rebuild "Initializing egui-shadcn theme" INFO from the theme crate
-/// (the live theme rebuilds every frame while scrubbing the color picker).
-fn theme_log_filter(level: Level) -> Targets {
-    Targets::new()
-        .with_default(level)
-        .with_target("egui_shadcn", Level::WARN)
-        .with_target("symphonia_format_isomp4", Level::WARN)
-        .with_target("symphonia_core", Level::WARN)
-        .with_target("symphonia_bundle_mp3", Level::WARN)
+/// Defaults to `info` across debug and release builds; set `RUST_LOG` (e.g. `debug` or `trace`)
+/// to opt into verbose output. Silences noisy third-party crates unless explicitly targeted.
+fn build_log_filter(rust_log: Option<&str>) -> EnvFilter {
+    let trimmed = rust_log.map(str::trim).filter(|s| !s.is_empty());
+    let mut filter = match trimmed {
+        Some(spec) => match EnvFilter::try_new(spec) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                eprintln!("Invalid RUST_LOG={spec:?} ({err}); falling back to info");
+                EnvFilter::new("info")
+            }
+        },
+        None => EnvFilter::new("info"),
+    };
+    for noisy in [
+        "egui_shadcn",
+        "symphonia_format_isomp4",
+        "symphonia_core",
+        "symphonia_bundle_mp3",
+    ] {
+        if !trimmed.is_some_and(|spec| spec.contains(noisy)) {
+            if let Ok(directive) = format!("{noisy}=warn").parse() {
+                filter = filter.add_directive(directive);
+            }
+        }
+    }
+    filter
 }
 
-/// Initialize logging based on build type.
-///
-/// - Debug builds: Log to console (stdout)
-/// - Release builds: Log to session files in logs/ directory
-///
-/// Returns a guard that must be kept alive for the duration of the program
-/// to ensure logs are flushed properly.
-fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
-    let level = if cfg!(debug_assertions) {
-        Level::DEBUG
-    } else {
-        Level::INFO
-    };
+static CURRENT_LOG_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-    if cfg!(debug_assertions) {
-        // Debug build: log to console
-        tracing_subscriber::registry()
-            .with(
-                fmt::layer()
-                    .with_target(false)
-                    .with_thread_ids(false)
-                    .compact(),
-            )
-            .with(theme_log_filter(level))
-            .init();
-        None
-    } else {
-        // Release build: log to file
-        let log_dir = get_log_directory();
+pub(crate) fn current_log_file() -> Option<std::path::PathBuf> {
+    CURRENT_LOG_FILE.get().cloned()
+}
 
-        // Create logs directory if it doesn't exist
-        if let Err(e) = fs::create_dir_all(&log_dir) {
-            eprintln!("Failed to create log directory: {}", e);
-            return None;
-        }
+struct UtcMillisTimer;
 
-        // Clean up old log files (keep last 10 sessions)
-        cleanup_old_logs(&log_dir, 10);
-
-        // Create session log file with timestamp
-        let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-        let log_filename = format!("RealmHound_{}.log", timestamp);
-
-        let file_appender = tracing_appender::rolling::never(&log_dir, &log_filename);
-        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-
-        tracing_subscriber::registry()
-            .with(
-                fmt::layer()
-                    .with_writer(non_blocking)
-                    .with_target(false)
-                    .with_thread_ids(false)
-                    .with_ansi(false), // No ANSI colors in file
-            )
-            .with(theme_log_filter(level))
-            .init();
-
-        Some(guard)
+impl tracing_subscriber::fmt::time::FormatTime for UtcMillisTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(w, "{}", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"))
     }
 }
 
+/// Returns a guard that must stay alive for the program duration to flush buffered logs.
+fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let filter = build_log_filter(std::env::var("RUST_LOG").ok().as_deref());
+
+    let log_dir = get_log_directory();
+    let (file_layer, guard) = match fs::create_dir_all(&log_dir) {
+        Ok(()) => {
+            // Keep 9 previous sessions so the new file brings the total to 10.
+            cleanup_old_logs(&log_dir, 9);
+
+            let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+            let log_filename = format!("RealmHound_{}.log", timestamp);
+            let log_path = log_dir.join(&log_filename);
+
+            let file_appender = tracing_appender::rolling::never(&log_dir, &log_filename);
+            let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+
+            let _ = CURRENT_LOG_FILE.set(log_path);
+
+            let layer = fmt::layer()
+                .with_timer(UtcMillisTimer)
+                .with_writer(non_blocking)
+                .with_target(false)
+                .with_thread_ids(false)
+                .with_ansi(false);
+
+            (Some(layer), Some(guard))
+        }
+        Err(e) => {
+            eprintln!("Failed to create log directory: {}", e);
+            (None, None)
+        }
+    };
+
+    let console_layer = cfg!(debug_assertions).then(|| {
+        fmt::layer()
+            .with_timer(UtcMillisTimer)
+            .with_target(false)
+            .with_thread_ids(false)
+            .compact()
+    });
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(file_layer)
+        .with(console_layer)
+        .init();
+
+    guard
+}
+
 /// Get the directory for log files.
-fn get_log_directory() -> std::path::PathBuf {
+pub(crate) fn get_log_directory() -> std::path::PathBuf {
     #[cfg(target_os = "linux")]
     {
         let base = std::env::var_os("XDG_STATE_HOME")
@@ -1698,5 +1880,32 @@ fn cleanup_old_logs(log_dir: &std::path::Path, keep_count: usize) {
     // Remove old files beyond keep_count
     for (path, _) in log_files.into_iter().skip(keep_count) {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::build_log_filter;
+
+    #[test]
+    fn defaults_to_info_and_silences_noisy_crates() {
+        let filter = build_log_filter(None).to_string();
+        assert!(filter.contains("info"));
+        assert!(filter.contains("egui_shadcn=warn"));
+        assert!(filter.contains("symphonia_core=warn"));
+    }
+
+    #[test]
+    fn honors_rust_log_and_allows_explicit_override() {
+        let debug_filter = build_log_filter(Some("debug")).to_string();
+        assert!(debug_filter.contains("debug"));
+        assert!(debug_filter.contains("egui_shadcn=warn"));
+
+        let override_filter = build_log_filter(Some("debug,egui_shadcn=trace")).to_string();
+        assert!(override_filter.contains("egui_shadcn=trace"));
+        assert!(!override_filter.contains("egui_shadcn=warn"));
+
+        let fallback = build_log_filter(Some("   ")).to_string();
+        assert!(fallback.contains("info"));
     }
 }

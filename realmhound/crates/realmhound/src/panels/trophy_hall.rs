@@ -21,10 +21,34 @@ use realmhound_core::{
 };
 use std::collections::{HashMap, HashSet};
 
+use crate::async_slot::AsyncSlot;
 use crate::panels::missions::attach_dungeon_tooltip;
 use crate::panels::{AppAction, Panel, PanelContext};
 use crate::rendering::rarity::{has_no_enchant_slots, rarity_name, restricted_rarities};
 use crate::rendering::SpriteRenderer;
+use realmhound_core::combat::{CombatDatabase, DungeonTimeTotal};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const TROPHY_ASYNC_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+type TrophyRefreshKey = (crate::panels::DataRevisions, u64, DataSource);
+
+struct TrophyRefreshResult {
+    key: TrophyRefreshKey,
+    dungeon_counts: Vec<(String, i64)>,
+    dungeon_times: Vec<DungeonTimeTotal>,
+    distinct_items: Vec<(i32, String)>,
+    rarity_breakdowns: HashMap<i32, Vec<(i32, i64)>>,
+}
+
+struct TrophyDetailResult {
+    dungeon_name: String,
+    rs_keys: Vec<String>,
+    items: Vec<DungeonItemStat>,
+    mob_items: Vec<MobItemStat>,
+    rarity_breakdowns: HashMap<i32, Vec<(i32, i64)>>,
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -123,12 +147,9 @@ pub struct TrophyHallPanel {
     index_rows: Vec<IndexRow>,
     search_query: String,
     // Cache keys
-    cached_drop_id: Option<i64>,
+    cached_data_revs: Option<crate::panels::DataRevisions>,
     cached_account_gen: u64,
     cached_data_source: Option<DataSource>,
-    /// Signature (sum) of the combat DB per-dungeon time counters at last
-    /// rebuild; a change means newly flushed run time to fold in.
-    cached_dungeon_time_sig: Option<i64>,
     /// Set when a control changes that isn't covered by the cache keys above,
     /// forcing a rebuild on next refresh.
     force_rebuild: bool,
@@ -169,6 +190,21 @@ pub struct TrophyHallPanel {
     /// Whether we've applied the "expand all" default on first collection
     /// build. Only happens once so the user's manual collapses stick.
     expand_all_initialized: bool,
+    /// Last `SortOrder` applied to `index_rows`; avoids re-sorting every frame.
+    last_sorted_order: Option<SortOrder>,
+    /// Last rendered dungeon-detail viewport size, reused by image clips.
+    clip_viewport: egui::Vec2,
+    /// Injected DB paths for background readers (empty in unit tests).
+    loot_db_path: PathBuf,
+    combat_db_path: PathBuf,
+    /// Background refresh worker and key tracking to prevent livelock.
+    refresh_slot: AsyncSlot<Result<TrophyRefreshResult, String>>,
+    pending_refresh_key: Option<TrophyRefreshKey>,
+    refresh_retry_at: Option<Instant>,
+    /// Background detail worker.
+    detail_slot: AsyncSlot<Result<TrophyDetailResult, String>>,
+    detail_loading_dungeon: Option<String>,
+    detail_retry_at: Option<Instant>,
 }
 
 impl TrophyHallPanel {
@@ -180,10 +216,9 @@ impl TrophyHallPanel {
             page: Page::Index,
             index_rows: Vec::new(),
             search_query: String::new(),
-            cached_drop_id: None,
+            cached_data_revs: None,
             cached_account_gen: 0,
             cached_data_source: None,
-            cached_dungeon_time_sig: None,
             force_rebuild: false,
             column_count: 2,
             show_no_collection_dungeons: false,
@@ -203,7 +238,31 @@ impl TrophyHallPanel {
             rarity_seen: HashMap::new(),
             expanded_collections: HashSet::new(),
             expand_all_initialized: false,
+            last_sorted_order: None,
+            clip_viewport: egui::Vec2::ZERO,
+            loot_db_path: PathBuf::new(),
+            combat_db_path: PathBuf::new(),
+            refresh_slot: AsyncSlot::new(),
+            pending_refresh_key: None,
+            refresh_retry_at: None,
+            detail_slot: AsyncSlot::new(),
+            detail_loading_dungeon: None,
+            detail_retry_at: None,
         }
+    }
+
+    /// Inject explicit database paths for background read-only workers.
+    pub fn set_database_paths(&mut self, loot_db_path: PathBuf, combat_db_path: PathBuf) {
+        self.loot_db_path = loot_db_path;
+        self.combat_db_path = combat_db_path;
+    }
+
+    /// Block until any background DB reader exits and releases its handles.
+    pub fn drain_background_readers(&mut self) {
+        self.refresh_slot.drain();
+        self.detail_slot.drain();
+        self.pending_refresh_key = None;
+        self.detail_loading_dungeon = None;
     }
 
     // ------ Settings-menu accessors (Settings > Trophy Hall) ------
@@ -215,6 +274,12 @@ impl TrophyHallPanel {
     pub fn set_data_source(&mut self, source: DataSource) {
         if self.data_source != source {
             self.data_source = source;
+            self.refresh_slot.cancel();
+            self.pending_refresh_key = None;
+            self.refresh_retry_at = None;
+            self.detail_slot.cancel();
+            self.detail_loading_dungeon = None;
+            self.detail_retry_at = None;
             self.detail_cache = None;
         }
     }
@@ -284,21 +349,183 @@ impl TrophyHallPanel {
                     let _ = realmshark_import::copy_to_import_dir(&path, &dest);
                     self.realmshark_data = Some(stats);
                     self.data_source = DataSource::Both;
+                    self.refresh_slot.cancel();
+                    self.pending_refresh_key = None;
+                    self.refresh_retry_at = None;
+                    self.detail_slot.cancel();
+                    self.detail_loading_dungeon = None;
+                    self.detail_retry_at = None;
                     self.detail_cache = None;
                     self.cached_data_source = None;
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to import RealmShark stats: {}", e);
+                    tracing::warn!("[TROPHY] Failed to import RealmShark stats: {}", e);
                 }
             }
         }
+    }
+
+    fn poll_background_tasks(&mut self, account_data: &AccountData, ctx: &egui::Context) {
+        if let Some(result) = self.refresh_slot.poll() {
+            self.pending_refresh_key = None;
+            match result {
+                Ok(data) => {
+                    if data.key.2 != self.data_source {
+                        return;
+                    }
+                    self.apply_index_data(data.dungeon_counts, data.dungeon_times, account_data);
+                    self.apply_collections_data(
+                        data.distinct_items,
+                        data.rarity_breakdowns,
+                        account_data,
+                    );
+                    self.cached_data_revs = Some(data.key.0);
+                    self.cached_account_gen = data.key.1;
+                    self.cached_data_source = Some(data.key.2);
+                    self.force_rebuild = false;
+                    self.refresh_retry_at = None;
+                    // Refresh open detail cache against updated db_names on next frame.
+                    if matches!(self.page, Page::Detail { .. }) {
+                        self.detail_slot.cancel();
+                        self.detail_loading_dungeon = None;
+                        self.detail_cache = None;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("[TROPHY] background refresh failed: {e}");
+                    let retry_at = Instant::now() + TROPHY_ASYNC_RETRY_DELAY;
+                    self.refresh_retry_at = Some(retry_at);
+                    ctx.request_repaint_after(TROPHY_ASYNC_RETRY_DELAY);
+                }
+            }
+        }
+        if let Some(result) = self.detail_slot.poll() {
+            self.detail_loading_dungeon = None;
+            match result {
+                Ok(data) => {
+                    self.detail_retry_at = None;
+                    if matches!(&self.page, Page::Detail { name } if name == &data.dungeon_name) {
+                        self.apply_detail_data(
+                            data.items,
+                            data.mob_items,
+                            data.rarity_breakdowns,
+                            &data.rs_keys,
+                            &data.dungeon_name,
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("[TROPHY] background detail load failed: {e}");
+                    let retry_at = Instant::now() + TROPHY_ASYNC_RETRY_DELAY;
+                    self.detail_retry_at = Some(retry_at);
+                    ctx.request_repaint_after(TROPHY_ASYNC_RETRY_DELAY);
+                }
+            }
+        }
+    }
+
+    fn schedule_refresh_if_stale(
+        &mut self,
+        loot_db: Option<&LootDatabase>,
+        account_data: &AccountData,
+        account_epoch: u64,
+        combat_db: Option<&CombatDatabase>,
+        data_revs: crate::panels::DataRevisions,
+        ctx: &egui::Context,
+    ) {
+        if !self.realmshark_load_attempted {
+            if let Some(path) = self.realmshark_import_path.clone() {
+                self.realmshark_load_attempted = true;
+                if path.exists() {
+                    self.realmshark_data = realmshark_import::parse_dungeon_stats(&path).ok();
+                }
+            }
+        }
+
+        let current_key: TrophyRefreshKey = (data_revs, account_epoch, self.data_source);
+        let stale = self.cached_data_revs != Some(data_revs)
+            || self.cached_account_gen != account_epoch
+            || self.cached_data_source != Some(self.data_source)
+            || self.force_rebuild;
+
+        if !stale {
+            return;
+        }
+
+        let include_realmhound =
+            matches!(self.data_source, DataSource::RealmHound | DataSource::Both);
+
+        // Use synchronous path when DB paths are unbound (tests) or no DB reads needed.
+        if self.loot_db_path.as_os_str().is_empty() || !include_realmhound {
+            self.refresh_if_stale(loot_db, account_data, account_epoch, combat_db, data_revs);
+            return;
+        }
+
+        if self.refresh_slot.is_pending() && self.pending_refresh_key == Some(current_key) {
+            return;
+        }
+        if let Some(retry_at) = self.refresh_retry_at {
+            let now = Instant::now();
+            if retry_at > now {
+                ctx.request_repaint_after(retry_at.saturating_duration_since(now));
+                return;
+            }
+            self.refresh_retry_at = None;
+        }
+
+        self.pending_refresh_key = Some(current_key);
+        let loot_path = self.loot_db_path.clone();
+        let combat_path = self.combat_db_path.clone();
+        let has_combat = combat_db.is_some();
+        self.refresh_slot
+            .spawn("trophy-hall-refresh", ctx.clone(), move || {
+                let loot_reader = LootDatabase::open_reader_at(&loot_path)
+                    .map_err(|e| format!("open loot reader failed: {e}"))?;
+                let dungeon_counts = loot_reader
+                    .count_drops_by_dungeon()
+                    .map_err(|e| format!("count_drops_by_dungeon failed: {e}"))?;
+                let all_db_names: Vec<String> = dungeon_counts
+                    .iter()
+                    .map(|(name, _)| name)
+                    .filter(|name| !name.is_empty() && !is_non_dungeon_location(name))
+                    .cloned()
+                    .collect();
+                let distinct_items = loot_reader
+                    .get_distinct_items()
+                    .map_err(|e| format!("get_distinct_items failed: {e}"))?;
+                let rarity_breakdowns = loot_reader
+                    .all_rarity_breakdowns(&all_db_names)
+                    .map_err(|e| format!("all_rarity_breakdowns failed: {e}"))?;
+                let dungeon_times = if has_combat && !combat_path.as_os_str().is_empty() {
+                    match CombatDatabase::open_reader_at(&combat_path) {
+                        Ok(combat_reader) => {
+                            combat_reader.dungeon_time_totals().unwrap_or_default()
+                        }
+                        Err(e) => {
+                            tracing::warn!("[TROPHY] open combat reader failed: {e}");
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                Ok(TrophyRefreshResult {
+                    key: current_key,
+                    dungeon_counts,
+                    dungeon_times,
+                    distinct_items,
+                    rarity_breakdowns,
+                })
+            });
     }
 
     fn refresh_if_stale(
         &mut self,
         loot_db: Option<&LootDatabase>,
         account_data: &AccountData,
+        account_epoch: u64,
         combat_db: Option<&realmhound_core::combat::CombatDatabase>,
+        data_revs: crate::panels::DataRevisions,
     ) {
         // Auto-load RealmShark data from the selected account's import path.
         if !self.realmshark_load_attempted {
@@ -310,14 +537,9 @@ impl TrophyHallPanel {
             }
         }
 
-        let current_drop_id = loot_db.and_then(|db| db.last_drop_id().ok().flatten());
-        let account_gen = account_data.generation;
-        let dungeon_time_sig = combat_db.and_then(|db| db.dungeon_time_signature().ok());
-
-        let stale = self.cached_drop_id != current_drop_id
-            || self.cached_account_gen != account_gen
+        let stale = self.cached_data_revs != Some(data_revs)
+            || self.cached_account_gen != account_epoch
             || self.cached_data_source != Some(self.data_source)
-            || self.cached_dungeon_time_sig != dungeon_time_sig
             || self.force_rebuild;
 
         if !stale {
@@ -328,10 +550,9 @@ impl TrophyHallPanel {
 
         self.rebuild_index(loot_db, account_data, combat_db);
 
-        self.cached_drop_id = current_drop_id;
-        self.cached_account_gen = account_gen;
+        self.cached_data_revs = Some(data_revs);
+        self.cached_account_gen = account_epoch;
         self.cached_data_source = Some(self.data_source);
-        self.cached_dungeon_time_sig = dungeon_time_sig;
         self.force_rebuild = false;
 
         // Rebuild collections, obtained items, and rarity-seen map
@@ -339,6 +560,36 @@ impl TrophyHallPanel {
     }
 
     fn rebuild_collections(&mut self, loot_db: Option<&LootDatabase>, account_data: &AccountData) {
+        let include_realmhound =
+            matches!(self.data_source, DataSource::RealmHound | DataSource::Both);
+        let distinct_items = if include_realmhound {
+            loot_db
+                .and_then(|db| db.get_distinct_items().ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let rarity_breakdowns = if include_realmhound {
+            let all_db_names: Vec<String> = self
+                .index_rows
+                .iter()
+                .flat_map(|r| r.db_names.clone())
+                .collect();
+            loot_db
+                .and_then(|db| db.all_rarity_breakdowns(&all_db_names).ok())
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        self.apply_collections_data(distinct_items, rarity_breakdowns, account_data);
+    }
+
+    fn apply_collections_data(
+        &mut self,
+        distinct_items: Vec<(i32, String)>,
+        rarity_breakdowns: HashMap<i32, Vec<(i32, i64)>>,
+        account_data: &AccountData,
+    ) {
         // Build collection definitions for any dungeon not yet cached
         for row in &self.index_rows {
             if !self.collections.contains_key(&row.name) {
@@ -366,11 +617,8 @@ impl TrophyHallPanel {
         // Unlocked = tracked loot (per Data Source selector) OR currently on account (always on).
         self.obtained_items.clear();
         if include_realmhound {
-            if let Some(db) = loot_db {
-                if let Ok(items) = db.get_distinct_items() {
-                    self.obtained_items.extend(items.iter().map(|(id, _)| *id));
-                }
-            }
+            self.obtained_items
+                .extend(distinct_items.iter().map(|(id, _)| *id));
         }
         if include_realmshark {
             if let Some(rs) = &self.realmshark_data {
@@ -388,19 +636,10 @@ impl TrophyHallPanel {
         // with currently-owned instances' enchant counts (always on).
         self.rarity_seen.clear();
         if include_realmhound {
-            if let Some(db) = loot_db {
-                let all_db_names: Vec<String> = self
-                    .index_rows
-                    .iter()
-                    .flat_map(|r| r.db_names.clone())
-                    .collect();
-                if let Ok(breakdowns) = db.all_rarity_breakdowns(&all_db_names) {
-                    for (item_id, counts) in breakdowns {
-                        let entry = self.rarity_seen.entry(item_id).or_default();
-                        for (slots, _count) in counts {
-                            entry.insert(slots.clamp(0, 4) as u8);
-                        }
-                    }
+            for (item_id, counts) in rarity_breakdowns {
+                let entry = self.rarity_seen.entry(item_id).or_default();
+                for (slots, _count) in counts {
+                    entry.insert(slots.clamp(0, 4) as u8);
                 }
             }
         }
@@ -496,6 +735,31 @@ impl TrophyHallPanel {
         account_data: &AccountData,
         combat_db: Option<&realmhound_core::combat::CombatDatabase>,
     ) {
+        let include_realmhound =
+            matches!(self.data_source, DataSource::RealmHound | DataSource::Both);
+        let dungeon_counts = if include_realmhound {
+            loot_db
+                .and_then(|db| db.count_drops_by_dungeon().ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let dungeon_times = if include_realmhound {
+            combat_db
+                .and_then(|db| db.dungeon_time_totals().ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.apply_index_data(dungeon_counts, dungeon_times, account_data);
+    }
+
+    fn apply_index_data(
+        &mut self,
+        dungeon_counts: Vec<(String, i64)>,
+        dungeon_times: Vec<DungeonTimeTotal>,
+        account_data: &AccountData,
+    ) {
         let asset_mgr = get_asset_manager();
         let portal_map = get_dungeon_portal_map();
         self.index_rows.clear();
@@ -510,28 +774,24 @@ impl TrophyHallPanel {
 
         // RealmHound DB drop counts
         if include_realmhound {
-            if let Some(db) = loot_db {
-                let dungeon_counts = db.count_drops_by_dungeon().unwrap_or_default();
-
-                for (raw_name, count) in &dungeon_counts {
-                    if raw_name.is_empty() || is_non_dungeon_location(raw_name) {
-                        continue;
-                    }
-                    let display = portal_map.normalize_dungeon_name(raw_name);
-                    let registry = realmhound_core::stats::dungeon_registry::get_dungeon_registry();
-                    let canonical = registry.normalize(&display);
-                    let entry = merged.entry(canonical.clone()).or_insert_with(|| IndexRow {
-                        name: canonical.clone(),
-                        db_names: Vec::new(),
-                        rs_keys: Vec::new(),
-                        total_items: 0,
-                        completions: 0,
-                        difficulty: dungeon_difficulty(&canonical),
-                        time_ms: 0,
-                    });
-                    entry.total_items += *count as u64;
-                    entry.db_names.push(raw_name.clone());
+            for (raw_name, count) in &dungeon_counts {
+                if raw_name.is_empty() || is_non_dungeon_location(raw_name) {
+                    continue;
                 }
+                let display = portal_map.normalize_dungeon_name(raw_name);
+                let registry = realmhound_core::stats::dungeon_registry::get_dungeon_registry();
+                let canonical = registry.normalize(&display);
+                let entry = merged.entry(canonical.clone()).or_insert_with(|| IndexRow {
+                    name: canonical.clone(),
+                    db_names: Vec::new(),
+                    rs_keys: Vec::new(),
+                    total_items: 0,
+                    completions: 0,
+                    difficulty: dungeon_difficulty(&canonical),
+                    time_ms: 0,
+                });
+                entry.total_items += *count as u64;
+                entry.db_names.push(raw_name.clone());
             }
         }
 
@@ -638,17 +898,13 @@ impl TrophyHallPanel {
             std::collections::HashMap::new();
         let registry = realmhound_core::stats::dungeon_registry::get_dungeon_registry();
         if include_realmhound {
-            if let Some(db) = combat_db {
-                if let Ok(totals) = db.dungeon_time_totals() {
-                    for t in totals {
-                        if t.total_time_ms <= 0 {
-                            continue;
-                        }
-                        let display = portal_map.normalize_dungeon_name(&t.dungeon);
-                        let canonical = registry.normalize(&display);
-                        *time_by_dungeon.entry(canonical).or_insert(0) += t.total_time_ms as u64;
-                    }
+            for t in dungeon_times {
+                if t.total_time_ms <= 0 {
+                    continue;
                 }
+                let display = portal_map.normalize_dungeon_name(&t.dungeon);
+                let canonical = registry.normalize(&display);
+                *time_by_dungeon.entry(canonical).or_insert(0) += t.total_time_ms as u64;
             }
         }
         if include_realmshark {
@@ -698,6 +954,7 @@ impl TrophyHallPanel {
     }
 
     fn sort_index(&mut self) {
+        self.last_sorted_order = Some(self.sort);
         match self.sort {
             SortOrder::DifficultyDesc => {
                 self.index_rows.sort_by(|a, b| {
@@ -723,6 +980,85 @@ impl TrophyHallPanel {
         }
     }
 
+    fn schedule_load_detail(
+        &mut self,
+        db_names: &[String],
+        rs_keys: &[String],
+        loot_db: Option<&LootDatabase>,
+        dungeon_name: &str,
+        ctx: &egui::Context,
+    ) {
+        let include_realmhound =
+            matches!(self.data_source, DataSource::RealmHound | DataSource::Both);
+        if self.loot_db_path.as_os_str().is_empty() || !include_realmhound {
+            self.load_detail(db_names, rs_keys, loot_db, dungeon_name);
+            return;
+        }
+        if self.detail_slot.is_pending()
+            && self.detail_loading_dungeon.as_deref() == Some(dungeon_name)
+        {
+            return;
+        }
+        if let Some(retry_at) = self.detail_retry_at {
+            let now = Instant::now();
+            if retry_at > now {
+                ctx.request_repaint_after(retry_at.saturating_duration_since(now));
+                return;
+            }
+            self.detail_retry_at = None;
+        }
+        self.detail_cache = None;
+        self.detail_loading_dungeon = Some(dungeon_name.to_string());
+        let loot_path = self.loot_db_path.clone();
+        let db_names = db_names.to_vec();
+        let rs_keys = rs_keys.to_vec();
+        let dungeon_owned = dungeon_name.to_string();
+        self.detail_slot
+            .spawn("trophy-hall-detail", ctx.clone(), move || {
+                let reader = LootDatabase::open_reader_at(&loot_path)
+                    .map_err(|e| format!("open loot reader failed: {e}"))?;
+                let mut items = Vec::new();
+                let mut mob_items = Vec::new();
+                for raw_name in &db_names {
+                    for item in reader
+                        .items_by_dungeon(raw_name)
+                        .map_err(|e| format!("items_by_dungeon failed: {e}"))?
+                    {
+                        if let Some(existing) = items
+                            .iter_mut()
+                            .find(|i: &&mut DungeonItemStat| i.item_id == item.item_id)
+                        {
+                            existing.total_count += item.total_count;
+                        } else {
+                            items.push(item);
+                        }
+                    }
+                    for mob_item in reader
+                        .items_by_dungeon_and_mob(raw_name)
+                        .map_err(|e| format!("items_by_dungeon_and_mob failed: {e}"))?
+                    {
+                        if let Some(existing) = mob_items.iter_mut().find(|i: &&mut MobItemStat| {
+                            i.mob_type == mob_item.mob_type && i.item_id == mob_item.item_id
+                        }) {
+                            existing.count += mob_item.count;
+                        } else {
+                            mob_items.push(mob_item);
+                        }
+                    }
+                }
+                let rarity_breakdowns = reader
+                    .all_rarity_breakdowns(&db_names)
+                    .map_err(|e| format!("all_rarity_breakdowns failed: {e}"))?;
+                Ok(TrophyDetailResult {
+                    dungeon_name: dungeon_owned,
+                    rs_keys,
+                    items,
+                    mob_items,
+                    rarity_breakdowns,
+                })
+            });
+    }
+
     fn load_detail(
         &mut self,
         db_names: &[String],
@@ -732,9 +1068,6 @@ impl TrophyHallPanel {
     ) {
         let include_realmhound =
             matches!(self.data_source, DataSource::RealmHound | DataSource::Both);
-        let include_realmshark =
-            matches!(self.data_source, DataSource::RealmShark | DataSource::Both);
-
         let mut all_items = Vec::new();
         let mut all_mob_items = Vec::new();
 
@@ -766,6 +1099,33 @@ impl TrophyHallPanel {
                 }
             }
         }
+
+        let rarity_breakdowns = if include_realmhound {
+            loot_db
+                .map(|db| db.all_rarity_breakdowns(db_names).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        self.apply_detail_data(
+            all_items,
+            all_mob_items,
+            rarity_breakdowns,
+            rs_keys,
+            dungeon_name,
+        );
+    }
+
+    fn apply_detail_data(
+        &mut self,
+        mut all_items: Vec<DungeonItemStat>,
+        mut all_mob_items: Vec<MobItemStat>,
+        rarity_breakdowns: HashMap<i32, Vec<(i32, i64)>>,
+        rs_keys: &[String],
+        dungeon_name: &str,
+    ) {
+        let include_realmshark =
+            matches!(self.data_source, DataSource::RealmShark | DataSource::Both);
 
         // RealmShark items
         if include_realmshark {
@@ -805,38 +1165,19 @@ impl TrophyHallPanel {
         }
 
         let asset_mgr = get_asset_manager();
-        all_items.sort_by(|a, b| {
-            let a_rank = item_rarity_rank(a.item_id, asset_mgr);
-            let b_rank = item_rarity_rank(b.item_id, asset_mgr);
-            b_rank.cmp(&a_rank).then_with(|| {
-                let a_obj = asset_mgr.get_object(a.item_id);
-                let b_obj = asset_mgr.get_object(b.item_id);
-                let a_fame = a_obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                let b_fame = b_obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                b_fame.cmp(&a_fame).then_with(|| {
-                    let a_feed = a_obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                    let b_feed = b_obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                    b_feed.cmp(&a_feed)
-                })
-            })
-        });
-        all_mob_items.sort_by(|a, b| {
-            a.mob_name.cmp(&b.mob_name).then_with(|| {
-                let a_rank = item_rarity_rank(a.item_id, asset_mgr);
-                let b_rank = item_rarity_rank(b.item_id, asset_mgr);
-                b_rank.cmp(&a_rank).then_with(|| {
-                    let a_obj = asset_mgr.get_object(a.item_id);
-                    let b_obj = asset_mgr.get_object(b.item_id);
-                    let a_fame = a_obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                    let b_fame = b_obj.as_ref().map(|o| o.fame_bonus).unwrap_or(0);
-                    b_fame.cmp(&a_fame).then_with(|| {
-                        let a_feed = a_obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                        let b_feed = b_obj.as_ref().map(|o| o.feed_power).unwrap_or(0);
-                        b_feed.cmp(&a_feed)
-                    })
-                })
-            })
-        });
+        let sort_key = |item_id: i32| {
+            let rank = item_rarity_rank(item_id, asset_mgr);
+            let (fame, feed) = asset_mgr
+                .with_object(item_id, |o| (o.fame_bonus, o.feed_power))
+                .unwrap_or((0, 0));
+            (
+                std::cmp::Reverse(rank),
+                std::cmp::Reverse(fame),
+                std::cmp::Reverse(feed),
+            )
+        };
+        all_items.sort_by_cached_key(|a| sort_key(a.item_id));
+        all_mob_items.sort_by_cached_key(|a| (a.mob_name.clone(), sort_key(a.item_id)));
 
         // Precompute enchantable set
         let mut enchantable = HashSet::new();
@@ -846,25 +1187,17 @@ impl TrophyHallPanel {
             .chain(all_mob_items.iter().map(|i| i.item_id))
             .collect();
         for &id in &all_ids {
-            if let Some(obj) = asset_mgr.get_object(id) {
-                if obj
-                    .labels
-                    .split(',')
-                    .any(|l| matches!(l, "WEAPON" | "ABILITY" | "ARMOR" | "RING"))
-                {
-                    enchantable.insert(id);
-                }
+            if asset_mgr
+                .with_object(id, |obj| {
+                    obj.labels
+                        .split(',')
+                        .any(|l| matches!(l, "WEAPON" | "ABILITY" | "ARMOR" | "RING"))
+                })
+                .unwrap_or(false)
+            {
+                enchantable.insert(id);
             }
         }
-
-        // Rarity breakdowns only from DB (RealmShark has no enchant data)
-        let rarity_breakdowns = if include_realmhound {
-            loot_db
-                .map(|db| db.all_rarity_breakdowns(db_names).unwrap_or_default())
-                .unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
-        };
 
         self.detail_cache = Some(DetailCache {
             items: all_items,
@@ -1095,11 +1428,17 @@ impl TrophyHallPanel {
                             }
                         }
                     }
+                    ui.separator();
+                    crate::image_clip::clip_button_labeled(
+                        ui,
+                        crate::image_clip::ClipTarget::TrophyIndex,
+                        ctx.image_clip,
+                    );
                 }
             });
         });
 
-        {
+        if self.last_sorted_order != Some(self.sort) {
             realmhound_core::prof_scope!("dstats_sort");
             self.sort_index();
         }
@@ -1136,14 +1475,14 @@ impl TrophyHallPanel {
             count.div_ceil(per_line).clamp(1, Self::MAX_ITEM_ROW_LINES)
         };
         let total = collection.items.len();
-        let visible_total = self.visible_items(&collection.items).len();
+        let visible_total = self.visible_item_count(&collection.items);
         let collapsible = collection.is_sectioned() || total > MAX_INLINE_COLLECTION_ITEMS;
         if collapsible {
             if self.expanded_collections.contains(&row.name) {
                 if let Some(sections) = &collection.sections {
                     1 + sections
                         .iter()
-                        .map(|s| lines_for(self.visible_items(&s.items).len()))
+                        .map(|s| lines_for(self.visible_item_count(&s.items)))
                         .sum::<usize>()
                 } else {
                     1 + lines_for(visible_total)
@@ -1219,13 +1558,32 @@ impl TrophyHallPanel {
     }
 
     fn render_list_view(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) {
+        self.render_list_view_with_clip(ui, ctx, None);
+    }
+
+    fn render_list_view_with_clip(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        clip: Option<&mut crate::image_clip::ClipRenderState>,
+    ) {
         let portal_map = get_dungeon_portal_map();
         let filtered_indices: Vec<usize> = {
             realmhound_core::prof_scope!("dstats_filter");
             self.visible_indices()
         };
 
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let clip_mode = clip.is_some();
+        let mut scroll_area = ScrollArea::vertical().auto_shrink(false);
+        if let Some(clip) = clip.as_ref() {
+            scroll_area = scroll_area
+                .id_salt("image_clip_trophy_index_scroll")
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .vertical_scroll_offset(clip.offset.y);
+        }
+        let scroll_out = scroll_area.show(ui, |ui| {
             realmhound_core::prof_scope!("dstats_index_scroll_body");
             let mut navigate_to: Option<String> = None;
 
@@ -1272,10 +1630,16 @@ impl TrophyHallPanel {
                     // width of exactly `col_spacing` so total gap width
                     // between columns matches `col_spacing * 2` precisely.
                     ui.spacing_mut().item_spacing.x = 0.0;
+                    let mut clip_separator_x = Vec::new();
+                    let top_y = ui.cursor().top();
                     for c in 0..(bounds.len() - 1) {
                         if c > 0 {
                             ui.add_space(col_spacing);
-                            ui.add(egui::Separator::default().spacing(0.0));
+                            if clip_mode {
+                                clip_separator_x.push(ui.cursor().left());
+                            } else {
+                                ui.add(egui::Separator::default().spacing(0.0));
+                            }
                             ui.add_space(col_spacing);
                         }
                         let slice = &filtered_indices[bounds[c]..bounds[c + 1]];
@@ -1319,6 +1683,13 @@ impl TrophyHallPanel {
                             },
                         );
                     }
+                    if clip_mode && !clip_separator_x.is_empty() {
+                        let bottom_y = ui.min_rect().bottom();
+                        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                        for x in clip_separator_x {
+                            ui.painter().vline(x, top_y..=bottom_y, stroke);
+                        }
+                    }
                 });
             }
 
@@ -1331,10 +1702,27 @@ impl TrophyHallPanel {
             if let Some(display_name) = navigate_to {
                 self.selected_icon = Some(display_name.clone());
                 let (db_names, rs_keys) = self.row_source_keys(&display_name);
-                self.load_detail(&db_names, &rs_keys, ctx.loot_database, &display_name);
-                self.page = Page::Detail { name: display_name };
+                self.detail_slot.cancel();
+                self.detail_loading_dungeon = None;
+                self.detail_retry_at = None;
+                self.page = Page::Detail {
+                    name: display_name.clone(),
+                };
+                self.schedule_load_detail(
+                    &db_names,
+                    &rs_keys,
+                    ctx.loot_database,
+                    &display_name,
+                    ui.ctx(),
+                );
             }
         });
+        if let Some(clip) = clip {
+            clip.report.viewport_rect = scroll_out.inner_rect;
+            clip.report.viewport_size = scroll_out.inner_rect.size();
+            clip.report.content_size = scroll_out.content_size;
+            clip.report.applied_offset = scroll_out.state.offset;
+        }
     }
 
     fn render_list_column(
@@ -1446,7 +1834,6 @@ impl TrophyHallPanel {
                 // Collection % and item sprites
                 if let Some(collection) = self.collections.get(&row.name) {
                     let total = collection.items.len();
-                    let visible = self.visible_items(&collection.items);
                     // % and counts always reflect the full (unfiltered)
                     // collection so applying a display filter doesn't
                     // change completion progress, only which icons show.
@@ -1497,6 +1884,7 @@ impl TrophyHallPanel {
                         // Regular dungeon: render inline sprites
                         let item_size = 16.0;
                         let spacing = 1.0;
+                        let visible = self.visible_items_refs(&collection.items);
                         self.draw_collection_items_row(
                             ui, ctx, &visible, item_size, spacing, col_right,
                         );
@@ -1517,7 +1905,7 @@ impl TrophyHallPanel {
                         if let Some(sections) = &collection.sections {
                             // Sectioned: show boss groups
                             for section in sections {
-                                let visible_section = self.visible_items(&section.items);
+                                let visible_section = self.visible_items_refs(&section.items);
                                 ui.label("");
                                 if !compact {
                                     let section_obtained = section
@@ -1558,7 +1946,7 @@ impl TrophyHallPanel {
                             ui.label("");
                             ui.label("");
                             ui.label("");
-                            let visible_all = self.visible_items(&collection.items);
+                            let visible_all = self.visible_items_refs(&collection.items);
                             self.draw_collection_items_row(
                                 ui,
                                 ctx,
@@ -1890,8 +2278,19 @@ impl TrophyHallPanel {
             if let Some(display_name) = navigate_to {
                 self.selected_icon = Some(display_name.clone());
                 let (db_names, rs_keys) = self.row_source_keys(&display_name);
-                self.load_detail(&db_names, &rs_keys, ctx.loot_database, &display_name);
-                self.page = Page::Detail { name: display_name };
+                self.detail_slot.cancel();
+                self.detail_loading_dungeon = None;
+                self.detail_retry_at = None;
+                self.page = Page::Detail {
+                    name: display_name.clone(),
+                };
+                self.schedule_load_detail(
+                    &db_names,
+                    &rs_keys,
+                    ctx.loot_database,
+                    &display_name,
+                    ui.ctx(),
+                );
             }
         });
     }
@@ -1907,7 +2306,7 @@ impl TrophyHallPanel {
         // Lazily reload detail cache if cleared by refresh
         if self.detail_cache.is_none() {
             let (db_names, rs_keys) = self.row_source_keys(dungeon);
-            self.load_detail(&db_names, &rs_keys, ctx.loot_database, dungeon);
+            self.schedule_load_detail(&db_names, &rs_keys, ctx.loot_database, dungeon, ui.ctx());
         }
 
         let shadcn = ctx.shadcn;
@@ -1917,6 +2316,9 @@ impl TrophyHallPanel {
         if ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(egui::Key::Backspace))
         {
             self.page = Page::Index;
+            self.detail_slot.cancel();
+            self.detail_loading_dungeon = None;
+            self.detail_retry_at = None;
             self.detail_cache = None;
             return actions;
         }
@@ -1932,6 +2334,9 @@ impl TrophyHallPanel {
             shadcn.band_row(ui, |ui| {
                 if shadcn.btn(ui, "← Back").clicked() {
                     self.page = Page::Index;
+                    self.detail_slot.cancel();
+                    self.detail_loading_dungeon = None;
+                    self.detail_retry_at = None;
                     self.detail_cache = None;
                 }
                 if ui
@@ -1950,6 +2355,14 @@ impl TrophyHallPanel {
                 if self.render_filter_group(ui, shadcn, &mut ctx.sprite_renderer) {
                     actions.push(AppAction::SaveTrophyHallView);
                 }
+                ui.separator();
+                crate::image_clip::clip_button_labeled(
+                    ui,
+                    crate::image_clip::ClipTarget::TrophyDungeon {
+                        dungeon: dungeon.to_string(),
+                    },
+                    ctx.image_clip,
+                );
             });
         });
 
@@ -1960,16 +2373,30 @@ impl TrophyHallPanel {
         if let Some((name, _)) = open {
             self.selected_icon = Some(name.clone());
             let (db_names, rs_keys) = self.row_source_keys(&name);
-            self.load_detail(&db_names, &rs_keys, ctx.loot_database, &name);
-            self.page = Page::Detail { name };
+            self.detail_slot.cancel();
+            self.detail_loading_dungeon = None;
+            self.detail_retry_at = None;
+            self.page = Page::Detail { name: name.clone() };
+            self.schedule_load_detail(&db_names, &rs_keys, ctx.loot_database, &name, ui.ctx());
             return actions;
         }
 
-        // Dungeon page header: portal, name, difficulty, completion, runs and
-        // time spent. Kept above the Collection section. It uses the page's own
-        // background rather than the darker secondary band - these are page
-        // content, not chrome - and the stacked variant keeps the fill from
-        // bleeding above the divider that closes the navigation row.
+        self.render_detail_header(ui, ctx, dungeon);
+
+        self.render_detail_body(ui, ctx, dungeon);
+
+        actions
+    }
+
+    /// Dungeon page header: portal, name, difficulty, completion, runs and
+    /// time spent. Kept above the Collection section.
+    fn render_detail_header(
+        &self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        dungeon: &str,
+    ) -> f32 {
+        let shadcn = ctx.shadcn;
         shadcn.header_band_page(ui, shadcn.colors().background, |ui| {
             shadcn.band_row(ui, |ui| {
                 let portal_map = get_dungeon_portal_map();
@@ -2051,23 +2478,25 @@ impl TrophyHallPanel {
                             .color(Color32::LIGHT_GRAY),
                     );
                 }
-            });
-        });
-
-        self.render_detail_body(ui, ctx, dungeon);
-
-        actions
+                ui.min_rect().right()
+            })
+        })
     }
 
     /// Enlarged collection grid shown at the top of the dungeon detail page.
-    fn render_detail_collection(&self, ui: &mut egui::Ui, ctx: &mut PanelContext, dungeon: &str) {
+    fn render_detail_collection(
+        &self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        dungeon: &str,
+    ) -> f32 {
         let Some(collection) = self.collections.get(dungeon) else {
-            return;
+            return 0.0;
         };
+        let mut content_right = 0.0_f32;
 
         let item_size = 38.0;
         let spacing = 3.0;
-        let visible = self.visible_items(&collection.items);
         // Counts always reflect the full (unfiltered) collection so applying
         // a display filter doesn't change completion progress.
         let total = collection.items.len();
@@ -2077,22 +2506,23 @@ impl TrophyHallPanel {
             .filter(|i| self.obtained_items.contains(&i.item_id))
             .count();
 
-        ui.horizontal(|ui| {
+        let heading = ui.horizontal(|ui| {
             ui.heading("Collection");
             ui.label(
                 RichText::new(format!("({obtained_count}/{total})")).color(Color32::LIGHT_GRAY),
             );
         });
+        content_right = content_right.max(heading.response.rect.right());
         ui.add_space(6.0);
 
         if let Some(sections) = &collection.sections {
             for section in sections {
-                let visible_section = self.visible_items(&section.items);
                 let sec_obtained = section
                     .items
                     .iter()
                     .filter(|i| self.obtained_items.contains(&i.item_id))
                     .count();
+                let mut section_right = 0.0_f32;
                 egui::CollapsingHeader::new(
                     RichText::new(format!(
                         "{} ({}/{})",
@@ -2106,9 +2536,9 @@ impl TrophyHallPanel {
                 .id_salt((dungeon, &section.name))
                 .default_open(true)
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    let row = ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(spacing, spacing);
-                        for item in &visible_section {
+                        for item in section.items.iter().filter(|i| self.group_visible(i.group)) {
                             self.draw_collection_item_icon(
                                 ui,
                                 ctx,
@@ -2119,13 +2549,19 @@ impl TrophyHallPanel {
                             );
                         }
                     });
+                    section_right = row.response.rect.right();
                 });
+                content_right = content_right.max(section_right);
                 ui.add_space(6.0);
             }
         } else {
-            ui.horizontal_wrapped(|ui| {
+            let row = ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(spacing, spacing);
-                for item in &visible {
+                for item in collection
+                    .items
+                    .iter()
+                    .filter(|i| self.group_visible(i.group))
+                {
                     self.draw_collection_item_icon(
                         ui,
                         ctx,
@@ -2136,11 +2572,13 @@ impl TrophyHallPanel {
                     );
                 }
             });
+            content_right = content_right.max(row.response.rect.right());
         }
 
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(4.0);
+        content_right
     }
 
     /// Draws collection item icons, wrapping onto up to `MAX_ITEM_ROW_LINES`
@@ -2164,13 +2602,17 @@ impl TrophyHallPanel {
         }
     }
 
-    /// Clones the subset of `items` currently visible under the ST/UT/Shiny
-    /// filters, for use anywhere a collection's items are counted or drawn.
-    fn visible_items(&self, items: &[CollectionItem]) -> Vec<CollectionItem> {
+    /// Count of `items` currently visible under the ST/UT/Shiny filters.
+    fn visible_item_count(&self, items: &[CollectionItem]) -> usize {
+        items.iter().filter(|i| self.group_visible(i.group)).count()
+    }
+
+    /// Borrowed references to the subset of `items` currently visible under
+    /// the ST/UT/Shiny filters (avoids cloning `CollectionItem` strings).
+    fn visible_items_refs<'a>(&self, items: &'a [CollectionItem]) -> Vec<&'a CollectionItem> {
         items
             .iter()
             .filter(|i| self.group_visible(i.group))
-            .cloned()
             .collect()
     }
 
@@ -2178,7 +2620,7 @@ impl TrophyHallPanel {
         &self,
         ui: &mut egui::Ui,
         ctx: &mut PanelContext,
-        items: &[CollectionItem],
+        items: &[&CollectionItem],
         item_size: f32,
         spacing: f32,
         col_right: f32,
@@ -2244,18 +2686,20 @@ impl TrophyHallPanel {
                         );
                     }
                     let hidden = remaining.len() - shown;
-                    ui.label(
+                    let more_resp = ui.label(
                         RichText::new(format!("+{hidden}"))
                             .size(10.0)
                             .color(Color32::from_rgb(150, 150, 150)),
-                    )
-                    .hover_tip(
-                        remaining[shown..]
-                            .iter()
-                            .map(|i| i.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", "),
                     );
+                    if more_resp.wants_hover_tip() {
+                        more_resp.hover_tip(
+                            remaining[shown..]
+                                .iter()
+                                .map(|i| i.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                    }
                 });
             }
         });
@@ -2331,24 +2775,26 @@ impl TrophyHallPanel {
                 );
             }
         }
-        let seen = self.rarity_seen.get(&item_id);
-        let possible: &[u8] = if has_no_enchant_slots(item_id) {
-            &[]
-        } else {
-            restricted_rarities(item_id).unwrap_or(&[0, 1, 2, 3, 4])
-        };
-        let rarities: Vec<(u8, &str, bool)> = possible
-            .iter()
-            .map(|&slots| {
-                (
-                    slots,
-                    rarity_name(slots),
-                    seen.map(|s| s.contains(&slots)).unwrap_or(false),
-                )
-            })
-            .collect();
-        ctx.sprite_renderer
-            .show_item_tooltip_with_rarities(ui, &resp, item_id, item_name, &rarities);
+        if resp.wants_hover_tip() {
+            let seen = self.rarity_seen.get(&item_id);
+            let possible: &[u8] = if has_no_enchant_slots(item_id) {
+                &[]
+            } else {
+                restricted_rarities(item_id).unwrap_or(&[0, 1, 2, 3, 4])
+            };
+            let rarities: Vec<(u8, &str, bool)> = possible
+                .iter()
+                .map(|&slots| {
+                    (
+                        slots,
+                        rarity_name(slots),
+                        seen.map(|s| s.contains(&slots)).unwrap_or(false),
+                    )
+                })
+                .collect();
+            ctx.sprite_renderer
+                .show_item_tooltip_with_rarities(ui, &resp, item_id, item_name, &rarities);
+        }
     }
 
     /// Highest non-Common enchant-slot count ever discovered for `item_id`.
@@ -2368,7 +2814,7 @@ impl TrophyHallPanel {
     fn render_detail_body(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext, dungeon: &str) {
         // Salted per dungeon so Previous/Next open the neighbour at the top
         // instead of inheriting the previous dungeon's scroll position.
-        ScrollArea::vertical()
+        let scroll_out = ScrollArea::vertical()
             .auto_shrink(false)
             .id_salt(("dungeon_detail", dungeon))
             .show(ui, |ui| {
@@ -2544,6 +2990,38 @@ impl TrophyHallPanel {
                     }
                 }
             });
+        self.clip_viewport = scroll_out.inner_rect.size();
+    }
+
+    fn render_clip(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelContext,
+        dungeon: &str,
+        clip: &mut crate::image_clip::ClipRenderState,
+    ) {
+        let wanted = if self.clip_viewport.x > 0.0 && self.clip_viewport.y > 0.0 {
+            self.clip_viewport
+        } else {
+            ui.available_size()
+        };
+        let mut report = clip.report;
+        let mut measured_width = None;
+        crate::image_clip::show_clip_scroll_area(
+            ui,
+            &mut report,
+            wanted,
+            clip.offset,
+            false,
+            |ui| {
+                let left = ui.max_rect().left();
+                let header_right = self.render_detail_header(ui, ctx, dungeon);
+                let collection_right = self.render_detail_collection(ui, ctx, dungeon);
+                measured_width = Some((header_right.max(collection_right) - left).max(1.0));
+            },
+        );
+        report.content_width = measured_width;
+        clip.report = report;
     }
 }
 
@@ -2553,7 +3031,36 @@ impl TrophyHallPanel {
 
 impl Panel for TrophyHallPanel {
     fn show(&mut self, ui: &mut egui::Ui, ctx: &mut PanelContext) -> Vec<AppAction> {
-        self.refresh_if_stale(ctx.loot_database, ctx.account_data, ctx.combat_database);
+        self.poll_background_tasks(ctx.account_data, ui.ctx());
+        self.schedule_refresh_if_stale(
+            ctx.loot_database,
+            ctx.account_data,
+            ctx.account_epoch,
+            ctx.combat_database,
+            ctx.data_revs,
+            ui.ctx(),
+        );
+
+        if let Some(mut clip) = ctx.clip.take() {
+            match clip.target.clone() {
+                crate::image_clip::ClipTarget::TrophyIndex => {
+                    if matches!(self.page, Page::Index) {
+                        self.sort_index();
+                        self.render_list_view_with_clip(ui, ctx, Some(&mut clip));
+                    }
+                }
+                crate::image_clip::ClipTarget::TrophyDungeon { dungeon } => {
+                    if let Page::Detail { name } = &self.page {
+                        if name == &dungeon {
+                            self.render_clip(ui, ctx, &dungeon, &mut clip);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ctx.clip = Some(clip);
+            return Vec::new();
+        }
 
         match self.page.clone() {
             Page::Index => self.render_index(ui, ctx),
@@ -2637,20 +3144,21 @@ fn render_mob_sprite(ui: &mut egui::Ui, mob_type: i32, sprite_renderer: &mut Spr
 
 /// Rarity rank for sorting: Shiny UT (4) > UT (3) > ST (2) > Tiered (1) > rest (0).
 fn item_rarity_rank(item_id: i32, asset_mgr: &realmhound_core::assets::AssetManager) -> u8 {
-    let Some(obj) = asset_mgr.get_object(item_id) else {
-        return 0;
-    };
-    if obj.is_shiny() && obj.is_ut() {
-        4
-    } else if obj.is_ut() {
-        3
-    } else if obj.is_st() {
-        2
-    } else if obj.is_tiered() {
-        1
-    } else {
-        0
-    }
+    asset_mgr
+        .with_object(item_id, |obj| {
+            if obj.is_shiny() && obj.is_ut() {
+                4
+            } else if obj.is_ut() {
+                3
+            } else if obj.is_st() {
+                2
+            } else if obj.is_tiered() {
+                1
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
 }
 
 /// Non-dungeon locations that appear in loot DB but shouldn't be shown as dungeons.
@@ -2922,8 +3430,74 @@ mod gating_tests {
         let mut panel = TrophyHallPanel::new();
         panel.set_realmshark_import_path(Some(import_path));
 
-        panel.refresh_if_stale(None, &AccountData::new(), None);
+        panel.refresh_if_stale(
+            None,
+            &AccountData::new(),
+            0,
+            None,
+            crate::panels::DataRevisions::default(),
+        );
 
         assert!(panel.realmshark_loaded());
+    }
+
+    #[test]
+    fn switching_data_source_cancels_stale_refresh_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let loot_path = temp.path().join("loot.db");
+        let combat_path = temp.path().join("combat.db");
+        let mut loot = LootDatabase::open_writer(&loot_path, None).unwrap();
+        loot.insert_loot_drop(&realmhound_core::loot::NewLootDrop {
+            timestamp: 1_000,
+            player: realmhound_core::loot::PlayerSnapshot {
+                dungeon: "The Shatters".to_string(),
+                map_seed: 1,
+                char_id: 1,
+                object_id: 1,
+                name: "Tester".to_string(),
+                class_id: 768,
+                skin_id: 0,
+                tex1: 0,
+                tex2: 0,
+                fame: 100,
+                is_seasonal: false,
+                exalt_bonus: 0,
+                loot_drop_active: false,
+                loot_tier_active: false,
+            },
+            bag_type: realmhound_core::loot::LootBagType::White,
+            mob_type: 1,
+            mob_name: "Boss".to_string(),
+            items: Vec::new(),
+        })
+        .unwrap();
+        let reader = LootDatabase::open_reader_at(&loot_path).unwrap();
+
+        let mut panel = TrophyHallPanel::new();
+        panel.set_database_paths(loot_path, combat_path);
+        let ctx = egui::Context::default();
+        let account = AccountData::new();
+        let revs = crate::panels::DataRevisions {
+            loot: 1,
+            ..Default::default()
+        };
+
+        panel.schedule_refresh_if_stale(Some(&reader), &account, 0, None, revs, &ctx);
+        assert!(panel.refresh_slot.is_pending());
+
+        // Switch data source before the RealmHound refresh completes.
+        panel.set_data_source(DataSource::RealmShark);
+        panel.schedule_refresh_if_stale(Some(&reader), &account, 0, None, revs, &ctx);
+        assert_eq!(panel.cached_data_source, Some(DataSource::RealmShark));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.refresh_slot.is_pending() {
+            panel.poll_background_tasks(&account, &ctx);
+            assert!(Instant::now() < deadline, "refresh worker timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panel.poll_background_tasks(&account, &ctx);
+
+        assert_eq!(panel.cached_data_source, Some(DataSource::RealmShark));
     }
 }

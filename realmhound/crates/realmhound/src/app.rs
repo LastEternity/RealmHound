@@ -35,9 +35,9 @@ use crate::processing::contract::relaunch_preflight;
 use crate::processing::health::CaptureState;
 use crate::processing::{
     spawn_worker, AccountOperationScope, AudioCommand, ControlMsg, HealthMonitor, PacketProcessor,
-    UiPayload, UiUpdate, ViewState, WorkerHandle,
+    ViewState, WorkerHandle,
 };
-use crate::rendering::{EmbeddedIcon, SpriteRenderer};
+use crate::rendering::{emotes, EmbeddedIcon, SpriteRenderer};
 use crate::sound::{custom_sounds_dir, SoundType};
 use crate::tab_icons::get_tab_icon;
 use crate::ui_ext::HoverTooltipExt;
@@ -60,8 +60,6 @@ use realmhound_core::{
 };
 use std::fs;
 use std::sync::{Arc, RwLock};
-#[cfg(feature = "latency-diagnostics")]
-use std::time::Duration;
 use std::time::Instant;
 
 // MainAccountStatus is now in realmhound_core::session
@@ -77,6 +75,8 @@ mod event_row {
     pub const TIER_W: f32 = 66.0;
     /// Width reserved for the `📂` custom-sound picker button.
     pub const PICKER_W: f32 = 30.0;
+    /// Width reserved for the Ping / Portal trigger toggles on dungeon rows.
+    pub const TRIGGERS_W: f32 = 132.0;
     /// Icon box size for the leading boss sprite.
     pub const ICON: f32 = 20.0;
     /// Upper bound for the auto-measured event-label column width.
@@ -91,6 +91,13 @@ enum PickerIcon {
     None,
     Portal,
     Encounter,
+}
+
+#[derive(Clone, Copy)]
+struct SlangEditorOptions {
+    char_limit: usize,
+    field_width: f32,
+    enable_emotes: bool,
 }
 
 /// Truncate `s` to at most `max` characters, appending an ellipsis when cut.
@@ -158,9 +165,213 @@ fn open_in_file_explorer(path: &std::path::Path) {
     if let Err(error) = std::process::Command::new(opener).arg(path).spawn() {
         tracing::warn!(
             "[UI] Could not open {} with {opener}: {error}",
-            path.display()
+            realmhound_core::logging::redact_path(path)
         );
     }
+}
+
+#[cfg(windows)]
+fn reveal_in_file_explorer(path: &std::path::Path) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    if path.exists() {
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let pidl = ILCreateFromPathW(wide_path.as_ptr());
+            if !pidl.is_null() {
+                let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                ILFree(pidl);
+                if hr >= 0 {
+                    return;
+                }
+                tracing::warn!(
+                    "[UI] SHOpenFolderAndSelectItems failed for {} (HRESULT 0x{:08x})",
+                    realmhound_core::logging::redact_path(path),
+                    hr as u32
+                );
+            } else {
+                tracing::warn!(
+                    "[UI] ILCreateFromPathW returned null for {}",
+                    realmhound_core::logging::redact_path(path)
+                );
+            }
+        }
+    }
+    open_in_file_explorer(path.parent().unwrap_or(path));
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_in_file_explorer(path: &std::path::Path) {
+    if path.exists() {
+        if let Err(error) = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+        {
+            tracing::warn!(
+                "[UI] Could not reveal {} in Finder: {error}",
+                realmhound_core::logging::redact_path(path)
+            );
+            open_in_file_explorer(path.parent().unwrap_or(path));
+        }
+    } else {
+        open_in_file_explorer(path.parent().unwrap_or(path));
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn path_to_file_uri(path: &std::path::Path) -> String {
+    use std::fmt::Write;
+    use std::os::unix::ffi::OsStrExt;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut uri = String::from("file://");
+    for &byte in abs.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            uri.push(byte as char);
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn reveal_via_file_manager_dbus(uri: &str) -> bool {
+    use std::process::{Command, Stdio};
+
+    // --print-reply waits for the D-Bus reply so missing/failing FileManager1 services fall back.
+    let dbus_send = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--reply-timeout=2000",
+            "--dest=org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+        ])
+        .arg(format!("array:string:{uri}"))
+        .arg("string:")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    match dbus_send {
+        Ok(status) => return status.success(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!("[UI] Failed to launch dbus-send: {error}");
+            return false;
+        }
+    }
+
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--timeout=2",
+            "--dest",
+            "org.freedesktop.FileManager1",
+            "--object-path",
+            "/org/freedesktop/FileManager1",
+            "--method",
+            "org.freedesktop.FileManager1.ShowItems",
+        ])
+        .arg(format!("['{uri}']"))
+        .arg("")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn reveal_in_file_explorer(path: &std::path::Path) {
+    let parent = path.parent().unwrap_or(path).to_path_buf();
+    if !path.exists() {
+        open_in_file_explorer(&parent);
+        return;
+    }
+
+    let uri = path_to_file_uri(path);
+    let path_display = realmhound_core::logging::redact_path(path);
+    std::thread::spawn(move || {
+        if !reveal_via_file_manager_dbus(&uri) {
+            tracing::warn!(
+                "[UI] org.freedesktop.FileManager1.ShowItems failed for {path_display}, falling back to folder open"
+            );
+            open_in_file_explorer(&parent);
+        }
+    });
+}
+
+fn latest_log_file(log_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(log_dir).ok()?;
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "log"))
+        .filter_map(|e| {
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((e.path(), modified))
+        })
+        .max_by_key(|(_, modified)| *modified)
+        .map(|(path, _)| path)
+}
+
+fn open_logs_location() {
+    let log_dir = crate::get_log_directory();
+    if let Err(error) = std::fs::create_dir_all(&log_dir) {
+        tracing::warn!(
+            "[UI] Could not create logs directory {}: {error}",
+            realmhound_core::logging::redact_path(&log_dir)
+        );
+    }
+    if let Some(active_log) = crate::current_log_file() {
+        tracing::debug!(
+            "[UI] Revealing active log file: {}",
+            realmhound_core::logging::redact_path(&active_log)
+        );
+        if active_log.exists() {
+            reveal_in_file_explorer(&active_log);
+            return;
+        }
+    }
+    if let Some(latest) = latest_log_file(&log_dir) {
+        tracing::debug!(
+            "[UI] Revealing latest log file: {}",
+            realmhound_core::logging::redact_path(&latest)
+        );
+        reveal_in_file_explorer(&latest);
+        return;
+    }
+    tracing::debug!(
+        "[UI] Opening logs folder: {}",
+        realmhound_core::logging::redact_path(&log_dir)
+    );
+    open_in_file_explorer(&log_dir);
 }
 
 /// Roman-numeral label (I-IV) for an enchantment tier number 1-4.
@@ -451,9 +662,10 @@ fn run_count_field(ui: &mut egui::Ui, value: &mut u32) -> bool {
 #[derive(PartialEq)]
 struct TaskbarCacheSig {
     mission_gen: u64,
-    account_revision: u64,
+    inventory_revision: u64,
     quests_revision: u64,
     live_char_id: Option<i32>,
+    current_char: Option<(i32, i32, u32, u32, bool, bool, [i32; 4])>,
     hidden_missions: std::collections::HashSet<i64>,
     taskbar: realmhound_core::settings::TaskbarSettings,
 }
@@ -550,17 +762,22 @@ pub struct RealmHoundApp {
     maintenance_ui_frames: u8,
     /// Last live-demand flag sent to the worker (`None` until the first frame).
     live_demand: Option<bool>,
+    /// Screenshot stitching and clipboard state for the Image Clip buttons.
+    image_clip: crate::image_clip::ImageClipController,
     /// Debug "App resolution" width input (pixels, as typed).
     debug_window_width: String,
     /// Debug "App resolution" height input (pixels, as typed).
     debug_window_height: String,
     /// Validation message for the Debug "App resolution" apply action.
     debug_window_error: Option<String>,
+    debug_log_path_copied_at: Option<Instant>,
     /// Active tab
     active_tab: ActiveTab,
     /// Active tab on the previous frame, used to detect tab activation so a
     /// panel can reset transient view state (e.g. scroll position) on entry.
     last_active_tab: ActiveTab,
+    /// When the user last left the Chat tab, for 60s idle history eviction.
+    chat_left_at: Option<Instant>,
     /// Chat panel
     chat_panel: ChatPanel,
     /// Party panel
@@ -604,6 +821,10 @@ pub struct RealmHoundApp {
     owned_live_event_rev: u64,
     owned_live_event_seq: u64,
     owned_feed_rev: u64,
+    owned_combat_history_rev: u64,
+    owned_loot_history_rev: u64,
+    data_revs: crate::panels::DataRevisions,
+    owned_live_loot_rev: u64,
     owned_feed_seq: u64,
     /// Handle to the packet-processing worker thread (owns the model: session,
     /// reassembler, router, loot tracker, account/vault data).
@@ -620,13 +841,10 @@ pub struct RealmHoundApp {
     audio_tx: AudioSender,
     /// Always-on UI pipeline health (frame gap, drains, queue, capture).
     health: HealthMonitor,
-    #[cfg(feature = "latency-diagnostics")]
-    latency_last_ui_warn: Option<Instant>,
-    /// Owned snapshot of the worker model, refreshed each frame from the shared
-    /// snapshot. Panels read from these (the worker is the source of truth).
-    account_data: AccountData,
-    /// Owned snapshot of live vault data.
-    live_vault_data: LiveVaultData,
+    /// Shared snapshot of the worker model, refreshed via zero-copy `Arc::clone`.
+    account_data: Arc<AccountData>,
+    /// Shared snapshot of live vault data.
+    live_vault_data: Arc<LiveVaultData>,
     /// Owned snapshot of the currently playing character id.
     live_char_id: Option<i32>,
     /// Last character id seen live, retained so the Current-Character widget can
@@ -676,6 +894,9 @@ pub struct RealmHoundApp {
     expanded_chat_alert: Option<u32>,
     /// User settings (shared, thread-safe)
     settings: Arc<RwLock<Settings>>,
+    /// Last window geometry written to `settings.window`, avoiding a per-frame
+    /// `settings.write()` lock when the window hasn't moved or resized.
+    last_window_state: Option<(Option<bool>, Option<(f32, f32)>, Option<(f32, f32)>)>,
     /// Modal/dialog visibility state
     modals: ModalState,
     /// Update checker for version notifications
@@ -686,11 +907,18 @@ pub struct RealmHoundApp {
     pending_relaunch: Option<RelaunchReason>,
     /// Update notification panel
     update_panel: UpdatePanel,
+    /// Progress receiver for the background/foreground compat epoch sweep.
+    compat_sweep_progress_rx:
+        Option<std::sync::mpsc::Receiver<realmhound_core::compat_sweep::SweepProgress>>,
+    /// Completion receiver for the compat epoch sweep.
+    compat_sweep_done_rx:
+        Option<std::sync::mpsc::Receiver<realmhound_core::compat_sweep::SweepOutcome>>,
+    /// Earliest time to retry an incomplete background compat sweep.
+    compat_sweep_next_retry: Option<Instant>,
     /// Whether this run has reached its first rendered frame.
     startup_confirmed: bool,
-    /// Last synced character cache epoch `(account generation, character-view
-    /// generation)` (avoids cloning every frame).
-    treasury_cache_epoch: (u64, u64),
+    /// Last synced Treasury epoch `(account_generation, char_view_gen, vault_view_gen)`.
+    treasury_cache_epoch: (u64, u64, u64),
     /// Last applied characters-mirror generation (avoids cloning every frame)
     last_char_view_gen: u64,
     /// Last applied live-vault generation (avoids cloning every frame)
@@ -698,9 +926,8 @@ pub struct RealmHoundApp {
     /// Owned-snapshot epoch: last (char_view_gen, account_generation) cloned into
     /// `account_data` from the worker snapshot.
     owned_account_epoch: (u64, u64),
-    /// Monotonic revision bumped whenever `account_data` is re-cloned. Exposed as
-    /// `PanelContext::account_epoch` for use as a memo key.
-    account_data_revision: u64,
+    owned_inventory_epoch: (u64, u64),
+    inventory_revision: u64,
     /// Owned-snapshot epoch: last vault_view_gen cloned into `live_vault_data`.
     owned_vault_gen: u64,
     /// Owned snapshot of the seasonal mission tracker view.
@@ -734,6 +961,9 @@ pub struct RealmHoundApp {
     sound_sub_tab: SoundSubTab,
     /// Currently selected sub-tab within the Live Feed settings panel.
     live_feed_sub_tab: LiveFeedSubTab,
+    /// Last dungeon selected in the slang editor, used to drive the Live Feed
+    /// callout preview cards.
+    dungeon_preview_name: Option<String>,
     /// Account key of a pending switch confirmation.
     switch_confirm_target: Option<realmhound_core::account::AccountKey>,
     /// Cached registry entries for the profile list, refreshed on settings open.
@@ -760,6 +990,7 @@ enum SoundSubTab {
     General,
     LootBags,
     RealmBosses,
+    Dungeons,
     Enchantments,
 }
 
@@ -913,6 +1144,8 @@ impl RealmHoundApp {
             realmhound_core::capture::NetworkInterface::list_all().map_err(|e| e.to_string());
 
         // Identifies whether this copy may replace itself from upstream.
+        let initial_compat_epoch =
+            realmhound_core::compat::read_local_epoch(account.storage_root());
         let install_kind = realmhound_core::install::detect_install_kind();
 
         // Every account-scoped path comes from the immutable account context.
@@ -972,10 +1205,18 @@ impl RealmHoundApp {
         let account_data = account
             .load_account_data_strict()
             .map_err(|e| AppStartError::AccountData(e.to_string()))?;
+        let overlays_enabled = settings
+            .read()
+            .map(|s| s.overlays.any_visible())
+            .unwrap_or(false);
         tracing::info!(
-            "[ACCOUNT] Loaded account data: {} chars, gen={}",
+            "[STARTUP] Profile ready: name='{}' chars={} regular_vault={} seasonal_vault={} exalt_classes={} overlays={}",
+            account.display_name().unwrap_or("-"),
             account_data.characters.characters.len(),
-            account_data.generation()
+            account_data.regular_vault.vault_item_count(),
+            account_data.seasonal_vault.vault_item_count(),
+            account_data.characters.exaltation_stats.len(),
+            overlays_enabled
         );
 
         let mut live_feed_panel = LiveFeedPanel::new();
@@ -999,12 +1240,14 @@ impl RealmHoundApp {
             seasonal: account_data.seasonal_vault.clone(),
         };
 
-        let mut characters_panel = CharactersPanel::with_cache(account_data.characters.clone());
+        let mut characters_panel =
+            CharactersPanel::with_account_data(Arc::new(account_data.clone()));
+        characters_panel.set_loot_database_path(persistence.loot_database().to_path_buf());
         if let Ok(s) = settings.read() {
             characters_panel.apply_settings(&s.characters);
         }
         let vault_panel = VaultPanel::with_live_vault_data(
-            live_vault_data.clone(),
+            live_vault_data,
             persistence.char_list_cache().to_path_buf(),
         );
         let mut missions_panel = crate::panels::missions::MissionsPanel::new();
@@ -1080,13 +1323,13 @@ impl RealmHoundApp {
         // Metadata is durable: activate the worker so it begins processing.
         worker.activate();
 
-        // Seed owned snapshots from the worker's initial published snapshot.
+        // Seed shared snapshots from the worker's initial published snapshot (zero-copy).
         let (init_view, init_account, init_vault, init_live_char) = {
             let snap = worker.snapshot.lock().unwrap();
             (
                 snap.view.clone(),
-                (*snap.account_data).clone(),
-                (*snap.live_vault_data).clone(),
+                Arc::clone(&snap.account_data),
+                Arc::clone(&snap.live_vault_data),
                 snap.live_char_id,
             )
         };
@@ -1100,6 +1343,7 @@ impl RealmHoundApp {
             capture_start_error: None,
             maintenance_ui_frames: 0,
             live_demand: None,
+            image_clip: crate::image_clip::ImageClipController::new(),
             // Honour the REALMHOUND_RECORD env var so the Debug toggle reflects
             // any recording already started at capture start.
             record_raw_packets: std::env::var("REALMHOUND_RECORD")
@@ -1108,8 +1352,10 @@ impl RealmHoundApp {
             debug_window_width: String::new(),
             debug_window_height: String::new(),
             debug_window_error: None,
+            debug_log_path_copied_at: None,
             active_tab: ActiveTab::LiveFeed, // Default to Live Feed tab
             last_active_tab: ActiveTab::LiveFeed,
+            chat_left_at: None,
             chat_panel,
             party_panel,
             live_feed_panel,
@@ -1120,12 +1366,19 @@ impl RealmHoundApp {
             loot_panel,
             combat_panel: {
                 let mut panel = CombatHistoryPanel::new();
-                panel.set_database_path(persistence.combat_database().to_path_buf());
+                panel.set_database_paths(
+                    persistence.combat_database().to_path_buf(),
+                    persistence.loot_database().to_path_buf(),
+                );
                 panel
             },
             treasury_panel: TreasuryPanel::new(),
             trophy_hall_panel: {
                 let mut panel = TrophyHallPanel::new();
+                panel.set_database_paths(
+                    persistence.loot_database().to_path_buf(),
+                    persistence.combat_database().to_path_buf(),
+                );
                 // Flat compatibility exposes RealmShark imports only for a
                 // configured main account.
                 if has_main_account {
@@ -1144,6 +1397,10 @@ impl RealmHoundApp {
             owned_live_event_rev: 0,
             owned_live_event_seq: 0,
             owned_feed_rev: 0,
+            owned_combat_history_rev: 0,
+            owned_loot_history_rev: 0,
+            data_revs: crate::panels::DataRevisions { combat: 1, loot: 1 },
+            owned_live_loot_rev: 0,
             owned_feed_seq: 0,
             worker,
             overlays,
@@ -1151,8 +1408,6 @@ impl RealmHoundApp {
             health,
             audio,
             audio_tx,
-            #[cfg(feature = "latency-diagnostics")]
-            latency_last_ui_warn: None,
             account_data: init_account,
             live_vault_data: init_vault,
             live_char_id: init_live_char,
@@ -1175,17 +1430,26 @@ impl RealmHoundApp {
             event_pickers: std::collections::HashMap::new(),
             expanded_chat_alert: None,
             settings: settings.clone(),
+            last_window_state: None,
             modals: ModalState::new(),
-            update_checker: UpdateChecker::new(),
+            update_checker: {
+                let mut checker = UpdateChecker::new();
+                checker.set_local_epoch(initial_compat_epoch);
+                checker
+            },
             self_updater: SelfUpdater::new(install_kind),
             pending_relaunch: None,
             update_panel: UpdatePanel::new(),
+            compat_sweep_progress_rx: None,
+            compat_sweep_done_rx: None,
+            compat_sweep_next_retry: None,
             startup_confirmed: false,
-            treasury_cache_epoch: (u64::MAX, u64::MAX), // Force initial sync
-            last_char_view_gen: u64::MAX,               // Force initial sync
-            last_vault_view_gen: u64::MAX,              // Force initial sync
+            treasury_cache_epoch: (u64::MAX, u64::MAX, u64::MAX), // Force initial sync
+            last_char_view_gen: u64::MAX,                         // Force initial sync
+            last_vault_view_gen: u64::MAX,                        // Force initial sync
             owned_account_epoch: (u64::MAX, u64::MAX),
-            account_data_revision: 0,
+            owned_inventory_epoch: (u64::MAX, u64::MAX),
+            inventory_revision: 0,
             owned_vault_gen: u64::MAX,
             mission_view: crate::processing::MissionView::default(),
             owned_mission_gen: 0,
@@ -1201,6 +1465,7 @@ impl RealmHoundApp {
             widget_widths: std::collections::HashMap::new(),
             sound_sub_tab: SoundSubTab::default(),
             live_feed_sub_tab: LiveFeedSubTab::default(),
+            dungeon_preview_name: None,
             switch_confirm_target: None,
             cached_registry_entries: Vec::new(),
             registry_cache_loaded: false,
@@ -1244,8 +1509,13 @@ impl RealmHoundApp {
             *app.trophy_hall_panel.show_item_rarities_mut() = s.trophy_hall.show_item_rarities;
         }
 
-        // Forward cached vault data to treasury panel (vault panel loads its own cache)
-        app.treasury_panel.set_live_vault_data(live_vault_data);
+        // Share initial account snapshot with treasury panel (zero-copy Arc).
+        app.treasury_panel
+            .set_account_data(Arc::clone(&app.account_data));
+
+        // Start background sprite-atlas PNG decoding immediately so it overlaps
+        // with window creation and first-frame setup.
+        app.sprite_renderer.start_atlas_loading();
 
         // Auto-start packet capture
         app.start_capture();
@@ -1255,36 +1525,47 @@ impl RealmHoundApp {
 
     /// Update window state in settings from current egui context.
     fn update_window_state(&mut self, ctx: &egui::Context) {
-        ctx.input(|i| {
+        let state = ctx.input(|i| {
             let viewport = i.viewport();
 
             // Windows parks a minimized window near -32000 and reports it as
             // not maximized; persisting either would poison the next launch.
             if viewport.minimized == Some(true) {
+                return None;
+            }
+
+            let inner = viewport.inner_rect.map(|r| (r.width(), r.height()));
+            let outer = viewport.outer_rect.map(|r| (r.min.x, r.min.y));
+            Some((viewport.maximized, inner, outer))
+        });
+
+        let Some(state) = state else {
+            return;
+        };
+        if self.last_window_state == Some(state) {
+            return;
+        }
+
+        let Ok(mut settings) = self.settings.write() else {
+            return;
+        };
+        self.last_window_state = Some(state);
+
+        let (maximized, inner, outer) = state;
+        if let Some(maximized) = maximized {
+            settings.window.maximized = maximized;
+            if maximized {
                 return;
             }
-
-            let mut settings = match self.settings.write() {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-
-            if let Some(maximized) = viewport.maximized {
-                settings.window.maximized = maximized;
-                if maximized {
-                    return;
-                }
-            }
-
-            if let Some(rect) = viewport.inner_rect {
-                settings.window.width = rect.width();
-                settings.window.height = rect.height();
-            }
-            if let Some(pos) = viewport.outer_rect {
-                settings.window.x = Some(pos.min.x);
-                settings.window.y = Some(pos.min.y);
-            }
-        });
+        }
+        if let Some((w, h)) = inner {
+            settings.window.width = w;
+            settings.window.height = h;
+        }
+        if let Some((x, y)) = outer {
+            settings.window.x = Some(x);
+            settings.window.y = Some(y);
+        }
     }
 
     /// Save loot filter settings and persist to disk.
@@ -1344,7 +1625,7 @@ impl RealmHoundApp {
         // silent loss of capture.
         #[cfg(target_os = "linux")]
         if let Err(message) = realmhound_core::capture::linux_helper::startup_compatibility() {
-            tracing::error!("{}", message);
+            tracing::error!("[CAPTURE] {}", message);
             self.capture_start_error = Some(message);
             return;
         }
@@ -1360,7 +1641,7 @@ impl RealmHoundApp {
                 self.live_feed_panel.clear_realm_state(); // Clear realm status bar
             }
             Err(e) => {
-                tracing::error!("{}", e);
+                tracing::error!("[CAPTURE] {}", e);
                 // Keep the new visible-error UI Linux-only so Windows/macOS
                 // startup behavior is unchanged.
                 #[cfg(target_os = "linux")]
@@ -1413,8 +1694,13 @@ impl RealmHoundApp {
             return;
         }
 
-        // Active-account deletion: close readers first, then delete.
+        // Active-account deletion: drain background readers and close app readers first, then delete.
         if reason == RelaunchReason::AccountDeletion {
+            self.combat_panel.drain_background_readers();
+            self.loot_panel.drain_background_readers();
+            self.trophy_hall_panel.drain_background_readers();
+            self.chat_panel.drain_background_readers();
+            self.characters_panel.drain_background_readers();
             self.loot_reader.take();
             self.combat_reader.take();
 
@@ -1504,141 +1790,17 @@ impl RealmHoundApp {
         std::process::exit(1);
     }
 
-    /// Drain pending worker [`UiUpdate`]s and apply them to the UI panels.
-    ///
-    /// Returns `true` if the per-frame cap was hit (more may remain), so the
-    /// caller can request another repaint to keep draining.
-    fn drain_ui_updates(&mut self, _ctx: &egui::Context) -> bool {
+    /// Record UI frame cadence in the always-on health monitor.
+    fn record_ui_frame_health(&mut self, ctx: &egui::Context) {
         let frame_started = Instant::now();
-        #[cfg(feature = "latency-diagnostics")]
-        let mut oldest_wait = Duration::ZERO;
-
-        // Take a bounded number per frame to avoid stalling the UI if a huge
-        // backlog arrives; the rest are applied next frame.
-        let mut applied = 0usize;
-        while applied < 4096 {
-            match self.worker.ui_rx.try_recv() {
-                Some(update) => {
-                    #[cfg(feature = "latency-diagnostics")]
-                    if let Some(enqueued_at) = update.enqueued_at {
-                        oldest_wait = oldest_wait.max(frame_started.duration_since(enqueued_at));
-                    }
-                    self.apply_update(update);
-                    applied += 1;
-                }
-                None => break,
-            }
-        }
-        let queue_depth = self.worker.ui_rx.len();
-        let queue_drops = self.worker.ui_rx.dropped();
-        let summary = self.health.record_frame(
-            frame_started,
-            applied,
-            applied == 4096,
-            queue_depth,
-            queue_drops,
-        );
-        #[cfg(feature = "latency-diagnostics")]
-        if oldest_wait >= Duration::from_millis(500)
-            && self
-                .latency_last_ui_warn
-                .is_none_or(|last| frame_started.duration_since(last) >= Duration::from_secs(2))
-        {
-            self.latency_last_ui_warn = Some(frame_started);
-            let (focused, minimized) = _ctx.input(|input| {
-                (
-                    input.viewport().focused.unwrap_or(false),
-                    input.viewport().minimized,
-                )
-            });
-            let minimized = minimized
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            tracing::warn!(
-                "[LATENCY][UI] oldest_queued_ms={} queue_remaining={} frame_gap_ms={} \
-                 active_tab={} viewport_focused={} viewport_minimized={}",
-                oldest_wait.as_millis(),
-                queue_depth,
-                self.health.last_frame_gap().as_millis(),
-                self.active_tab.name(),
-                focused,
-                minimized
-            );
-        }
-        if let Some(summary) = summary {
-            let (focused, minimized) = _ctx.input(|input| {
+        if let Some(summary) = self.health.record_frame(frame_started, 0, false, 0, 0) {
+            let (focused, minimized) = ctx.input(|input| {
                 (
                     input.viewport().focused.unwrap_or(false),
                     input.viewport().minimized,
                 )
             });
             summary.emit(self.active_tab.name(), focused, minimized);
-        }
-        applied == 4096
-    }
-
-    /// Apply a single processor [`UiUpdate`] to the UI panels.
-    fn apply_update(&mut self, update: UiUpdate) {
-        match update.payload {
-            UiPayload::DungeonCallout { .. } => {}
-            UiPayload::Broadcast(_) => {
-                // Every state-bearing panel is driven by the snapshot.
-            }
-            UiPayload::Chat(_) => {
-                // Chat is written worker-side; DMs come from the live-event window.
-            }
-            UiPayload::BossCall { .. } | UiPayload::KeyperEvent { .. } => {
-                // The worker's live-event window drives these feed entries.
-            }
-            UiPayload::OryxLagWarning => {
-                // The worker's live-event window drives the warning entry.
-            }
-            UiPayload::CombatHistoryChanged => {
-                self.combat_panel.invalidate_cards();
-            }
-            UiPayload::PushLoot(drop) => {
-                // The worker's live-event window drives the feed entry; the loot
-                // overlay tally and history view still consume the drop here.
-                self.overlays.push_live_loot(&drop);
-                self.loot_panel.mark_history_dirty();
-            }
-            UiPayload::LootBatchAdded => {
-                self.loot_panel.invalidate_autocomplete_cache();
-                self.loot_panel.mark_history_dirty();
-            }
-            UiPayload::KeyPop { .. } | UiPayload::AreaUnlock { .. } => {
-                // The worker's live-event window drives these feed entries.
-            }
-            UiPayload::UpdateVaultPetSlot {
-                pet_instance_id,
-                seasonal,
-                slot,
-                item_id,
-                stack_count,
-            } => {
-                self.vault_panel.update_pet_inventory_slot(
-                    pet_instance_id,
-                    seasonal,
-                    slot,
-                    item_id,
-                    stack_count,
-                );
-            }
-            UiPayload::SetVaultActivePet {
-                char_id,
-                instance_id,
-            } => {
-                self.vault_panel.set_active_pet(char_id, instance_id);
-            }
-            UiPayload::AccessTokenCaptured(_) => {
-                // Token value, capture time and binding come from the snapshot;
-                // this update is only the wake hint. Tokens are never persisted.
-            }
-            UiPayload::Audio(cmd) => {
-                // The worker routes audio directly to the audio thread, so this
-                // arm is normally unreachable; forward as a safety net.
-                self.audio_tx.send(cmd);
-            }
         }
     }
 
@@ -1665,7 +1827,7 @@ impl RealmHoundApp {
                     s.characters.last_live_char_id = Some(id);
                     s.save();
                 }
-                tracing::info!(char_id = id, "[WIDGET] Persisted last-seen live character");
+                tracing::debug!(char_id = id, "[WIDGET] Persisted last-seen live character");
             }
         }
         // Track the main game-client socket so we can map it to its owning OS
@@ -1679,12 +1841,33 @@ impl RealmHoundApp {
 
         let epoch = (snap.view.char_view_gen, snap.view.account_generation);
         if epoch != self.owned_account_epoch {
-            self.account_data = (*snap.account_data).clone();
+            self.account_data = Arc::clone(&snap.account_data);
             self.owned_account_epoch = epoch;
-            self.account_data_revision = self.account_data_revision.wrapping_add(1);
+        }
+        let inv_epoch = (snap.view.inventory_gen, snap.view.vault_view_gen);
+        if inv_epoch != self.owned_inventory_epoch {
+            self.owned_inventory_epoch = inv_epoch;
+            self.inventory_revision = self.inventory_revision.wrapping_add(1);
+            self.vault_panel
+                .sync_pets_from_account_data(&self.account_data.characters);
+        }
+        if snap.view.combat_history_rev != self.owned_combat_history_rev {
+            self.owned_combat_history_rev = snap.view.combat_history_rev;
+            self.data_revs.combat = self.data_revs.combat.wrapping_add(1);
+            self.combat_panel.invalidate_cards();
+        }
+        if snap.view.loot_history_rev != self.owned_loot_history_rev {
+            self.owned_loot_history_rev = snap.view.loot_history_rev;
+            self.data_revs.loot = self.data_revs.loot.wrapping_add(1);
+            self.loot_panel.invalidate_autocomplete_cache();
+            self.loot_panel.mark_history_dirty();
+        }
+        if snap.view.live_loot_rev != self.owned_live_loot_rev {
+            self.owned_live_loot_rev = snap.view.live_loot_rev;
+            self.overlays.sync_live_loot(&snap.live_loot);
         }
         if snap.view.vault_view_gen != self.owned_vault_gen {
-            self.live_vault_data = (*snap.live_vault_data).clone();
+            self.live_vault_data = Arc::clone(&snap.live_vault_data);
             self.owned_vault_gen = snap.view.vault_view_gen;
         }
         if snap.view.mission_view_gen != self.owned_mission_gen {
@@ -1718,6 +1901,8 @@ impl RealmHoundApp {
         if feed_new {
             self.live_feed_panel
                 .set_learned_mod_sets(snap.feed.learned_mod_sets.clone());
+            self.live_feed_panel
+                .set_learned_event_tags(snap.feed.learned_event_tags.clone());
         }
         if live_new || feed_new {
             // Replay both domains in observation order, so a recovered row sees
@@ -1749,9 +1934,15 @@ impl RealmHoundApp {
             merged.sort_by_key(|(seq, is_live, index)| (*seq, *is_live, *index));
             for (_, is_live, index) in merged {
                 if is_live {
-                    self.owned_live_event_seq = snap.live_events.events[index].seq;
-                    self.live_feed_panel
-                        .apply_live_event(&snap.live_events.events[index]);
+                    let entry = &snap.live_events.events[index];
+                    self.owned_live_event_seq = entry.seq;
+                    if matches!(
+                        entry.event,
+                        crate::processing::contract::LiveEventView::Loot(_)
+                    ) {
+                        self.loot_panel.mark_history_dirty();
+                    }
+                    self.live_feed_panel.apply_live_event(entry);
                 } else {
                     let entry = &snap.feed.events[index];
                     if entry.seq > self.owned_feed_seq {
@@ -1880,7 +2071,7 @@ impl RealmHoundApp {
         egui::Area::new(egui::Id::new("about_dialog_host"))
             .fixed_pos(egui::pos2(0.0, 0.0))
             .show(ctx, |ui| {
-                shadcn.dialog(ui, "about_modal", &mut open, PKG_NAME, 360.0, 520.0, |ui| {
+                shadcn.dialog(ui, "about_modal", &mut open, PKG_NAME, 360.0, 560.0, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new(format!("Version {}", VERSION)).size(16.0));
                         ui.add_space(6.0);
@@ -1978,11 +2169,24 @@ impl RealmHoundApp {
                                 .open_url(egui::OpenUrl::new_tab("https://discord.gg/4zdy5Z4Sfd"));
                         }
 
+                        ui.add_space(6.0);
+                        if shadcn
+                            .btn(ui, "📂 Open Logs")
+                            .hover_tip(
+                                "Open the logs folder and highlight this session's log file. \
+                                 Safe to share while RealmHound is running.",
+                            )
+                            .clicked()
+                        {
+                            open_logs_location();
+                        }
+
                         ui.add_space(10.0);
                         shadcn.separator(ui);
                         ui.add_space(6.0);
 
                         use realmhound_core::update::UpdateState;
+                        let mut finish_upgrade_now = false;
                         match self.update_checker.state() {
                             UpdateState::Unknown => {
                                 if shadcn.btn(ui, "Check for Updates").clicked() {
@@ -2107,6 +2311,22 @@ impl RealmHoundApp {
                                     }
                                 }
                             }
+                            UpdateState::BlockedByUpgrade {
+                                target_version,
+                                progress,
+                            } => {
+                                let pct = progress.map_or_else(String::new, |p| format!(" ({p}%)"));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Finishing a one-time data upgrade{pct} before updating to v{target_version}."
+                                    ))
+                                    .color(Color32::from_rgb(255, 200, 100)),
+                                );
+                                ui.add_space(4.0);
+                                if shadcn.btn(ui, "Finish now").clicked() {
+                                    finish_upgrade_now = true;
+                                }
+                            }
                             UpdateState::Error(err) => {
                                 ui.label(
                                     RichText::new(format!("Update check failed: {}", err.message))
@@ -2118,6 +2338,11 @@ impl RealmHoundApp {
                                     self.update_checker.force_check();
                                 }
                             }
+                        }
+                        if finish_upgrade_now {
+                            self.start_compat_sweep(
+                                realmhound_core::compat_sweep::SweepMode::Foreground,
+                            );
                         }
                     });
                 });
@@ -2248,6 +2473,7 @@ impl RealmHoundApp {
                                                 (SoundSubTab::General, "General"),
                                                 (SoundSubTab::LootBags, "Loot bags"),
                                                 (SoundSubTab::RealmBosses, "Realm Bosses"),
+                                                (SoundSubTab::Dungeons, "Dungeons"),
                                                 (SoundSubTab::Enchantments, "Enchantments"),
                                             ] {
                                                 let sub_selected = self.sound_sub_tab == sub;
@@ -2878,6 +3104,7 @@ impl RealmHoundApp {
             match CombatDatabase::open_writer(self.persistence.combat_database()) {
                 Ok(mut writer) => match writer.clear_all() {
                     Ok(()) => {
+                        self.data_revs.combat = self.data_revs.combat.wrapping_add(1);
                         self.combat_panel.request_reload();
                         tracing::info!("[COMBAT] all history cleared by user");
                     }
@@ -3139,7 +3366,7 @@ impl RealmHoundApp {
         }
         let id = {
             let mgr = realmhound_core::assets::get_asset_manager();
-            mgr.object_id_for_name(name)
+            mgr.encounter_id_for_name(name)
                 .or_else(|| mgr.object_id_for_display_name(name))
         };
         if let Some(id) = id {
@@ -3207,9 +3434,18 @@ impl RealmHoundApp {
             .get(picker_id)
             .map(|s| s.text.trim().to_lowercase())
             .unwrap_or_default();
+        let alias_matches: Vec<String> = if icon == PickerIcon::Encounter && !query.is_empty() {
+            realmhound_core::assets::encounter_alias_names_matching(&query)
+        } else {
+            Vec::new()
+        };
         let results: Vec<(String, String)> = candidates
             .iter()
-            .filter(|(_, disp)| query.is_empty() || disp.to_lowercase().contains(&query))
+            .filter(|(_, disp)| {
+                query.is_empty()
+                    || disp.to_lowercase().contains(&query)
+                    || alias_matches.iter().any(|a| a.eq_ignore_ascii_case(disp))
+            })
             .cloned()
             .collect();
         let total = results.len();
@@ -3364,7 +3600,8 @@ impl RealmHoundApp {
     /// and Event callout cards. Presents a search box over all `entries`
     /// (display name, default short) A-Z; picking one reveals a single editable
     /// row with a short-name override field. Existing overrides are listed below
-    /// so they stay visible and removable. Returns true if an override changed.
+    /// so they stay visible, editable, and removable. Returns true if an override
+    /// changed.
     fn render_slang_editor(
         &mut self,
         ui: &mut egui::Ui,
@@ -3375,10 +3612,65 @@ impl RealmHoundApp {
         overrides: &mut std::collections::BTreeMap<String, String>,
         icon: PickerIcon,
         search_hint: &str,
+        options: SlangEditorOptions,
     ) -> bool {
         let mut changed = false;
         let sel_id = egui::Id::new((id_prefix, "slang_selected"));
         let mut selected: String = ui.data_mut(|d| d.get_temp(sel_id).unwrap_or_default());
+        let open_id = egui::Id::new((id_prefix, "emote_open"));
+        let search_id = egui::Id::new((id_prefix, "emote_search"));
+        let mut emote_open: bool = ui.data_mut(|d| d.get_temp(open_id).unwrap_or(false));
+        let mut emote_search: String = ui.data_mut(|d| d.get_temp(search_id).unwrap_or_default());
+        let action_anchor_id = egui::Id::new((id_prefix, "slang_action_anchor"));
+        // Screen-space Done/clear button anchor from the edit row, reused to
+        // align the saved-name action buttons directly underneath.
+        let (mut action_done_left, mut action_done_width, mut action_x_left): (f32, f32, f32) =
+            ui.data_mut(|d| d.get_temp(action_anchor_id).unwrap_or((0.0, 0.0, 0.0)));
+        if action_done_left <= 0.0 {
+            // Before any row is selected there is no Done button yet. Anchor the
+            // saved-name buttons where Done would be for the first listed name.
+            if let Some(first_disp) = overrides.keys().next() {
+                let spacing = ui.spacing().item_spacing.x;
+                let label_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        first_disp.clone(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x;
+                let done_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        "Done".to_string(),
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x
+                    + crate::shadcn_ui::SMALL_BUTTON_PADDING_X * 2.0;
+                let field_outer_w = options.field_width
+                    + (crate::shadcn_ui::COUNTED_TEXT_MARGIN_LEFT
+                        + crate::shadcn_ui::COUNTED_TEXT_MARGIN_RIGHT) as f32;
+                let mut left = ui.cursor().left()
+                    + 22.0
+                    + spacing
+                    + label_w
+                    + spacing
+                    + field_outer_w
+                    + spacing;
+                if options.enable_emotes {
+                    left += emotes::EMOTE_TOGGLE_BUTTON_WIDTH + spacing;
+                }
+                action_done_left = left;
+                action_done_width = done_w;
+                action_x_left = left + done_w + spacing;
+            }
+        }
+
+        let catalog = options.enable_emotes.then(emotes::emote_catalog);
+        let owned_emotes = Arc::clone(&self.account_data.owned_wardrobe_ids);
 
         // Searchable dropdown to pick the entry to edit. Reuses the scrollable
         // floating picker so clicks/scroll behave like the Sound-tab pickers.
@@ -3395,7 +3687,11 @@ impl RealmHoundApp {
             icon,
             &candidates,
         ) {
-            selected = pick;
+            if selected != pick {
+                selected = pick;
+                emote_open = false;
+                emote_search.clear();
+            }
         }
 
         // Single editable row for the current selection. The edit buffer lives
@@ -3409,6 +3705,9 @@ impl RealmHoundApp {
             {
                 let disp = disp.as_str();
                 let default_short = default_short.as_str();
+                if options.enable_emotes {
+                    self.dungeon_preview_name = Some(disp.to_string());
+                }
                 let buf_id = egui::Id::new((id_prefix, "slang_buffer"));
                 let buf_for_id = egui::Id::new((id_prefix, "slang_buffer_for"));
                 let buf_for: String = ui.data_mut(|d| d.get_temp(buf_for_id).unwrap_or_default());
@@ -3418,6 +3717,9 @@ impl RealmHoundApp {
                     overrides.get(disp).cloned().unwrap_or_default()
                 };
                 ui.add_space(4.0);
+                let mut toggle_emotes = false;
+                let mut close_editor = false;
+                let mut row_text_changed = false;
                 shadcn.field_row(ui, |ui| {
                     self.render_picker_icon(ui, icon, disp, 22.0);
                     ui.label(RichText::new(disp).strong());
@@ -3427,21 +3729,73 @@ impl RealmHoundApp {
                         default_short
                     };
                     if shadcn
-                        .text_edit_counted(ui, &mut text, 24, 120.0, Some(hint))
+                        .text_edit_counted(
+                            ui,
+                            &mut text,
+                            options.char_limit,
+                            options.field_width,
+                            Some(hint),
+                        )
                         .changed()
                     {
-                        let t = text.trim();
-                        if t.is_empty() {
-                            overrides.remove(disp);
-                        } else {
-                            overrides.insert(disp.to_string(), t.to_string());
-                        }
-                        changed = true;
+                        row_text_changed = true;
                     }
-                    if shadcn.btn_small(ui, "Done").clicked() || shadcn.btn_x(ui).clicked() {
-                        selected.clear();
+                    if options.enable_emotes {
+                        let catalog_ref = catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+                        if emotes::render_emote_toggle_button(
+                            ui,
+                            shadcn,
+                            &mut self.sprite_renderer,
+                            catalog_ref,
+                        ) {
+                            toggle_emotes = true;
+                        }
+                    }
+                    let done_resp = shadcn.btn_small(ui, "Done");
+                    let x_resp = shadcn.btn_x(ui);
+                    action_done_left = done_resp.rect.left();
+                    action_done_width = done_resp.rect.width();
+                    action_x_left = x_resp.rect.left();
+                    if done_resp.clicked() || x_resp.clicked() {
+                        close_editor = true;
                     }
                 });
+
+                if toggle_emotes {
+                    emote_open = !emote_open;
+                }
+                if !close_editor && options.enable_emotes && emote_open {
+                    let catalog_ref = catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+                    if let Some(code) = emotes::render_emote_selector(
+                        ui,
+                        shadcn,
+                        id_prefix,
+                        catalog_ref,
+                        &owned_emotes,
+                        &mut self.sprite_renderer,
+                        &mut emote_search,
+                    ) {
+                        if emotes::insert_emote_code_into_text(&mut text, &code, options.char_limit)
+                        {
+                            row_text_changed = true;
+                        }
+                    }
+                }
+
+                if row_text_changed {
+                    let t = text.trim();
+                    if t.is_empty() {
+                        overrides.remove(disp);
+                    } else {
+                        overrides.insert(disp.to_string(), t.to_string());
+                    }
+                    changed = true;
+                }
+                if close_editor {
+                    selected.clear();
+                    emote_open = false;
+                    emote_search.clear();
+                }
                 ui.data_mut(|d| {
                     d.insert_temp(buf_id, text);
                     d.insert_temp(buf_for_id, selected.clone());
@@ -3449,7 +3803,7 @@ impl RealmHoundApp {
             }
         }
 
-        // Existing overrides remain visible and removable.
+        // Existing overrides remain visible, editable, and removable.
         if !overrides.is_empty() {
             ui.add_space(6.0);
             ui.label(RichText::new("Custom names:").weak().small());
@@ -3458,24 +3812,102 @@ impl RealmHoundApp {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             items.sort();
+            let catalog_ref = catalog.as_deref().map(Vec::as_slice).unwrap_or(&[]);
             let mut to_remove: Option<String> = None;
+            let mut to_edit: Option<String> = None;
             for (disp, val) in items {
+                let mut edit_clicked = false;
+                let mut remove_clicked = false;
                 ui.horizontal(|ui| {
+                    // Fix the row height before adding shorter items (icons,
+                    // labels, inline emotes) so they center against the buttons.
+                    ui.set_min_height(shadcn.control_height());
                     self.render_picker_icon(ui, icon, &disp, 18.0);
-                    ui.label(RichText::new(format!("{disp}  ->  {val}")).small());
-                    if shadcn.btn_x(ui).clicked() {
-                        to_remove = Some(disp.clone());
+                    ui.label(RichText::new(format!("{disp}  ->")).small());
+                    if options.enable_emotes && emotes::has_emote_codes(&val) {
+                        let color = ui.visuals().text_color();
+                        emotes::render_callout_text_ui(
+                            ui,
+                            &val,
+                            color,
+                            egui::FontId::proportional(12.0),
+                            catalog_ref,
+                            &owned_emotes,
+                            &mut self.sprite_renderer,
+                        );
+                    } else {
+                        ui.label(RichText::new(&val).small());
+                    }
+                    if action_done_left > 0.0 {
+                        let pad = action_done_left - ui.cursor().min.x;
+                        if pad > 0.0 {
+                            ui.add_space(pad);
+                        }
+                        let edit_resp = shadcn.btn_small_sized(
+                            ui,
+                            "Edit",
+                            egui::vec2(action_done_width, shadcn.control_height()),
+                        );
+                        if edit_resp.clicked() {
+                            edit_clicked = true;
+                        }
+                        if action_x_left > 0.0 {
+                            let pad = action_x_left - ui.cursor().min.x;
+                            if pad > 0.0 {
+                                ui.add_space(pad);
+                            }
+                        }
+                        if shadcn.btn_x(ui).clicked() {
+                            remove_clicked = true;
+                        }
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if shadcn.btn_x(ui).clicked() {
+                                remove_clicked = true;
+                            }
+                            if shadcn.btn_small(ui, "Edit").clicked() {
+                                edit_clicked = true;
+                            }
+                        });
                     }
                 });
+                if edit_clicked {
+                    to_edit = Some(disp.clone());
+                }
+                if remove_clicked {
+                    to_remove = Some(disp);
+                }
             }
             if let Some(k) = to_remove {
                 overrides.remove(&k);
+                if selected == k {
+                    selected.clear();
+                    emote_open = false;
+                    emote_search.clear();
+                }
                 changed = true;
+            }
+            if let Some(k) = to_edit {
+                selected = k;
+                emote_open = false;
+                emote_search.clear();
+                ui.data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new((id_prefix, "slang_buffer_for")),
+                        String::new(),
+                    );
+                });
             }
         }
 
         ui.data_mut(|d| {
             d.insert_temp(sel_id, selected);
+            d.insert_temp(open_id, emote_open);
+            d.insert_temp(search_id, emote_search);
+            d.insert_temp(
+                action_anchor_id,
+                (action_done_left, action_done_width, action_x_left),
+            );
         });
         changed
     }
@@ -3505,9 +3937,153 @@ impl RealmHoundApp {
         ui.add_space(6.0);
     }
 
-    /// The sample dungeon callout the Live Feed settings would copy, for the
-    /// preview block.
-    fn dungeon_callout_preview(current: &realmhound_core::settings::LiveFeedSettings) -> String {
+    /// Render a custom "thank you" template editor: editable text segments
+    /// around fixed, non-removable placeholder pills. Returns true when the
+    /// template changed.
+    fn render_thanks_template(
+        ui: &mut egui::Ui,
+        shadcn: &crate::shadcn_ui::Shadcn,
+        id: &str,
+        label: &str,
+        template: &mut String,
+        default: &str,
+        tokens: &[&str],
+    ) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(label).strong());
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Restore the default message")
+                .clicked()
+            {
+                *template = default.to_string();
+                changed = true;
+            }
+        });
+
+        // Fall back to the default when a hand-edited settings file lost or
+        // reordered a placeholder; the stored template is repaired on the next
+        // edit.
+        let mut segments: Vec<String> =
+            realmhound_core::thanks::template_segments(template.as_str(), default, tokens)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+
+        let budget = realmhound_core::thanks::editable_budget(tokens);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let pills = tokens.len() as f32;
+            let field_w =
+                ((ui.available_width() - pills * 64.0 - 80.0) / segments.len() as f32).max(50.0);
+            for idx in 0..segments.len() {
+                if idx > 0 {
+                    Self::render_token_pill(ui, shadcn, tokens[idx - 1]);
+                }
+                let used_by_others: usize = segments
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != idx)
+                    .map(|(_, segment)| segment.chars().count())
+                    .sum();
+                let limit = budget.saturating_sub(used_by_others);
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut segments[idx])
+                            .id_source((id, idx))
+                            .char_limit(limit)
+                            .desired_width(field_w),
+                    )
+                    .changed();
+            }
+            let editable: usize = segments.iter().map(|s| s.chars().count()).sum();
+            let used = realmhound_core::thanks::worst_case_len(editable, tokens);
+            let mut counter = RichText::new(format!(
+                "{used}/{}",
+                realmhound_core::thanks::MAX_MESSAGE_LEN
+            ))
+            .weak()
+            .small();
+            if used > realmhound_core::thanks::MAX_MESSAGE_LEN {
+                counter = counter.color(Color32::from_rgb(235, 90, 90));
+            }
+            ui.label(counter).on_hover_text(
+                "Counts the longest possible player names and rune type, so the copied \
+                 message always fits 128 characters.",
+            );
+        });
+
+        if changed {
+            let mut rebuilt = String::new();
+            for (idx, segment) in segments.iter().enumerate() {
+                if idx > 0 {
+                    rebuilt.push_str(tokens[idx - 1]);
+                }
+                rebuilt.push_str(segment);
+            }
+            *template = rebuilt;
+        }
+
+        Self::render_preview(ui, std::slice::from_ref(&*template));
+        changed
+    }
+
+    /// A non-editable placeholder chip inside a custom "thank you" template.
+    fn render_token_pill(ui: &mut egui::Ui, shadcn: &crate::shadcn_ui::Shadcn, token: &str) {
+        let palette = shadcn.colors();
+        egui::Frame::NONE
+            .fill(palette.secondary)
+            .stroke(egui::Stroke::new(1.0_f32, palette.border))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(token)
+                        .monospace()
+                        .size(12.0)
+                        .color(palette.secondary_foreground),
+                );
+            });
+    }
+
+    /// The responsibility notice shown next to the custom "thank you" editors.
+    /// Uses the same warning yellow as the Live Feed's warning text; egui has no
+    /// bold face, so the ownership word gets a brighter shade of that yellow.
+    fn render_thanks_notice(ui: &mut egui::Ui) {
+        use egui::text::{LayoutJob, TextFormat};
+
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let warning = Color32::from_rgb(220, 190, 90);
+        let emphasis = Color32::from_rgb(245, 215, 115);
+        let format = |color| TextFormat {
+            font_id: font.clone(),
+            color,
+            ..Default::default()
+        };
+
+        let mut job = LayoutJob::default();
+        job.append("\u{26A0}\u{FE0F} ", 0.0, format(warning));
+        job.append(
+            "Follow the game's Terms of Service when customizing these messages. RealmHound \
+             only prepares the text ahead of time; responsibility for what you send stays ",
+            0.0,
+            format(warning),
+        );
+        job.append("yours", 0.0, format(emphasis));
+        job.append(
+            ". Profanity or insults can get your account suspended regardless of the tools used.",
+            0.0,
+            format(warning),
+        );
+        ui.label(job);
+    }
+
+    fn dungeon_callout_preview(
+        current: &realmhound_core::settings::LiveFeedSettings,
+        display_name: &str,
+    ) -> String {
         let params = crate::panels::dungeon_callout::DungeonCalloutParams {
             name_style: current.dungeon_name_style,
             name_overrides: &current.dungeon_name_overrides,
@@ -3529,7 +4105,7 @@ impl RealmHoundApp {
             "KEYFAIRY".to_string(),
         ];
         let body =
-            crate::panels::dungeon_callout::dungeon_callout_for("The Shatters", &tokens, &params)
+            crate::panels::dungeon_callout::dungeon_callout_for(display_name, &tokens, &params)
                 .unwrap_or_default();
         Self::preview_with_join(&body, current.dungeon_join_position)
     }
@@ -3578,13 +4154,6 @@ impl RealmHoundApp {
             let s = self.settings.read().unwrap();
             s.live_feed.clone()
         };
-        // Party moderation is a mirror of the Party tab's Moderation Tools
-        // toggle; edits here sync back to it.
-        let mut mod_tools = {
-            let s = self.settings.read().unwrap();
-            s.party.mod_tools
-        };
-        let mut mod_tools_changed = false;
 
         if self.live_feed_sub_tab == LiveFeedSubTab::NotificationsWarnings {
             shadcn.card(ui, "lf_notifications", "Notifications", |ui| {
@@ -3609,8 +4178,8 @@ impl RealmHoundApp {
                 settings_changed |= shadcn
                     .switch(ui, &mut current.show_key_pops, "Key pops")
                     .hover_tip(
-                        "Show nearby players popping dungeon keys. Click an entry to copy a \
-                     \"Thanks <name> for the key!\" callout.",
+                        "Show nearby players popping dungeon keys. Set up the custom 'Thank you' \
+                     message that can be copied to your clipboard.",
                     )
                     .changed();
                 if current.show_key_pops {
@@ -3659,8 +4228,8 @@ impl RealmHoundApp {
                 .switch(ui, &mut current.show_area_unlocks, "Area unlocks")
                 .hover_tip(
                     "Show when nearby players pop area unlocks (Wine Cellar Incantation, Vial of \
-                     Pure Darkness, Lost Halls rune monuments). Click an entry to copy a \
-                     \"Thanks ...\" callout.",
+                     Pure Darkness, Lost Halls rune monuments). Set up the custom 'Thank you' \
+                     message that can be copied to your clipboard.",
                 )
                 .changed();
                 ui.add_space(4.0);
@@ -3679,9 +4248,101 @@ impl RealmHoundApp {
                      removes them from Live Feed, they still show up in Loot History.",
                     )
                     .changed();
+                ui.add_space(4.0);
+                settings_changed |= shadcn
+                    .switch(ui, &mut current.show_exaltations, "Exaltation gains")
+                    .hover_tip("Show a notification when a class gains exaltation progress.")
+                    .changed();
             });
 
             ui.add_space(12.0);
+
+            if current.show_key_pops || current.show_area_unlocks {
+                shadcn.card(ui, "lf_thanks", "Custom gratitude messages", |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Set up the custom gratitude messages that Key pops and Area unlocks \
+                             copy to your clipboard.",
+                        )
+                        .weak(),
+                    );
+                    ui.add_space(6.0);
+                    Self::render_thanks_notice(ui);
+                    ui.add_space(8.0);
+
+                    if current.show_key_pops {
+                        settings_changed |= Self::render_thanks_template(
+                            ui,
+                            shadcn,
+                            "lf_key_pop_thanks",
+                            "Key pop gratitude message",
+                            &mut current.key_pop_thanks,
+                            realmhound_core::thanks::DEFAULT_KEY_POP,
+                            &[realmhound_core::thanks::NAME_TOKEN],
+                        );
+                    }
+
+                    if current.show_area_unlocks {
+                        if current.show_key_pops {
+                            ui.add_space(10.0);
+                        }
+                        settings_changed |= Self::render_thanks_template(
+                            ui,
+                            shadcn,
+                            "lf_inc_thanks",
+                            "Wine Cellar Incantation gratitude message",
+                            &mut current.area_unlock_inc_thanks,
+                            realmhound_core::thanks::DEFAULT_INC,
+                            &[realmhound_core::thanks::NAME_TOKEN],
+                        );
+                        ui.add_space(8.0);
+                        settings_changed |= Self::render_thanks_template(
+                            ui,
+                            shadcn,
+                            "lf_runes_thanks",
+                            "Oryx's Sanctuary Runes gratitude message",
+                            &mut current.area_unlock_runes_thanks,
+                            realmhound_core::thanks::DEFAULT_RUNES,
+                            &[
+                                realmhound_core::thanks::NAMES_TOKEN,
+                                realmhound_core::thanks::RUNE_TOKEN,
+                            ],
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Reserves room for up to three 15-character names and the rune \
+                                 type, so the copied message always fits 128 characters.",
+                            )
+                            .weak()
+                            .small(),
+                        );
+                        ui.add_space(8.0);
+                        settings_changed |= Self::render_thanks_template(
+                            ui,
+                            shadcn,
+                            "lf_vial_thanks",
+                            "Vial of Pure Darkness gratitude message",
+                            &mut current.area_unlock_vial_thanks,
+                            realmhound_core::thanks::DEFAULT_VIAL,
+                            &[realmhound_core::thanks::NAME_TOKEN],
+                        );
+                        ui.add_space(10.0);
+                        settings_changed |= shadcn
+                            .switch(
+                                ui,
+                                &mut current.auto_clipboard_area_unlock_thanks,
+                                "Auto-clipboard Area unlocks gratitude messages",
+                            )
+                            .hover_tip(
+                                "Copy the area unlock gratitude message to the clipboard \
+                                 automatically when someone unlocks an area for you. Off by default.",
+                            )
+                            .changed();
+                    }
+                });
+
+                ui.add_space(12.0);
+            }
 
             shadcn.card(ui, "lf_warnings", "Warnings", |ui| {
                 settings_changed |= shadcn
@@ -3702,18 +4363,6 @@ impl RealmHoundApp {
                         "Show a warning when enchanting dust of a certain type reaches its cap.",
                     )
                     .changed();
-
-                ui.add_space(4.0);
-                if shadcn
-                .switch(ui, &mut mod_tools, "Party moderation")
-                .hover_tip(
-                    "Show a warning when a person from a banlist is in the party or requests to \
-                     join. Synced with the Moderation Tools toggle in the Party tab.",
-                )
-                .changed()
-            {
-                mod_tools_changed = true;
-            }
 
                 ui.add_space(8.0);
                 ui.label(RichText::new("End-of-cycle warnings").strong());
@@ -3763,11 +4412,24 @@ impl RealmHoundApp {
         }
 
         if self.live_feed_sub_tab == LiveFeedSubTab::DungeonCallouts {
+            let preview_dungeon = self
+                .dungeon_preview_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("The Shatters");
             // Green preview at the top of every group in this tab.
-            let dungeon_preview = Self::dungeon_callout_preview(&current);
+            let dungeon_preview = Self::dungeon_callout_preview(&current, preview_dungeon);
+            let emote_catalog = emotes::emote_catalog();
+            let owned_emotes = Arc::clone(&self.account_data.owned_wardrobe_ids);
 
             shadcn.card(ui, "lf_callout_structure", "Callout Structure", |ui| {
-                Self::render_preview(ui, std::slice::from_ref(&dungeon_preview));
+                emotes::render_preview_with_emotes(
+                    ui,
+                    std::slice::from_ref(&dungeon_preview),
+                    &emote_catalog,
+                    &owned_emotes,
+                    &mut self.sprite_renderer,
+                );
 
                 settings_changed |= shadcn
                     .switch(
@@ -3808,6 +4470,11 @@ impl RealmHoundApp {
                             &mut current.dungeon_name_overrides,
                             PickerIcon::Portal,
                             "Type a dungeon name...",
+                            SlangEditorOptions {
+                                char_limit: 50,
+                                field_width: 360.0,
+                                enable_emotes: true,
+                            },
                         ) {
                             settings_changed = true;
                         }
@@ -4106,7 +4773,13 @@ impl RealmHoundApp {
             ui.add_space(12.0);
 
             shadcn.card(ui, "lf_unique_reward_mods", "Unique & Reward mods", |ui| {
-                Self::render_preview(ui, std::slice::from_ref(&dungeon_preview));
+                emotes::render_preview_with_emotes(
+                    ui,
+                    std::slice::from_ref(&dungeon_preview),
+                    &emote_catalog,
+                    &owned_emotes,
+                    &mut self.sprite_renderer,
+                );
                 ui.label(
                     RichText::new(
                         "These mods get a tag in callouts. Toggle one off to stop calling it, or \
@@ -4214,7 +4887,13 @@ impl RealmHoundApp {
             ui.add_space(12.0);
 
             shadcn.card(ui, "lf_dungeon_event_mods", "Dungeon Event Mods", |ui| {
-                Self::render_preview(ui, std::slice::from_ref(&dungeon_preview));
+                emotes::render_preview_with_emotes(
+                    ui,
+                    std::slice::from_ref(&dungeon_preview),
+                    &emote_catalog,
+                    &owned_emotes,
+                    &mut self.sprite_renderer,
+                );
                 ui.label(
                     RichText::new(
                         "Unique and reward mods guaranteed by Deca's scheduled dungeon events",
@@ -4370,6 +5049,11 @@ impl RealmHoundApp {
                             &mut current.event_name_overrides,
                             PickerIcon::Encounter,
                             "Type a realm boss name...",
+                            SlangEditorOptions {
+                                char_limit: 24,
+                                field_width: 120.0,
+                                enable_emotes: false,
+                            },
                         ) {
                             settings_changed = true;
                         }
@@ -4450,20 +5134,12 @@ impl RealmHoundApp {
             );
         }
 
-        if settings_changed || mod_tools_changed {
-            let mut party_after = None;
+        if settings_changed {
             if let Ok(mut s) = self.settings.write() {
                 s.live_feed = current.clone();
-                if mod_tools_changed {
-                    s.party.mod_tools = mod_tools;
-                    party_after = Some(s.party.clone());
-                }
                 s.save();
             }
             self.live_feed_panel.apply_live_feed_settings(&current);
-            if let Some(p) = party_after {
-                self.party_panel.apply_party_settings(&p);
-            }
         }
     }
 
@@ -4937,7 +5613,7 @@ impl RealmHoundApp {
 
     /// Render the Party settings panel.
     fn render_party_settings(&mut self, ui: &mut egui::Ui, shadcn: &crate::shadcn_ui::Shadcn) {
-        use realmhound_core::settings::PartyViewMode;
+        use realmhound_core::settings::{BanlistWarningMode, PartyViewMode, WatchlistWarningMode};
 
         ui.add_space(10.0);
         ui.heading("Party");
@@ -4946,6 +5622,8 @@ impl RealmHoundApp {
         ui.add_space(15.0);
 
         let mut settings_changed = false;
+        let mut sound_banlist_override: Option<bool> = None;
+        let mut sound_watchlist_override: Option<bool> = None;
         let mut current = {
             let s = self.settings.read().unwrap();
             s.party.clone()
@@ -4957,11 +5635,95 @@ impl RealmHoundApp {
                 .hover_tip(
                     "When on, shows Kick and Promote buttons next to each party \
                      member, the party status indicator in the bottom status bar, \
-                     and a Ban List button in the party header. Off by default.",
+                     a Ban List button in the party header, and Live Feed banlist/\
+                     watchlist warnings. Off by default.",
                 )
                 .changed()
             {
                 settings_changed = true;
+                if current.mod_tools {
+                    if current.banlist_warning == BanlistWarningMode::Off {
+                        current.banlist_warning = BanlistWarningMode::OnEveryPortalChange;
+                        sound_banlist_override = Some(true);
+                    }
+                    if current.watchlist_warning == WatchlistWarningMode::Off {
+                        current.watchlist_warning = WatchlistWarningMode::OnlyOnce;
+                        sound_watchlist_override = Some(true);
+                    }
+                }
+            }
+
+            if current.mod_tools {
+                ui.add_space(8.0);
+                ui.indent("party_mod_warnings", |ui| {
+                    shadcn.field_row(ui, |ui| {
+                        ui.label("Banlist check warning:");
+                        let cur = match current.banlist_warning {
+                            BanlistWarningMode::OnEveryPortalChange => "every_portal",
+                            BanlistWarningMode::OnlyOnce => "only_once",
+                            BanlistWarningMode::Off => "off",
+                        };
+                        let mut sel = Some(cur.to_string());
+                        if shadcn
+                            .select(
+                                ui,
+                                "party_banlist_warning",
+                                &mut sel,
+                                185.0,
+                                &[
+                                    ("every_portal", "On every portal change"),
+                                    ("only_once", "Only once"),
+                                    ("off", "Off"),
+                                ],
+                            )
+                            .hover_tip(
+                                "Posts a warning to Live Feed when a player from a banlist joins \
+                                 the party.",
+                            )
+                            .changed()
+                        {
+                            current.banlist_warning = match sel.as_deref() {
+                                Some("every_portal") => BanlistWarningMode::OnEveryPortalChange,
+                                Some("only_once") => BanlistWarningMode::OnlyOnce,
+                                _ => BanlistWarningMode::Off,
+                            };
+                            sound_banlist_override = Some(current.banlist_warning.is_enabled());
+                            settings_changed = true;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    shadcn.field_row(ui, |ui| {
+                        ui.label("Watchlist check warning:");
+                        let cur = match current.watchlist_warning {
+                            WatchlistWarningMode::OnlyOnce => "only_once",
+                            WatchlistWarningMode::Off => "off",
+                        };
+                        let mut sel = Some(cur.to_string());
+                        if shadcn
+                            .select(
+                                ui,
+                                "party_watchlist_warning",
+                                &mut sel,
+                                185.0,
+                                &[("only_once", "Only once"), ("off", "Off")],
+                            )
+                            .hover_tip(
+                                "Posts a warning to Live Feed when a player from a watchlist joins \
+                                 the party.",
+                            )
+                            .changed()
+                        {
+                            current.watchlist_warning = match sel.as_deref() {
+                                Some("only_once") => WatchlistWarningMode::OnlyOnce,
+                                _ => WatchlistWarningMode::Off,
+                            };
+                            sound_watchlist_override = Some(current.watchlist_warning.is_enabled());
+                            settings_changed = true;
+                        }
+                    });
+                });
             }
         });
 
@@ -5006,6 +5768,12 @@ impl RealmHoundApp {
         if settings_changed {
             if let Ok(mut s) = self.settings.write() {
                 s.party = current.clone();
+                if let Some(on) = sound_banlist_override {
+                    s.sound.banlist_check = on;
+                }
+                if let Some(on) = sound_watchlist_override {
+                    s.sound.watchlist_check = on;
+                }
                 s.save();
             }
             self.party_panel.apply_party_settings(&current);
@@ -5095,6 +5863,73 @@ impl RealmHoundApp {
         ui.heading("Debug");
         ui.add_space(8.0);
 
+        shadcn.card(ui, "dbg_logs", "Logs", |ui| {
+            let log_dir = crate::get_log_directory();
+            let active_log = crate::current_log_file();
+
+            ui.label(
+                RichText::new(
+                    "Session logs are saved automatically and updated continuously while \
+                     RealmHound is running. You can share the active log file without \
+                     closing the app (the last 10 sessions are kept in the same folder).",
+                )
+                .weak(),
+            );
+            ui.add_space(6.0);
+
+            let display_path = active_log.as_ref().unwrap_or(&log_dir);
+            let path_label = if active_log.is_some() {
+                format!("Active log: {}", display_path.display())
+            } else {
+                format!("Logs folder: {}", display_path.display())
+            };
+            ui.label(RichText::new(path_label).weak());
+            ui.add_space(6.0);
+
+            let recently_copied = self
+                .debug_log_path_copied_at
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
+                .unwrap_or(false);
+            if recently_copied {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
+
+            ui.horizontal(|ui| {
+                let open_label = if active_log.is_some() {
+                    "📂 Reveal Active Log"
+                } else {
+                    "📂 Open Logs Folder"
+                };
+                if shadcn
+                    .btn(ui, open_label)
+                    .hover_tip(
+                        "Open the logs folder in your file manager and highlight the current \
+                         session log file when available.",
+                    )
+                    .clicked()
+                {
+                    open_logs_location();
+                }
+
+                let copy_label = if recently_copied {
+                    "✓ Copied"
+                } else {
+                    "📋 Copy Path"
+                };
+                if shadcn
+                    .btn(ui, copy_label)
+                    .hover_tip("Copy this path to the clipboard.")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(display_path.display().to_string());
+                    self.debug_log_path_copied_at = Some(Instant::now());
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
         shadcn.card(ui, "dbg_packet_capture", "Packet capture", |ui| {
             ui.label(
                 RichText::new(
@@ -5126,6 +5961,15 @@ impl RealmHoundApp {
             ui.label(RichText::new(format!("Output folder: {}", dir.display())).weak());
             if !self.record_raw_packets {
                 ui.label(RichText::new("Not recording.").weak());
+            }
+            ui.add_space(4.0);
+            if shadcn
+                .btn(ui, "📂 Open Captures Folder")
+                .hover_tip("Open the packet captures folder in your file manager.")
+                .clicked()
+            {
+                let _ = std::fs::create_dir_all(&dir);
+                open_in_file_explorer(&dir);
             }
         });
 
@@ -5259,6 +6103,9 @@ impl RealmHoundApp {
                 settings_changed |=
                     self.render_realm_event_sounds(ui, shadcn, &mut current_settings);
             }
+            SoundSubTab::Dungeons => {
+                settings_changed |= self.render_dungeon_sounds(ui, shadcn, &mut current_settings);
+            }
             SoundSubTab::Enchantments => {
                 settings_changed |=
                     self.render_sound_enchantments(ui, shadcn, &mut current_settings);
@@ -5274,7 +6121,7 @@ impl RealmHoundApp {
         }
     }
 
-    /// General sound sub-tab: master volume and dungeon alerts.
+    /// General sound sub-tab: master volume, social/custom alerts, and key pops.
     fn render_sound_general(
         &mut self,
         ui: &mut egui::Ui,
@@ -5346,6 +6193,67 @@ impl RealmHoundApp {
                         .hover_tip("Plays when another player sends you a trade request.")
                         .changed();
                     settings_changed |= self.render_sound_row_controls(ui, shadcn, SoundType::Trade, current_settings);
+                    ui.end_row();
+
+                    let party_settings = self.settings.read().unwrap().party.clone();
+                    let banlist_available = party_settings.banlist_sound_available();
+                    let banlist_disabled_tip = if !party_settings.mod_tools {
+                        "Enable Moderation tools in Settings → Party to configure this sound."
+                    } else {
+                        "Enable Banlist check warning under Moderation tools in Settings → Party to configure this sound."
+                    };
+                    let mut banlist_on = banlist_available && current_settings.banlist_check;
+                    let banlist_resp = ui
+                        .add_enabled_ui(banlist_available, |ui| {
+                            shadcn.switch(ui, &mut banlist_on, "Banlist check")
+                        })
+                        .inner
+                        .hover_tip(
+                            "Plays a sound notification for Live Feed banlist check warning message",
+                        )
+                        .disabled_hover_tip(banlist_disabled_tip);
+                    if banlist_available && banlist_resp.changed() {
+                        current_settings.banlist_check = banlist_on;
+                        settings_changed = true;
+                    }
+                    settings_changed |= self.render_sound_row_controls_enabled(
+                        ui,
+                        shadcn,
+                        SoundType::BanlistCheck,
+                        current_settings,
+                        banlist_available,
+                        Some(banlist_disabled_tip),
+                    );
+                    ui.end_row();
+
+                    let watchlist_available = party_settings.watchlist_sound_available();
+                    let watchlist_disabled_tip = if !party_settings.mod_tools {
+                        "Enable Moderation tools in Settings → Party to configure this sound."
+                    } else {
+                        "Enable Watchlist check warning under Moderation tools in Settings → Party to configure this sound."
+                    };
+                    let mut watchlist_on = watchlist_available && current_settings.watchlist_check;
+                    let watchlist_resp = ui
+                        .add_enabled_ui(watchlist_available, |ui| {
+                            shadcn.switch(ui, &mut watchlist_on, "Watchlist check")
+                        })
+                        .inner
+                        .hover_tip(
+                            "Plays a sound notification for Live Feed watchlist check warning message",
+                        )
+                        .disabled_hover_tip(watchlist_disabled_tip);
+                    if watchlist_available && watchlist_resp.changed() {
+                        current_settings.watchlist_check = watchlist_on;
+                        settings_changed = true;
+                    }
+                    settings_changed |= self.render_sound_row_controls_enabled(
+                        ui,
+                        shadcn,
+                        SoundType::WatchlistCheck,
+                        current_settings,
+                        watchlist_available,
+                        Some(watchlist_disabled_tip),
+                    );
                     ui.end_row();
                 });
         });
@@ -5592,35 +6500,6 @@ impl RealmHoundApp {
                     );
                 }
             });
-        });
-
-        ui.add_space(12.0);
-
-        // Dungeon alerts section
-        let dangerous_mods_tip = format!(
-            "Plays a warning sound when entering a dungeon with a dangerous \
-             (red-outline) modifier:\n{}",
-            realmhound_core::dungeon_modifiers::DANGEROUS_MODIFIER_NAMES.join(", ")
-        );
-        shadcn.card(ui, "snd_dungeon_alerts", "Dungeon Alerts", |ui| {
-            egui::Grid::new("dungeon_alerts_grid")
-                .num_columns(5)
-                .spacing([8.0, 6.0])
-                .show(ui, |ui| {
-                    settings_changed |= shadcn
-                        .switch(ui, &mut current_settings.dimitus_dungeon, "Dimitus mod")
-                        .hover_tip("Plays the Dimitus alert sound when entering a dungeon that has the Dimitus modifier.")
-                        .changed();
-                    settings_changed |= self.render_sound_row_controls(ui, shadcn, SoundType::DimitusAlert, current_settings);
-                    ui.end_row();
-
-                    settings_changed |= shadcn
-                        .switch(ui, &mut current_settings.bad_mod_warning, "Dangerous mods")
-                        .hover_tip(dangerous_mods_tip.as_str())
-                        .changed();
-                    settings_changed |= self.render_sound_row_controls(ui, shadcn, SoundType::BadModWarning, current_settings);
-                    ui.end_row();
-                });
         });
 
         ui.add_space(12.0);
@@ -6353,6 +7232,459 @@ impl RealmHoundApp {
         changed
     }
 
+    /// Render the Dungeons sub-tab: ping/portal notifications and dungeon mod alerts.
+    fn render_dungeon_sounds(
+        &mut self,
+        ui: &mut egui::Ui,
+        shadcn: &crate::shadcn_ui::Shadcn,
+        current: &mut realmhound_core::settings::SoundSettings,
+    ) -> bool {
+        use crate::sound::EventSound;
+        use realmhound_core::settings::EventMode;
+
+        ui.label(
+            RichText::new(
+                "Set up notification sounds for dungeons that other players ping in the chat \
+                 or dungeon portals that appear on screen around you.",
+            )
+            .weak(),
+        );
+        ui.add_space(8.0);
+
+        let catalog = crate::dungeon_sound::catalog();
+        let label_w = Self::dungeon_label_col_width(ui, &catalog);
+        let mut changed = false;
+
+        shadcn.card(ui, "snd_dungeons", "Dungeon pings and portals", |ui| {
+            let section = &mut current.dungeons;
+
+            ui.horizontal(|ui| {
+                ui.label("Notifications:");
+                for (m, label, tip) in [
+                    (EventMode::None, "None", "No dungeon notification sounds."),
+                    (
+                        EventMode::All,
+                        "All",
+                        "Every eligible dungeon notifies using the default sound. Add dungeons \
+                         below to override their sound/volume or disable Ping/Portal per dungeon.",
+                    ),
+                    (
+                        EventMode::Selected,
+                        "Selected",
+                        "Only the dungeons you add below notify, using the enabled Ping/Portal \
+                         buttons for each one.",
+                    ),
+                ] {
+                    if ui
+                        .selectable_value(&mut section.mode, m, label)
+                        .on_hover_text(tip)
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+
+            if section.mode == EventMode::None {
+                return;
+            }
+
+            ui.add_space(6.0);
+
+            let category_key = crate::dungeon_sound::DUNGEON_DEFAULT_KEY;
+            let has_category_custom = current.custom_sounds.contains_key(category_key);
+
+            shadcn.field_row(ui, |ui| {
+                ui.set_min_height(event_row::ROW_H);
+                fixed_cell(ui, label_w, event_row::ROW_H, |ui| {
+                    ui.label("Default volume:").on_hover_text(
+                        "Starting volume for dungeons you add next. Does not change dungeons \
+                         already in the list -- adjust those with their own sliders.",
+                    );
+                });
+                fixed_cell(ui, event_row::TRIGGERS_W, event_row::ROW_H, |_ui| {});
+                if shadcn
+                    .slider_value(ui, "dungeon_def_vol", &mut section.default_volume, 0.0, 1.0)
+                    .on_hover_cursor(egui::CursorIcon::Default)
+                    .changed()
+                {
+                    changed = true;
+                }
+                fixed_cell(ui, event_row::PCT_W, event_row::ROW_H, |ui| {
+                    ui.label(format!("{:.0}%", section.default_volume * 100.0));
+                });
+                fixed_cell(ui, event_row::PICKER_W, event_row::ROW_H, |ui| {
+                    if !has_category_custom {
+                        changed |= self.render_custom_sound_picker_tip(
+                            ui,
+                            category_key,
+                            &mut current.custom_sounds,
+                            &mut current.custom_sound_names,
+                            "Choose a custom sound file for the whole category",
+                        );
+                    }
+                });
+                if ui
+                    .small_button("🔊 Test")
+                    .hover_tip("Test default sound")
+                    .clicked()
+                {
+                    self.audio_tx.send(AudioCommand::PlayEvent {
+                        sound: EventSound::Adept,
+                        custom_key: category_key.to_string(),
+                        instance_id: None,
+                        volume: section.default_volume,
+                    });
+                }
+            });
+
+            if has_category_custom {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(22.0);
+                    ui.add_space(event_row::ICON + 6.0);
+                    changed |= self.render_custom_sound_reset(
+                        ui,
+                        category_key,
+                        &mut current.custom_sounds,
+                        &mut current.custom_sound_names,
+                    );
+                });
+            }
+
+            ui.add_space(8.0);
+
+            let hint = match section.mode {
+                EventMode::Selected => {
+                    "Choose the dungeons you want to hear notification sounds for:"
+                }
+                _ => "Customize a specific dungeon's sound, volume, or triggers:",
+            };
+            ui.label(RichText::new(hint).weak().small());
+
+            let default_volume = section.default_volume;
+            changed |= self.render_dungeon_picker(
+                ui,
+                shadcn,
+                &catalog,
+                default_volume,
+                &mut section.overrides,
+            );
+
+            if !section.overrides.is_empty() {
+                ui.add_space(6.0);
+                let mut remove: Option<usize> = None;
+                for (idx, ov) in section.overrides.iter_mut().enumerate() {
+                    let key = crate::dungeon_sound::override_key(&ov.dungeon);
+                    let has_custom = current.custom_sounds.contains_key(&key);
+                    let portal_id = catalog
+                        .iter()
+                        .find(|e| e.name.eq_ignore_ascii_case(&ov.dungeon))
+                        .and_then(|e| e.portal_id)
+                        .or_else(|| crate::dungeon_sound::portal_icon_id(&ov.dungeon));
+                    let mut trigger_changed = false;
+
+                    shadcn.field_row(ui, |ui| {
+                        ui.set_min_height(event_row::ROW_H);
+                        fixed_cell(ui, label_w, event_row::ROW_H, |ui| {
+                            let (r, _) = ui.allocate_exact_size(
+                                egui::vec2(event_row::ICON, event_row::ICON),
+                                egui::Sense::hover(),
+                            );
+                            if let Some(pid) = portal_id {
+                                self.sprite_renderer.draw_sprite_in_rect(ui, pid, r);
+                            }
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(&ov.dungeon).strong());
+                        });
+                        fixed_cell(ui, event_row::TRIGGERS_W, event_row::ROW_H, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                // `tgl` toggles its `&mut bool` on click but does
+                                // not mark the response as changed, so use
+                                // `clicked()` or the edit is lost on the next frame.
+                                trigger_changed |= shadcn
+                                    .tgl(ui, &mut ov.ping, "Ping")
+                                    .hover_tip(
+                                        "Play when another player pings this dungeon in chat.",
+                                    )
+                                    .clicked();
+                                trigger_changed |= shadcn
+                                    .tgl(ui, &mut ov.portal, "Portal")
+                                    .hover_tip(
+                                        "Play when this dungeon's portal appears in your field \
+                                         of view.",
+                                    )
+                                    .clicked();
+                            });
+                        });
+                        if shadcn
+                            .slider_value(
+                                ui,
+                                &format!("dungeon_vol_{}", ov.dungeon),
+                                &mut ov.volume,
+                                0.0,
+                                1.0,
+                            )
+                            .on_hover_cursor(egui::CursorIcon::Default)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        fixed_cell(ui, event_row::PCT_W, event_row::ROW_H, |ui| {
+                            ui.label(format!("{:.0}%", ov.volume * 100.0));
+                        });
+                        fixed_cell(ui, event_row::PICKER_W, event_row::ROW_H, |ui| {
+                            if !has_custom {
+                                changed |= self.render_custom_sound_picker(
+                                    ui,
+                                    &key,
+                                    &mut current.custom_sounds,
+                                    &mut current.custom_sound_names,
+                                );
+                            }
+                        });
+                        if ui.small_button("🔊 Test").hover_tip("Test").clicked() {
+                            self.audio_tx.send(AudioCommand::PlayEvent {
+                                sound: EventSound::Adept,
+                                custom_key: key.clone(),
+                                instance_id: None,
+                                volume: ov.volume,
+                            });
+                        }
+                        if ui.small_button("🗑").hover_tip("Remove").clicked() {
+                            remove = Some(idx);
+                        }
+                    });
+                    changed |= trigger_changed;
+
+                    if has_custom {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(22.0);
+                            ui.add_space(event_row::ICON + 6.0);
+                            changed |= self.render_custom_sound_reset(
+                                ui,
+                                &key,
+                                &mut current.custom_sounds,
+                                &mut current.custom_sound_names,
+                            );
+                        });
+                    }
+                }
+
+                if let Some(idx) = remove {
+                    let ov = section.overrides.remove(idx);
+                    let key = crate::dungeon_sound::override_key(&ov.dungeon);
+                    if let Some(filename) = current.custom_sounds.remove(&key) {
+                        if let Some(dir) = custom_sounds_dir() {
+                            let _ = fs::remove_file(dir.join(filename));
+                        }
+                    }
+                    current.custom_sound_names.remove(&key);
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+
+        let dangerous_mods_tip = format!(
+            "Plays a warning sound when entering a dungeon with a dangerous \
+             (red-outline) modifier:\n{}",
+            realmhound_core::dungeon_modifiers::DANGEROUS_MODIFIER_NAMES.join(", ")
+        );
+        shadcn.card(ui, "snd_dungeon_alerts", "Dungeon mods", |ui| {
+            egui::Grid::new("dungeon_alerts_grid")
+                .num_columns(5)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    changed |= shadcn
+                        .switch(ui, &mut current.dimitus_dungeon, "Dimitus mod")
+                        .hover_tip("Plays the Dimitus alert sound when entering a dungeon that has the Dimitus modifier.")
+                        .changed();
+                    changed |= self.render_sound_row_controls(
+                        ui,
+                        shadcn,
+                        SoundType::DimitusAlert,
+                        current,
+                    );
+                    ui.end_row();
+
+                    changed |= shadcn
+                        .switch(ui, &mut current.bad_mod_warning, "Dangerous mods")
+                        .hover_tip(dangerous_mods_tip.as_str())
+                        .changed();
+                    changed |= self.render_sound_row_controls(
+                        ui,
+                        shadcn,
+                        SoundType::BadModWarning,
+                        current,
+                    );
+                    ui.end_row();
+                });
+        });
+
+        changed
+    }
+
+    fn dungeon_label_col_width(
+        ui: &egui::Ui,
+        catalog: &[crate::dungeon_sound::DungeonCatalogEntry],
+    ) -> f32 {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let measure = |text: &str| -> f32 {
+            ui.painter()
+                .layout_no_wrap(text.to_string(), font.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        };
+        let mut max_w = measure("Default volume:");
+        for entry in catalog {
+            max_w = max_w.max(measure(entry.name));
+        }
+        let total = event_row::ICON + 6.0 + max_w * 1.06 + 12.0;
+        total.clamp(120.0, event_row::LABEL_MAX)
+    }
+
+    fn render_dungeon_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        shadcn: &crate::shadcn_ui::Shadcn,
+        catalog: &[crate::dungeon_sound::DungeonCatalogEntry],
+        default_volume: f32,
+        overrides: &mut Vec<realmhound_core::settings::DungeonSoundOverride>,
+    ) -> bool {
+        let mut changed = false;
+        let already: std::collections::HashSet<String> =
+            overrides.iter().map(|o| o.dungeon.to_lowercase()).collect();
+        let state = self.event_pickers.entry("dungeon").or_default();
+
+        if state.text != state.prev_text {
+            state.selected = None;
+            state.prev_text = state.text.clone();
+        }
+
+        let response = ui.horizontal(|ui| {
+            ui.label("Add dungeon:");
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut state.text)
+                    .hint_text("Type or select a dungeon name…")
+                    .desired_width(220.0),
+            );
+            if !state.text.is_empty() && shadcn.btn(ui, "\u{00d7}").clicked() {
+                state.text.clear();
+                state.popup_open = false;
+                state.selected = None;
+            }
+            r
+        });
+        let response = response.inner;
+
+        let enter_pressed = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if response.has_focus() {
+            state.popup_open = true;
+        }
+
+        let query = state.text.trim().to_lowercase();
+        let results: Vec<(String, Option<i32>)> = catalog
+            .iter()
+            .filter(|entry| !already.contains(&entry.name.to_lowercase()))
+            .filter(|entry| query.is_empty() || entry.name.to_lowercase().contains(&query))
+            .map(|entry| (entry.name.to_string(), entry.portal_id))
+            .collect();
+        let total = results.len();
+        let mut chosen: Option<String> = None;
+
+        if enter_pressed && state.popup_open && total > 0 {
+            let idx = state.selected.unwrap_or(0).min(total - 1);
+            chosen = results.get(idx).map(|(name, _)| name.clone());
+        }
+
+        if state.popup_open && response.has_focus() && total > 0 {
+            let key_down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+            let key_up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+            let key_escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if key_escape {
+                state.popup_open = false;
+                state.selected = None;
+            } else if key_down {
+                state.selected = Some(match state.selected {
+                    None => 0,
+                    Some(i) => (i + 1).min(total - 1),
+                });
+            } else if key_up {
+                state.selected = match state.selected {
+                    None => None,
+                    Some(0) => None,
+                    Some(i) => Some(i - 1),
+                };
+            }
+        }
+
+        if state.popup_open && total > 0 {
+            let selected = state.selected;
+            let popup_id = ui.make_persistent_id("dungeon_popup");
+            let popup_pos = response.rect.left_bottom() + egui::vec2(0.0, 2.0);
+            let area = egui::Area::new(popup_id)
+                .fixed_pos(popup_pos)
+                .order(egui::Order::Tooltip)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(240.0);
+                        ui.set_max_height(320.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                for (row, (name, portal_id)) in results.iter().enumerate() {
+                                    let is_selected = selected == Some(row);
+                                    ui.horizontal(|ui| {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(20.0, 20.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        if let Some(pid) = portal_id {
+                                            self.sprite_renderer
+                                                .draw_sprite_in_rect(ui, *pid, rect);
+                                        }
+                                        let resp =
+                                            ui.add(egui::Button::new(name).selected(is_selected));
+                                        if is_selected {
+                                            resp.scroll_to_me(Some(egui::Align::Center));
+                                        }
+                                        if resp.clicked() {
+                                            chosen = Some(name.clone());
+                                        }
+                                    });
+                                }
+                            });
+                    });
+                });
+            ui.ctx().move_to_top(area.response.layer_id);
+
+            if ui.input(|i| i.pointer.any_click()) && !response.has_focus() && chosen.is_none() {
+                let state = self.event_pickers.entry("dungeon").or_default();
+                state.popup_open = false;
+                state.selected = None;
+            }
+        }
+
+        if let Some(name) = chosen {
+            overrides.push(realmhound_core::settings::DungeonSoundOverride {
+                dungeon: name,
+                volume: default_volume,
+                ping: true,
+                portal: true,
+            });
+            let state = self.event_pickers.entry("dungeon").or_default();
+            state.text.clear();
+            state.prev_text.clear();
+            state.popup_open = false;
+            state.selected = None;
+            changed = true;
+        }
+
+        changed
+    }
+
     /// Render the "Realm event notifications" settings section.
     /// Returns `true` if any setting changed.
     fn render_realm_event_sounds(
@@ -6505,14 +7837,25 @@ impl RealmHoundApp {
         }
 
         // Build suggestions: (boss_id, name) not already added. An empty query
-        // lists the whole category; otherwise filter by substring match.
+        // lists the whole category; otherwise filter by substring match against
+        // both the current name and any classic/seasonal alias names.
         let query = state.text.trim().to_lowercase();
         let results: Vec<(i32, String)> = catalog
             .iter()
             .filter_map(|entry| entry.sprite_ids.last().copied().map(|id| (id, entry)))
             .filter(|(id, entry)| {
-                !already.contains(id)
-                    && (query.is_empty() || entry.name.to_lowercase().contains(&query))
+                let is_added = realmhound_core::assets::encounter_variant_types(*id)
+                    .into_iter()
+                    .any(|vid| already.contains(&vid));
+                if is_added {
+                    return false;
+                }
+                if query.is_empty() || entry.name.to_lowercase().contains(&query) {
+                    return true;
+                }
+                realmhound_core::assets::encounter_alias_names(*id)
+                    .iter()
+                    .any(|alias| alias.to_lowercase().contains(&query))
             })
             .map(|(id, entry)| (id, entry.name.clone()))
             .collect();
@@ -6780,7 +8123,11 @@ impl RealmHoundApp {
                             );
                             self.sprite_renderer.draw_sprite_in_rect(ui, ov.boss_id, r);
                             ui.add_space(6.0);
-                            ui.label(RichText::new(&ov.name).strong());
+                            let live_name = realmhound_core::assets::get_asset_manager()
+                                .object_name(ov.boss_id)
+                                .filter(|n| !n.is_empty());
+                            let display_name = live_name.as_deref().unwrap_or(&ov.name);
+                            ui.label(RichText::new(display_name).strong());
                         });
                         if shadcn
                             .slider_value(
@@ -6992,20 +8339,56 @@ impl RealmHoundApp {
         sound: SoundType,
         settings: &mut realmhound_core::settings::SoundSettings,
     ) -> bool {
+        self.render_sound_row_controls_enabled(ui, shadcn, sound, settings, true, None)
+    }
+
+    fn render_sound_row_controls_enabled(
+        &self,
+        ui: &mut egui::Ui,
+        shadcn: &crate::shadcn_ui::Shadcn,
+        sound: SoundType,
+        settings: &mut realmhound_core::settings::SoundSettings,
+        enabled: bool,
+        disabled_tip: Option<&str>,
+    ) -> bool {
         let mut changed = false;
         let key = sound.settings_key();
         let mut vol = settings.sound_volume(key);
-        if shadcn
-            .slider_value(ui, &format!("vol_{}", key), &mut vol, 0.0, 1.0)
-            .on_hover_cursor(egui::CursorIcon::Default)
-            .changed()
-        {
+        let slider_resp = ui
+            .add_enabled_ui(enabled, |ui| {
+                shadcn
+                    .slider_value(ui, &format!("vol_{}", key), &mut vol, 0.0, 1.0)
+                    .on_hover_cursor(egui::CursorIcon::Default)
+            })
+            .inner;
+        if let Some(tip) = disabled_tip {
+            slider_resp.clone().disabled_hover_tip(tip);
+        }
+        if enabled && slider_resp.changed() {
             settings.set_sound_volume(key, vol);
             changed = true;
         }
-        ui.label(format!("{:.0}%", vol * 100.0));
-        changed |= self.render_custom_sound_button(ui, sound, settings);
-        if ui.small_button("🔊 Test").hover_tip("Test").clicked() {
+        let pct_resp = ui
+            .add_enabled_ui(enabled, |ui| ui.label(format!("{:.0}%", vol * 100.0)))
+            .inner;
+        if let Some(tip) = disabled_tip {
+            pct_resp.disabled_hover_tip(tip);
+        }
+        let custom_resp = ui.add_enabled_ui(enabled, |ui| {
+            self.render_custom_sound_button(ui, sound, settings)
+        });
+        if enabled {
+            changed |= custom_resp.inner;
+        } else if let Some(tip) = disabled_tip {
+            custom_resp.response.disabled_hover_tip(tip);
+        }
+        let test_resp = ui
+            .add_enabled_ui(enabled, |ui| ui.small_button("🔊 Test").hover_tip("Test"))
+            .inner;
+        if let Some(tip) = disabled_tip {
+            test_resp.clone().disabled_hover_tip(tip);
+        }
+        if enabled && test_resp.clicked() {
             self.audio_tx.send(AudioCommand::Play(sound));
         }
         changed
@@ -7167,7 +8550,7 @@ impl RealmHoundApp {
                     Err(e) => {
                         tracing::warn!(
                             "[SOUND] Failed to inspect custom sound {}: {}",
-                            picked.display(),
+                            realmhound_core::logging::redact_path(&picked),
                             e
                         );
                         rfd::MessageDialog::new()
@@ -7181,7 +8564,7 @@ impl RealmHoundApp {
                 if metadata.len() > crate::sound::MAX_CUSTOM_SOUND_BYTES {
                     tracing::warn!(
                         "[SOUND] Rejected custom sound (too large): {}",
-                        picked.display()
+                        realmhound_core::logging::redact_path(&picked)
                     );
                     rfd::MessageDialog::new()
                         .set_title("Custom sound is too large")
@@ -7193,7 +8576,11 @@ impl RealmHoundApp {
                         .show();
                 } else if let Some(dir) = custom_sounds_dir() {
                     if let Err(e) = fs::create_dir_all(&dir) {
-                        tracing::warn!("[SOUND] Failed to create custom sounds dir: {}", e);
+                        tracing::warn!(
+                            "[SOUND] Failed to create custom sounds dir {}: {}",
+                            realmhound_core::logging::redact_path(&dir),
+                            e
+                        );
                     } else {
                         // Use sound key + original extension as filename. Sanitize
                         // the key so it is always a safe single-path-segment name.
@@ -7217,13 +8604,13 @@ impl RealmHoundApp {
                                 tracing::info!(
                                     "[SOUND] Custom sound set for {}: {}",
                                     key,
-                                    dest_path.display()
+                                    realmhound_core::logging::redact_path(&dest_path)
                                 );
                             }
                             Err(e) => {
                                 tracing::warn!(
                                     "[SOUND] Failed to copy custom sound to {}: {}",
-                                    dest_path.display(),
+                                    realmhound_core::logging::redact_path(&dest_path),
                                     e
                                 );
                             }
@@ -7343,7 +8730,7 @@ impl RealmHoundApp {
                                 self.pending_relaunch = Some(RelaunchReason::AccountSwitch(key));
                             }
                             Err(e) => {
-                                tracing::error!("[SWITCH] validation failed: {e}");
+                                tracing::error!("[ACCOUNT] Switch validation failed: {e}");
                                 self.switch_error = Some(format!("Cannot switch: {e}"));
                             }
                         }
@@ -7399,7 +8786,7 @@ impl RealmHoundApp {
                                 ProfileLock::acquire(self.account.storage_root(), target_key);
                             match lock {
                                 Err(e) => {
-                                    tracing::error!("[DELETE] lock failed: {e}");
+                                    tracing::error!("[ACCOUNT] Delete lock failed: {e}");
                                     self.delete_error = Some(format!(
                                         "Cannot delete: profile is in use by another process"
                                     ));
@@ -7414,7 +8801,7 @@ impl RealmHoundApp {
                                                 .retain(|e| e.key() != target_key);
                                         }
                                         Err(e) => {
-                                            tracing::error!("[DELETE] failed: {e}");
+                                            tracing::error!("[ACCOUNT] Delete failed: {e}");
                                             self.delete_error =
                                                 Some(format!("Cannot delete account: {e}"));
                                         }
@@ -7691,6 +9078,17 @@ impl RealmHoundApp {
                     .changed();
             }
 
+            #[cfg(target_os = "macos")]
+            if overlays.any_visible() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Native Full Screen is not supported; play windowed or in \
+                         borderless fullscreen to see overlays.",
+                    )
+                    .weak(),
+                );
+            }
             if overlays.any_visible() && !crate::overlay::platform::is_supported() {
                 #[cfg(target_os = "linux")]
                 let restart_available = crate::overlay::platform::can_restart_for_overlays();
@@ -7748,6 +9146,26 @@ impl RealmHoundApp {
                 changed |= shadcn
                     .switch(ui, &mut overlays.notes.locked, "Lock the Notes overlay")
                     .changed();
+            }
+        });
+
+        ui.add_space(10.0);
+
+        shadcn.card(ui, "overlay_position", "Position", |ui| {
+            ui.label(
+                RichText::new(
+                    "Move both overlays onto the display RealmHound is on, then drag them \
+                     wherever you want them.",
+                )
+                .weak(),
+            );
+            ui.add_space(8.0);
+            if shadcn.btn(ui, "🔄 Reset overlay positions").clicked() {
+                if let Ok(mut settings) = self.settings.write() {
+                    self.overlays
+                        .reset_positions(ui.ctx(), &mut settings.overlays);
+                    settings.save();
+                }
             }
         });
 
@@ -7848,6 +9266,9 @@ impl RealmHoundApp {
             ui.add_space(8.0);
             if shadcn.btn(ui, "🔄 Reset session tally").clicked() {
                 self.overlays.reset_live_loot();
+                if self.overlays.take_live_loot_reset() {
+                    self.worker.send_control(ControlMsg::ResetLiveLoot);
+                }
             }
         });
 
@@ -8092,7 +9513,7 @@ impl RealmHoundApp {
         // its chest reward sprite as a claimable cue (mirrors the Missions gift).
         let quest_chest: Option<i32> = if tab == ActiveTab::Quests {
             self.quest_panel
-                .claimable_chest_icon(&self.account_data, self.account_data_revision)
+                .claimable_chest_icon(&self.account_data, self.inventory_revision)
         } else {
             None
         };
@@ -8302,6 +9723,101 @@ impl RealmHoundApp {
     /// Clear any season/battlepass end date whose instant has passed, so the
     /// widget returns to its empty "not set" state and prompts the user to enter
     /// the next cycle's date. Persists and re-applies the change when it fires.
+    fn start_compat_sweep(&mut self, mode: realmhound_core::compat_sweep::SweepMode) {
+        if self.compat_sweep_done_rx.is_some() {
+            return;
+        }
+        let local = self.account.storage_root().clone();
+        let roaming = std::env::var_os("APPDATA")
+            .map(|app_data| std::path::PathBuf::from(app_data).join("RealmHound"))
+            .and_then(|path| realmhound_core::storage::StorageRoot::from_path(path).ok());
+        let credentials = self.account.credentials().clone();
+        let active_account = Some(self.account.account_key());
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self.compat_sweep_progress_rx = Some(progress_rx);
+        self.compat_sweep_done_rx = Some(done_rx);
+
+        std::thread::Builder::new()
+            .name("compat-sweep".to_string())
+            .spawn(move || {
+                let outcome = realmhound_core::compat_sweep::run_all_account_sweep(
+                    &local,
+                    roaming.as_ref(),
+                    credentials,
+                    realmhound_core::compat_sweep::SweepConfig {
+                        mode,
+                        stamped_by: env!("CARGO_PKG_VERSION").to_string(),
+                        active_account,
+                        progress_tx: Some(progress_tx),
+                    },
+                );
+                let _ = done_tx.send(outcome);
+            })
+            .ok();
+    }
+
+    fn poll_compat_sweep(&mut self) {
+        if let Some(rx) = &self.compat_sweep_progress_rx {
+            while let Ok(progress) = rx.try_recv() {
+                self.update_checker
+                    .set_upgrade_progress(Some(progress.percent));
+            }
+        }
+
+        if let Some(rx) = &self.compat_sweep_done_rx {
+            match rx.try_recv() {
+                Ok(
+                    realmhound_core::compat_sweep::SweepOutcome::Stamped { .. }
+                    | realmhound_core::compat_sweep::SweepOutcome::AlreadyStamped,
+                ) => {
+                    self.compat_sweep_progress_rx = None;
+                    self.compat_sweep_done_rx = None;
+                    self.compat_sweep_next_retry = None;
+                    if let Ok(mut s) = self.settings.write() {
+                        s.compat_epoch = realmhound_core::compat::CURRENT_EPOCH;
+                    }
+                    self.update_checker
+                        .on_compat_stamped(realmhound_core::compat::CURRENT_EPOCH);
+                }
+                Ok(realmhound_core::compat_sweep::SweepOutcome::Incomplete { reason, .. }) => {
+                    tracing::debug!("[COMPAT] Sweep incomplete ({reason}); will retry");
+                    self.compat_sweep_progress_rx = None;
+                    self.compat_sweep_done_rx = None;
+                    self.compat_sweep_next_retry =
+                        Some(Instant::now() + std::time::Duration::from_secs(30));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.compat_sweep_progress_rx = None;
+                    self.compat_sweep_done_rx = None;
+                    self.compat_sweep_next_retry =
+                        Some(Instant::now() + std::time::Duration::from_secs(30));
+                }
+            }
+        }
+
+        if self.update_panel.take_finish_upgrade_request() {
+            self.start_compat_sweep(realmhound_core::compat_sweep::SweepMode::Foreground);
+            return;
+        }
+
+        let already_stamped =
+            realmhound_core::compat::read_local_epoch(self.account.storage_root())
+                >= realmhound_core::compat::CURRENT_EPOCH;
+        if !already_stamped
+            && self.compat_sweep_done_rx.is_none()
+            && realmhound_core::assets::get_asset_manager().is_loaded()
+            && self
+                .compat_sweep_next_retry
+                .is_none_or(|at| Instant::now() >= at)
+        {
+            self.start_compat_sweep(realmhound_core::compat_sweep::SweepMode::Background {
+                batch_delay: std::time::Duration::from_millis(25),
+            });
+        }
+    }
+
     fn expire_due_season_resets(&mut self) {
         use realmhound_core::season::reset_to_datetime;
 
@@ -8629,16 +10145,35 @@ impl RealmHoundApp {
         // data, account/mark counts, the quest list/display state, the live
         // character, or Taskbar settings. Otherwise reuse the cache so the row
         // and its tooltips are not reprojected on every (hover-driven) repaint.
+        let current_char_sig = self.live_char_id.and_then(|id| {
+            let c = self.account_data.characters.find_character(id)?;
+            let mut eq = [-1i32; 4];
+            for (i, item) in c.equipment.iter().take(4).enumerate() {
+                eq[i] = item.item_id;
+            }
+            Some((
+                c.skin,
+                c.class_id as i32,
+                c.tex1,
+                c.tex2,
+                c.seasonal,
+                c.crucible_active,
+                eq,
+            ))
+        });
         let sig = TaskbarCacheSig {
             mission_gen: self.owned_mission_gen,
-            account_revision: self.account_data_revision,
+            inventory_revision: self.inventory_revision,
             quests_revision: self.quest_panel.quests_revision(),
             live_char_id: self.live_char_id,
+            current_char: current_char_sig,
             hidden_missions: self.missions_panel.hidden_mission_ids().clone(),
             taskbar: taskbar.clone(),
         };
         if self.taskbar_cache_sig.as_ref() != Some(&sig) {
-            let quest_tasks = self.quest_panel.taskbar_quest_tasks(&self.account_data);
+            let quest_tasks = self
+                .quest_panel
+                .taskbar_quest_tasks(&self.account_data, self.inventory_revision);
             let current_char =
                 crate::panels::missions::current_char_from(&self.account_data, self.live_char_id);
             self.taskbar_items_cache = crate::panels::taskbar::build_taskbar_items(
@@ -9305,15 +10840,19 @@ impl RealmHoundApp {
                 return;
             }
         };
-        let Some(data) = self.characters_panel.current_char_widget(id, is_live) else {
+        let Some(chip) = self.characters_panel.current_char_chip(id) else {
             Self::widget_chip(ui, bg, border, "Character", label_color, "—", value_color)
                 .hover_tip("Character data not loaded. Press Refresh.");
             return;
         };
 
-        let seasonal = data.bonus.seasonal;
-        let crucible = data.bonus.crucible_active;
-        let blood_ritual = data.bonus.blood_ritual_active;
+        let sprite_id = chip.sprite_id;
+        let tex1 = chip.tex1;
+        let tex2 = chip.tex2;
+        let label = chip.label.into_owned();
+        let seasonal = chip.seasonal;
+        let crucible = chip.crucible;
+        let blood_ritual = chip.blood_ritual;
         let resp = egui::Frame::NONE
             .fill(bg)
             .stroke(egui::Stroke::new(1.0_f32, border))
@@ -9332,25 +10871,16 @@ impl RealmHoundApp {
                         }
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                        if !self.sprite_renderer.draw_dyed_outlined_character_sprite(
-                            ui,
-                            data.sprite_id,
-                            rect,
-                            6,
-                            data.tex1,
-                            data.tex2,
-                        ) {
+                        if !self
+                            .sprite_renderer
+                            .draw_dyed_outlined_character_sprite(ui, sprite_id, rect, 6, tex1, tex2)
+                        {
                             self.sprite_renderer
-                                .draw_sprite_in_rect(ui, data.sprite_id, rect);
+                                .draw_sprite_in_rect(ui, sprite_id, rect);
                         }
                         // Bright white label when live, dimmed default when stale.
                         let lbl_color = if is_live { Color32::WHITE } else { label_color };
-                        ui.label(
-                            RichText::new(&data.label)
-                                .size(12.0)
-                                .strong()
-                                .color(lbl_color),
-                        );
+                        ui.label(RichText::new(&label).size(12.0).strong().color(lbl_color));
                         // Seasonal (green) / Crucible (red) markers.
                         if seasonal {
                             let (r, _) =
@@ -9386,27 +10916,34 @@ impl RealmHoundApp {
             })
             .response;
 
-        let derived = data.derived;
-        let bonus = data.bonus;
-        let maxed = data.maxed;
-        let identity = data.identity;
-        let show_breakdown = self.characters_panel.stats_show_breakdown();
-        let (td, td_text) = self.characters_panel.target_def_fields_mut();
+        // Compute derived_stats / decode_pcstats / dead_fame_total lazily only
+        // when the hover popup is actually open (memoized across hover frames).
+        let char_view_gen = self.view_state.char_view_gen;
+        let chars_panel = &mut self.characters_panel;
         let sr = &mut self.sprite_renderer;
         resp.on_hover_ui(|ui| {
+            let Some(data) = chars_panel.current_char_hover(id, is_live, char_view_gen) else {
+                return;
+            };
+            if data.bonus.account_dust_boost.is_some() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            let show_breakdown = chars_panel.stats_show_breakdown();
+            let (td, td_text) = chars_panel.target_def_fields_mut();
             ui.set_max_width(320.0);
             crate::panels::derived_stats::render_readout(
                 ui,
                 sr,
-                &derived,
+                &data.derived,
                 td,
                 td_text,
-                &maxed,
-                &bonus,
+                &data.maxed,
+                &data.bonus,
                 false,
                 false,
                 show_breakdown,
-                Some(&identity),
+                Some(&data.identity),
             );
         });
     }
@@ -10072,15 +11609,6 @@ impl RealmHoundApp {
                 self.update_panel.render_indicator(ui, &self.update_checker, &shadcn);
 
                 // Refresh button - fetches character/vault data from Realm API
-                // Check for API results (needed since panel may not be visible)
-                if let Some(data) = self.characters_panel.check_api_result() {
-                    let scope = AccountOperationScope {
-                        account_key: self.account.account_key(),
-                        expected_account_id: self.account.account_id().clone(),
-                        generation: self.account_op_generations.next_character(),
-                    };
-                    self.worker.send_control(ControlMsg::ApplyApiAccountData(data, scope));
-                }
                 let has_token = self.captured_access_token.is_some();
                 let is_loading = self.characters_panel.is_loading();
                 // Withhold refresh until the game client has been relaunched
@@ -10117,10 +11645,7 @@ impl RealmHoundApp {
                     self.start_account_refresh();
                 }
 
-                // Surface refresh failures from any tab (the button is always
-                // visible, but panel errors only render on their own tab). Poll
-                // the vault globally since its own poll runs only when visible.
-                self.vault_panel.check_api_result();
+                // Surface refresh failures from any tab (polled globally in update()).
                 let refresh_error = self
                     .characters_panel
                     .fetch_error()
@@ -10187,21 +11712,18 @@ impl RealmHoundApp {
         );
 
         // Resync stateful panels from the App-owned snapshots when their
-        // generation counters change (avoids cloning every frame).
+        // generation counters change (zero-copy Arc::clone).
         let char_view_gen = self.view_state.char_view_gen;
+        let inventory_gen = self.view_state.inventory_gen;
+        let unlocks_gen = self.view_state.unlocks_gen;
         let vault_view_gen = self.view_state.vault_view_gen;
-        let account_generation = self.view_state.account_generation;
 
-        // Characters mirror: refresh from the canonical cache on change. Not
-        // gated on the active tab -- the Current-Character widget lives in the
-        // Widget Bar (visible on every tab) and needs live gear/stat updates
-        // regardless of which tab is open. The generation-counter guard already
-        // prevents cloning on unchanged frames.
+        // Characters mirror: zero-copy Arc::clone from the canonical snapshot.
         if char_view_gen != self.last_char_view_gen {
             self.last_char_view_gen = char_view_gen;
             let live_char_id = self.live_char_id;
             self.characters_panel
-                .sync_from(&self.account_data.characters, live_char_id);
+                .sync_from_account(Arc::clone(&self.account_data), live_char_id);
         }
         // Loot-boost seconds ride outside the character-cache generation (they
         // change every tick). Observe the live value each frame, attributing it
@@ -10214,56 +11736,67 @@ impl RealmHoundApp {
             self.view_state.map_pauses_boost_timers,
         );
 
-        // Vault + treasury live-vault data: resync on change.
+        // Vault live-vault data: zero-copy Arc::clone on change.
         if vault_view_gen != self.last_vault_view_gen {
             self.last_vault_view_gen = vault_view_gen;
-            let live_vault = self.live_vault_data.clone();
-            self.vault_panel.set_live_vault_data(live_vault.clone());
-            self.treasury_panel.set_live_vault_data(live_vault);
+            self.vault_panel
+                .set_live_vault_data(Arc::clone(&self.live_vault_data));
         }
 
-        // Sync character cache to treasury panel when tab is active and cache changed.
-        // Live inventory changes only advance the character-view generation, so
-        // both counters key the cache.
+        // Sync shared AccountData to treasury panel when tab is active and
+        // inventory/vault changed (ignores fame/stat/dust ticks).
         if self.active_tab == ActiveTab::Treasury {
-            let treasury_epoch = (account_generation, char_view_gen);
+            let treasury_epoch = (inventory_gen, vault_view_gen, 0);
             if treasury_epoch != self.treasury_cache_epoch {
                 self.treasury_cache_epoch = treasury_epoch;
                 self.treasury_panel
-                    .set_character_cache(self.account_data.characters.clone());
+                    .set_account_data(Arc::clone(&self.account_data));
             }
         }
 
-        // Build shared context for panel rendering
-        let labels = self.account_data.characters.custom_labels.clone();
-
-        let owned_rarities_epoch = (account_generation, char_view_gen, vault_view_gen);
+        // Build shared context for panel rendering (zero-copy borrow of custom_labels).
+        // Key owned_rarities on inventory_gen/vault_view_gen and owned_unlocks on
+        // unlocks_gen so fame/stat/dust ticks never trigger full-account rebuilds.
+        let owned_rarities_epoch = (inventory_gen, vault_view_gen, 0);
         self.sprite_renderer
             .update_owned_rarities(&self.account_data, owned_rarities_epoch);
         self.sprite_renderer
-            .update_owned_unlocks(&self.account_data);
+            .update_owned_unlocks_with_gen(&self.account_data, unlocks_gen);
 
         let api_refresh_allowed = self.client_relaunched_today();
+        let clip_state = self.image_clip.frame_state();
+        if clip_state.is_some() {
+            crate::image_clip::block_pointer_hover(ui.ctx());
+        }
         let mut ctx = PanelContext {
             sprite_renderer: &mut self.sprite_renderer,
             access_token: &self.captured_access_token,
             token_captured_at: self.token_captured_at,
-            labels: &labels,
+            labels: &self.account_data.characters.custom_labels,
             loot_database: self.loot_reader.as_ref(),
             combat_database: self.combat_reader.as_ref(),
             account_data: &self.account_data,
-            account_epoch: self.account_data_revision,
+            account_epoch: self.inventory_revision,
+            data_revs: self.data_revs,
             shadcn: &shadcn,
             client_launch_unix: self.client_launch_unix,
             account_verified: self.view_state.account_verified,
             mission_view: &self.mission_view,
             live_char_id: self.live_char_id,
             api_refresh_allowed,
+            image_clip: &mut self.image_clip,
+            clip: clip_state,
         };
 
-        // Detect tab activation so panels can reset transient view state (e.g.
-        // scroll position) on entry instead of inheriting a stale position.
+        // Detect tab activation/leave so panels can reset transient state or
+        // schedule idle memory eviction.
         if self.active_tab != self.last_active_tab {
+            if self.last_active_tab == ActiveTab::Chat {
+                self.chat_left_at = Some(Instant::now());
+            }
+            if self.active_tab == ActiveTab::Chat {
+                self.chat_left_at = None;
+            }
             match self.active_tab {
                 ActiveTab::CombatHistory => {
                     // Cards can change while another tab is open (a loot bag
@@ -10279,6 +11812,14 @@ impl RealmHoundApp {
                 _ => {}
             }
             self.last_active_tab = self.active_tab;
+        }
+        if let Some(left_at) = self.chat_left_at {
+            if self.active_tab != ActiveTab::Chat
+                && left_at.elapsed() >= std::time::Duration::from_secs(60)
+            {
+                self.chat_panel.evict_history();
+                self.chat_left_at = None;
+            }
         }
 
         let actions = {
@@ -10299,6 +11840,17 @@ impl RealmHoundApp {
                 ActiveTab::Missions => self.missions_panel.show(ui, &mut ctx),
             }
         };
+
+        let clip_report = ctx.clip.take().map(|clip| clip.report);
+        drop(ctx);
+        if let Some(report) = clip_report {
+            self.image_clip.record_report(report);
+        }
+        if let Some(target) = self.image_clip.take_request() {
+            if !self.image_clip.is_capturing() {
+                self.image_clip.start(ui.ctx(), target);
+            }
+        }
 
         // Persist treasury sort settings when they change
         if self.treasury_panel.take_sort_settings_dirty() {
@@ -10330,6 +11882,14 @@ impl RealmHoundApp {
                 AppAction::OpenFight { selection } => {
                     self.combat_panel.open_fight(selection);
                     self.active_tab = ActiveTab::CombatHistory;
+                }
+                AppAction::ViewItemsInTreasury {
+                    item_ids,
+                    seasonal_only,
+                } => {
+                    self.treasury_panel
+                        .set_item_filters_exclusive(item_ids, seasonal_only);
+                    self.active_tab = ActiveTab::Treasury;
                 }
                 AppAction::SaveChatSettings => {
                     self.save_chat_settings(self.chat_panel.filters());
@@ -10393,6 +11953,12 @@ impl RealmHoundApp {
                     self.missions_panel.apply_taskbar_settings(&taskbar);
                     self.quest_panel.apply_taskbar_settings(&taskbar);
                 }
+                AppAction::CombatDbMutated => {
+                    self.data_revs.combat = self.data_revs.combat.wrapping_add(1);
+                }
+                AppAction::LootDbMutated => {
+                    self.data_revs.loot = self.data_revs.loot.wrapping_add(1);
+                }
                 AppAction::SaveQuickClipButtons(buttons) => {
                     if let Ok(mut s) = self.settings.write() {
                         s.live_feed.custom_clip_buttons = buttons;
@@ -10432,10 +11998,7 @@ impl RealmHoundApp {
 
     /// Render the status bar.
     fn render_status_bar(&mut self, ui: &mut egui::Ui) {
-        let health = self
-            .health
-            .counters()
-            .snapshot(self.worker.ui_rx.len(), self.worker.ui_rx.dropped());
+        let health = self.health.counters().snapshot(0, 0);
         ui.horizontal(|ui| {
             // The party leader crown and party status indicator are part of the
             // moderation tools, so they only appear when those are enabled.
@@ -10515,16 +12078,33 @@ impl RealmHoundApp {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
             ui.painter().circle_filled(rect.center(), 4.0, dot_color);
             let dot_label = ui.label(egui::RichText::new(dot_tooltip).color(dot_color));
+            let active_iface = self.capture.detected_interface().map(str::to_string);
             dot_label.hover_tip_ui(|ui| {
                 ui.label(egui::RichText::new("Connection & Capture").strong());
                 ui.separator();
                 let vs = &self.view_state;
                 ui.label(format!("Account: {:?}", vs.main_account_status));
                 ui.label(format!("Capture: {:?}", vs.capture_health));
+                if let Some(ref iface) = active_iface {
+                    ui.label(format!("Interface: {}", iface));
+                }
+                if vs.capture_hello_missing {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(
+                            "Game connection seen but login packet not decoded — \
+                             traffic may be modified by a VPN or anti-DPI tool.",
+                        )
+                        .color(egui::Color32::from_rgb(255, 220, 100)),
+                    );
+                }
                 if vs.capture_gap_skips > 0
                     || vs.capture_resyncs > 0
                     || vs.capture_packets_dropped > 0
                     || vs.capture_queue_drops > 0
+                    || vs.capture_decoys_dropped > 0
+                    || vs.capture_hello_rejected > 0
+                    || vs.capture_overlap_trimmed > 0
                 {
                     ui.separator();
                     ui.label(format!(
@@ -10535,6 +12115,17 @@ impl RealmHoundApp {
                     ui.label(format!("Packets dropped: {}", vs.capture_packets_dropped));
                     ui.label(format!("Queue drops: {}", vs.capture_queue_drops));
                     ui.label(format!("Time unsynced: {}ms", vs.capture_unsync_ms));
+                    if vs.capture_decoys_dropped > 0
+                        || vs.capture_hello_rejected > 0
+                        || vs.capture_overlap_trimmed > 0
+                    {
+                        ui.label(format!(
+                            "DPI filter: {} decoys, {} hello-rejected, {}B overlap trimmed",
+                            vs.capture_decoys_dropped,
+                            vs.capture_hello_rejected,
+                            vs.capture_overlap_trimmed
+                        ));
+                    }
                 }
                 ui.separator();
                 ui.label(format!("Capture source: {}", health.capture.label()));
@@ -10575,15 +12166,6 @@ impl RealmHoundApp {
                 }
             });
 
-            // Surface UI-update-channel overflow as an anomaly
-            let dropped = self.worker.ui_rx.dropped();
-            if dropped > 0 {
-                ui.separator();
-                ui.label(
-                    egui::RichText::new(format!("[!] Dropped {} updates", dropped))
-                        .color(egui::Color32::from_rgb(255, 100, 100)),
-                );
-            }
             if health.persistence_failures > 0 {
                 ui.separator();
                 ui.label(
@@ -10602,6 +12184,7 @@ impl RealmHoundApp {
                 );
                 if ui.button("Retry").clicked() {
                     self.capture.mark_stopped();
+                    self.capture.refresh_interfaces();
                     self.start_capture();
                 }
             }
@@ -10623,6 +12206,10 @@ impl RealmHoundApp {
 
 impl eframe::App for RealmHoundApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.loot_panel.poll_delete_completion() {
+            self.data_revs.loot = self.data_revs.loot.wrapping_add(1);
+        }
+        self.image_clip.poll(ctx);
         match self.maintenance_ui_frames {
             0 => {
                 self.maintenance_ui_frames = 1;
@@ -10638,13 +12225,12 @@ impl eframe::App for RealmHoundApp {
         #[cfg(windows)]
         crate::apply_window_chrome(&*_frame);
 
-        #[cfg(all(feature = "latency-diagnostics", windows))]
         {
             use eframe::glow::HasContext as _;
 
             static GRAPHICS_DIAGNOSTICS: std::sync::Once = std::sync::Once::new();
             GRAPHICS_DIAGNOSTICS.call_once(|| {
-                if let Some(gl) = _frame.gl() {
+                let (renderer, vendor, version) = if let Some(gl) = _frame.gl() {
                     // The eframe update callback runs with its OpenGL context current.
                     let (renderer, vendor, version) = unsafe {
                         (
@@ -10653,17 +12239,33 @@ impl eframe::App for RealmHoundApp {
                             gl.get_parameter_string(eframe::glow::VERSION),
                         )
                     };
-                    tracing::info!(
-                        "[LATENCY][SYSTEM] graphics_renderer=\"{}\" graphics_vendor=\"{}\" graphics_version=\"{}\"",
+                    (
                         crate::sanitize_system_label(&renderer),
                         crate::sanitize_system_label(&vendor),
-                        crate::sanitize_system_label(&version)
-                    );
+                        crate::sanitize_system_label(&version),
+                    )
                 } else {
-                    tracing::info!(
-                        "[LATENCY][SYSTEM] graphics_renderer=\"unknown\" graphics_vendor=\"unknown\" graphics_version=\"unknown\""
-                    );
-                }
+                    (
+                        "unknown".to_string(),
+                        "unknown".to_string(),
+                        "unknown".to_string(),
+                    )
+                };
+                #[cfg(target_os = "linux")]
+                tracing::info!(
+                    "[STARTUP] Graphics: renderer=\"{}\" vendor=\"{}\" version=\"{}\" display_backend=\"{}\"",
+                    renderer,
+                    vendor,
+                    version,
+                    crate::overlay::platform::display_backend_label()
+                );
+                #[cfg(not(target_os = "linux"))]
+                tracing::info!(
+                    "[STARTUP] Graphics: renderer=\"{}\" vendor=\"{}\" version=\"{}\"",
+                    renderer,
+                    vendor,
+                    version
+                );
             });
         }
 
@@ -10678,10 +12280,8 @@ impl eframe::App for RealmHoundApp {
         // Poll the capture manager for the auto-detected interface name.
         self.capture.poll_detected_interface();
 
-        // Drain worker UI updates and refresh the App-owned model snapshots.
-        if self.drain_ui_updates(ctx) {
-            ctx.request_repaint();
-        }
+        // Record UI frame health and refresh the App-owned model snapshots.
+        self.record_ui_frame_health(ctx);
         self.refresh_snapshot();
 
         // Account data is never auto-refreshed on launch: any unsolicited API
@@ -10721,7 +12321,7 @@ impl eframe::App for RealmHoundApp {
             let is_seasonal = self.live_feed_panel.is_seasonal();
             let (quests, hidden_quests, item_counts, quest_mark_mode, taskbar_settings, _) = self
                 .quest_panel
-                .overlay_snapshot(&self.account_data, self.account_data_revision);
+                .overlay_snapshot(&self.account_data, self.inventory_revision);
             let missions_input = crate::overlay::MissionsOverlayInput {
                 mission_view: &self.mission_view,
                 mission_gen: self.owned_mission_gen,
@@ -10734,7 +12334,8 @@ impl eframe::App for RealmHoundApp {
                 taskbar_settings,
                 quests_stale,
                 account_data: &self.account_data,
-                account_epoch: self.account_data_revision,
+                account_epoch: self.inventory_revision,
+                char_epoch: self.owned_account_epoch,
                 live_char_id: overlay_char_id,
                 is_seasonal_char: is_seasonal,
             };
@@ -10756,109 +12357,137 @@ impl eframe::App for RealmHoundApp {
                 None,
             )
         };
+        if self.overlays.take_live_loot_reset() {
+            self.worker.send_control(ControlMsg::ResetLiveLoot);
+        }
+
+        // Poll in-flight API refreshes even while minimized so a completed
+        // Refresh is never left sitting in its channel until restore.
+        if let Some(data) = self.characters_panel.check_api_result() {
+            let scope = AccountOperationScope {
+                account_key: self.account.account_key(),
+                expected_account_id: self.account.account_id().clone(),
+                generation: self.account_op_generations.next_character(),
+            };
+            self.worker
+                .send_control(ControlMsg::ApplyApiAccountData(data, scope));
+        }
+        if self.vault_panel.check_api_result() {
+            self.vault_panel
+                .sync_pets_from_account_data(&self.account_data.characters);
+        }
 
         // Update checker (runs on startup and every 2 hours)
+        self.poll_compat_sweep();
         self.update_checker.update();
 
         // Clear season/battlepass end dates once their reset instant passes.
         self.expire_due_season_resets();
 
-        // Check if any modal is open
-        let modal_open = self.modals.any_blocking_open()
-            || self.update_panel.is_details_open()
-            || crate::ppe_bridge_ui::is_open();
+        let main_minimized = ctx.input(|input| input.viewport().minimized == Some(true));
 
-        // Bottom status bar
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.add_space(2.0);
-            if modal_open {
-                ui.disable();
+        if !main_minimized {
+            // Check if any modal is open
+            let modal_open = self.modals.any_blocking_open()
+                || self.update_panel.is_details_open()
+                || crate::ppe_bridge_ui::is_open();
+
+            // Bottom status bar
+            egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+                ui.add_space(2.0);
+                if modal_open {
+                    ui.disable();
+                }
+                self.render_status_bar(ui);
+                ui.add_space(2.0);
+            });
+
+            // Main content - disable interaction when modal is open
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if modal_open {
+                    ui.disable();
+                }
+                self.render_content(ui);
+            });
+
+            if let Some(watchlist) = self.party_panel.take_watchlist_update() {
+                self.worker
+                    .send_control(ControlMsg::SetWatchlist(watchlist));
             }
-            self.render_status_bar(ui);
-            ui.add_space(2.0);
-        });
 
-        // Main content - disable interaction when modal is open
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if modal_open {
-                ui.disable();
-            }
-            self.render_content(ui);
-        });
-
-        if let Some(watchlist) = self.party_panel.take_watchlist_update() {
-            self.worker
-                .send_control(ControlMsg::SetWatchlist(watchlist));
+            self.image_clip.render_status(ctx);
         }
 
         // A minimized window never paints, so stop the worker waking it, unless
         // an attached overlay still needs updates to prepare or paint itself.
-        let live_demand =
-            ctx.input(|input| input.viewport().minimized != Some(true)) || overlays_active;
+        let live_demand = !main_minimized || overlays_active;
         if self.live_demand != Some(live_demand) {
             self.live_demand = Some(live_demand);
             self.worker
                 .send_control(ControlMsg::SetLiveDemand(live_demand));
         }
 
-        // About window (modal)
-        if self.modals.show_about {
-            self.render_about_window(ctx);
-        }
-
-        // Settings modal
-        if self.modals.show_settings {
-            self.render_settings_modal(ctx);
-        }
-
-        // PPE Bot Bridge modal
-        crate::ppe_bridge_ui::render_modal(ctx, &self.shadcn);
-
-        // Update details window (modal)
-        self.update_panel.render_details_window(
-            ctx,
-            &self.update_checker,
-            &self.self_updater,
-            &self.shadcn,
-        );
-        if self.update_panel.take_relaunch_request() {
-            self.pending_relaunch = Some(RelaunchReason::Updated);
-        }
-
-        // Capture startup failures are shown once and remain in the status bar
-        // after dismissal, so a helper problem is never silent.
-        if let Some(error) = self.capture_start_error.clone() {
-            let mut open = true;
-            egui::Window::new("Capture problem")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label(RichText::new(error).color(Color32::from_rgb(255, 200, 100)));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Retry").clicked() {
-                            self.capture_start_error = None;
-                            self.start_capture();
-                        }
-                        if ui.button("Dismiss").clicked() {
-                            self.capture_start_error = None;
-                        }
-                    });
-                });
-            if !open {
-                self.capture_start_error = None;
+        if !main_minimized {
+            // About window (modal)
+            if self.modals.show_about {
+                self.render_about_window(ctx);
             }
-        }
 
-        // Changelog window (modal)
-        if self.modals.show_changelog {
-            self.render_changelog_window(ctx);
-        }
+            // Settings modal
+            if self.modals.show_settings {
+                self.render_settings_modal(ctx);
+            }
 
-        // Exit confirmation dialog (modal)
-        if self.modals.show_exit_confirm {
-            self.render_exit_confirm(ctx);
+            // PPE Bot Bridge modal
+            crate::ppe_bridge_ui::render_modal(ctx, &self.shadcn);
+
+            // Update details window (modal)
+            self.update_panel.render_details_window(
+                ctx,
+                &self.update_checker,
+                &self.self_updater,
+                &self.shadcn,
+            );
+            if self.update_panel.take_relaunch_request() {
+                self.pending_relaunch = Some(RelaunchReason::Updated);
+            }
+
+            // Capture startup failures are shown once and remain in the status bar
+            // after dismissal, so a helper problem is never silent.
+            if let Some(error) = self.capture_start_error.clone() {
+                let mut open = true;
+                egui::Window::new("Capture problem")
+                    .collapsible(false)
+                    .resizable(false)
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new(error).color(Color32::from_rgb(255, 200, 100)));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Retry").clicked() {
+                                self.capture_start_error = None;
+                                self.capture.refresh_interfaces();
+                                self.start_capture();
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                self.capture_start_error = None;
+                            }
+                        });
+                    });
+                if !open {
+                    self.capture_start_error = None;
+                }
+            }
+
+            // Changelog window (modal)
+            if self.modals.show_changelog {
+                self.render_changelog_window(ctx);
+            }
+
+            // Exit confirmation dialog (modal)
+            if self.modals.show_exit_confirm {
+                self.render_exit_confirm(ctx);
+            }
         }
 
         // Handle close request
@@ -10899,6 +12528,9 @@ impl eframe::App for RealmHoundApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Drain panel workers (including LootPanel's delete writer) before exit.
+        self.loot_panel.drain_background_readers();
+        self.trophy_hall_panel.drain_background_readers();
         // Stop the worker (which flushes account/vault data on shutdown), with
         // a bounded join timeout so a stuck worker can't hang exit.
         self.worker.shutdown(std::time::Duration::from_secs(5));
@@ -10911,7 +12543,7 @@ impl eframe::App for RealmHoundApp {
                 settings.characters.last_live_char_id = self.last_live_char_id;
             }
             settings.save();
-            tracing::info!(
+            tracing::debug!(
                 last_live_char_id = ?settings.characters.last_live_char_id,
                 "[SETTINGS] Saved settings on exit"
             );
@@ -11016,5 +12648,23 @@ mod slang_tests {
         assert_eq!(short_of("The Ivory Wyvern"), Some("ivory"));
         // The legacy block keeps its curated default.
         assert_eq!(short_of("Legacy The Shatters"), Some("leg shatts"));
+    }
+}
+
+#[cfg(all(test, not(windows), not(target_os = "macos")))]
+mod reveal_uri_tests {
+    use super::path_to_file_uri;
+    use std::path::Path;
+
+    #[test]
+    fn encodes_reserved_and_delimiter_characters() {
+        assert_eq!(
+            path_to_file_uri(Path::new("/home/user/logs/RealmHound_2026-12-15.log")),
+            "file:///home/user/logs/RealmHound_2026-12-15.log"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("/tmp/a b,c'd%e#f/test.log")),
+            "file:///tmp/a%20b%2Cc%27d%25e%23f/test.log"
+        );
     }
 }

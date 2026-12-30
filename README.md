@@ -45,7 +45,7 @@ Releases ship a build for each platform:
 | --- | --- | --- |
 | Windows | `RealmHound.exe` | Download and run it. |
 | macOS | `RealmHound-macos-app.zip` | Universal (Apple Silicon and Intel). Unzip and drag `RealmHound.app` to Applications. |
-| Linux | `RealmHound-linux-x86_64.tar.gz` | Extract and run `./packaging/linux/install.sh` as your normal user. It escalates only for the protected capture helper and retiring old system files. `libpcap` is required at runtime. |
+| Linux | `RealmHound-linux-x86_64.tar.gz` | Extract and run `./packaging/linux/install.sh` as your normal user. It escalates only for the protected capture helper and retiring old system files. `libpcap` is statically linked. |
 
 macOS quarantines anything downloaded through a browser, so the first launch is
 blocked with "cannot be opened because the developer cannot be verified". Clear
@@ -87,13 +87,14 @@ requires privilege the GUI does not have.
 
 - **x86-64** on Steam/Proton. The release artifact is built on Debian 12 and
   requires glibc 2.36 or newer; aarch64 is not published yet.
-- `libpcap` at runtime, plus `sudo` and `setcap`/`getcap` from `libcap2-bin`
+- `sudo` and `setcap`/`getcap` from `libcap2-bin`
   (or `libcap` on Arch) for the one-time `CAP_NET_RAW` grant that
   `packaging/linux/install.sh` applies (see
   [Linux build steps](#linux-steamproton))
-- For a prebuilt tarball, the linked runtime libraries are `libpcap.so.1`,
-  `libasound.so.2`, `libssl.so.3`, `libsystemd.so.0`, and `libdbus-1.so.3`,
-  plus the X11/Wayland client libraries your desktop already provides
+- For a prebuilt tarball, `libpcap` is statically linked; the linked runtime
+  libraries are `libasound.so.2`, `libssl.so.3`, `libsystemd.so.0`, and
+  `libdbus-1.so.3`, plus the X11/Wayland client libraries your desktop already
+  provides
 
 ## Usage
 
@@ -268,6 +269,11 @@ clears the link. When starting mid-connection, enter a realm or change maps to
 allow account verification. If overlays still do not appear, check the
 RealmHound log for process/window inspection errors.
 
+Overlays remember where they were last placed. If one is stuck off screen, for
+example after disconnecting the monitor it was on, use **Settings > Overlays >
+Reset overlay positions**. Both overlays move inside the main RealmHound window,
+on the same display, and can then be dragged into place.
+
 Linux attachment requires X11/XWayland and readable game-process/socket
 metadata; native Wayland cannot verify attachment and keeps overlays hidden.
 On Wayland, RealmHound selects XWayland only when an overlay is enabled at
@@ -277,6 +283,10 @@ macOS uses libproc socket ownership, CoreGraphics window visibility and AppKit
 foreground-app metadata, without reading window titles or capturing pixels.
 Denied or missing metadata hides overlays. Native macOS/Windows interaction
 and permission behavior still require validation on those operating systems.
+
+Native macOS Full Screen (the green window button or ⌃⌘F) is not supported:
+macOS does not let the overlays appear over another app's Full Screen Space,
+so they stay hidden. Play windowed or in borderless fullscreen instead.
 
 ### Build
 
@@ -338,7 +348,7 @@ RealmHound/
 
 ## Legal Disclaimer
 
-This tool is for educational and personal use only. It passively captures network traffic and does not modify game data or inject packets. Use at your own risk and in accordance with the game's Terms of Service.
+This tool is for educational and personal use only. It passively captures network traffic and does not modify game data or inject packets. Use at your own risk and in accordance with the game's Terms of Service. Custom messages configured in RealmHound are authored and sent by you; profanity or insults can get your account suspended regardless of the tools used to prepare them.
 
 ## License
 
